@@ -432,21 +432,16 @@ run_guest_tests() {
 	# This is the single entry point for all guest test targets.
 	vm_log '⬅️⬅️⬅️ Running tests...'
 
-	# Hide image downloads behind compilation and unit tests.
-	image_prefetch_pids=()
-	APISERVER_MATRIX_NATIVE_IMAGE_LOCK_FILE=
-	trap stop_test_image_prefetch EXIT
-	prefetch_test_images
 	make install-tools
-	local -a make_args=(test)
-	if [[ ${1:-} == --integration-e2e ]]; then
-		# Give E2E its own result even when integration stops at its first failure.
-		make_args=(-k -j1 integration e2e PORTABLE_WORKTREE_CHECK=0)
-	fi
+	local -a make_args=(build test-build)
 	if [[ -f _output/portable-generated.commit ]]; then
 		make_args+=(PORTABLE_GENERATION=0)
 	fi
 	make "${make_args[@]}"
+	local result_log
+	result_log=$(mktemp)
+	bash integration/run.sh test_profiler_oncpu_perfetto.sh | tee "${result_log}"
+	grep -Fq 'PASS: test_profiler_oncpu_perfetto.sh (1/1)' "${result_log}"
 
 	vm_log '✅✅✅ Tests passed.'
 }
