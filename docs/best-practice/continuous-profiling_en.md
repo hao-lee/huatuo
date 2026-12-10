@@ -386,9 +386,21 @@ A run with no samples may produce no display file; an existing file alone does n
 | `json` | One JSON line per collection window; streaming collection may emit multiple lines | Preserve windows, sample labels, and signed values |
 | `speedscope` | Speedscope profile JSON | Inspect the profile interactively at speedscope.app or in any Speedscope viewer |
 | `chrometrace` | Chrome tracing JSON | Load the collection into `chrome://tracing` or Perfetto; the timeline is synthesised from the sample unit, so it does not preserve the real event order or concurrency |
+| `perfetto` | `profile_*.pftrace` with native on-CPU sample timestamps and stacks | Zoom into real sample times and select a range to inspect its flame graph in Perfetto |
 | `remote-store` | Uploads pprof-compatible data through a Unix socket without a local flame graph | HUATUO storage integration; not for offline viewing |
 
 `chrometrace` only accepts time-based profiles (CPU and off-CPU); `--type=memory` is rejected. `speedscope` has no such restriction.
+
+### Inspect on-CPU stacks over time
+
+```bash
+sudo _output/bin/profiler --type cpu --language c --cpu-list 2 \
+  --duration 10 --freq 99 --output-format perfetto --output-path ./cpu.pftrace
+```
+
+Open the capture in Perfetto UI 59.1 or newer. Expand a thread's callstack tracks to inspect an individual sample or select a time range for a flame graph. The timeline uses the kernel's monotonic sample timestamps. The flame graph uses the samples' estimated CPU time as its weight. [Perfetto callstack timeline](https://perfetto.dev/blog/perfetto-v59#-new-ways-to-look-at-profiles-in-the-ui)
+
+Find the requested frequency, target sampling interval, and reported lost samples under **Overview → Metadata**. At 99 Hz, the target interval per CPU is about 10.1 ms. Zooming further can identify one sample or reveal a range with no observations. Perfetto exports individual observations. `--aggr-interval` controls the window for aggregate outputs.
 
 ### Flame Graphs
 

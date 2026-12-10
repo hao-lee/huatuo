@@ -1064,18 +1064,91 @@ func TestFrozenDrainSynchronizationFailurePreservesUnreadRing(t *testing.T) {
 
 func TestExtractNativeEvent(t *testing.T) {
 	base := &abi.ProfilerEventBase{Value: 7}
-	got, cpu, err := extractNativeEvent(base)
-	if err != nil || got != base || cpu != nil {
-		t.Fatalf("base=%p cpu=%v err=%v", got, cpu, err)
+	got, observation, err := extractNativeEvent(base)
+	if err != nil || got != base || observation != nil {
+		t.Fatalf("base=%p observation=%v err=%v", got, observation, err)
 	}
 	onCPU := &abi.ProfilerOnCPUEvent{CPU: 0}
-	got, cpu, err = extractNativeEvent(onCPU)
-	if err != nil || got != &onCPU.Base || cpu == nil || *cpu != 0 {
-		t.Fatalf("on-CPU source=%p cpu=%v err=%v", got, cpu, err)
+	got, observation, err = extractNativeEvent(onCPU)
+	if err != nil || got != &onCPU.Base || observation != onCPU {
+		t.Fatalf("on-CPU source=%p observation=%v err=%v", got, observation, err)
 	}
 	for _, record := range []any{nil, 42, (*abi.ProfilerEventBase)(nil), (*abi.ProfilerOnCPUEvent)(nil)} {
 		if _, _, err := extractNativeEvent(record); err == nil {
 			t.Fatalf("accepted invalid event %T", record)
 		}
+	}
+}
+
+func TestNativeOnCPUObservations(t *testing.T) {
+	event := &abi.ProfilerOnCPUEvent{
+		Base: abi.ProfilerEventBase{
+			PIDTGID: uint64(140)<<32 | 141, Kernstack: -1, Userstack: -1, Value: 1,
+		},
+		KernelObservedNS: 12_340_001,
+		CPU:              0,
+	}
+	for _, keepObservations := range []bool{false, true} {
+		processor := nativeSampleProcessor{
+			mode:             profiling.ModeOnCPU,
+			keepObservations: keepObservations,
+			kernelCache:      make(map[int32][]types.ProfileFrame),
+			userCache:        make(map[userStackCacheKey][]types.ProfileFrame),
+		}
+		var batch *pipeline.SampleBatch
+		err := processor.enqueueSamples([]any{event}, func(value int64) (int64, error) {
+			return value * 10_101_010, nil
+		}, func(next *pipeline.SampleBatch) error {
+			batch = next
+			return nil
+		})
+		if err != nil || batch == nil || len(batch.Samples) != 1 || batch.Samples[0].Value != 10_101_010 {
+			t.Fatalf("wrong batch: %+v, err=%v", batch, err)
+		}
+		if !keepObservations {
+			if batch.Observations != nil {
+				t.Fatalf("windowed profiling retained observations: %+v", batch.Observations)
+			}
+			continue
+		}
+		if len(batch.Observations) != 1 {
+			t.Fatalf("wrong observations: %+v", batch.Observations)
+		}
+		observation := batch.Observations[0]
+		if observation.TimestampNS != event.KernelObservedNS || observation.PIDTGID != event.Base.PIDTGID || observation.CPU != 0 {
+			t.Fatalf("wrong sample observation: %+v", observation)
+		}
+	}
+}
+
+func BenchmarkNativeOnCPUBatch(b *testing.B) {
+	event := &abi.ProfilerOnCPUEvent{
+		Base:             abi.ProfilerEventBase{PIDTGID: uint64(140)<<32 | 141, Value: 1},
+		KernelObservedNS: 12_340_001,
+	}
+	events := make([]any, pipeline.MaxBatchSamples)
+	for i := range events {
+		events[i] = event
+	}
+	for _, mode := range [...]struct {
+		name             string
+		keepObservations bool
+	}{{name: "windowed"}, {name: "perfetto", keepObservations: true}} {
+		b.Run(mode.name, func(b *testing.B) {
+			processor := nativeSampleProcessor{
+				mode:             profiling.ModeOnCPU,
+				keepObservations: mode.keepObservations,
+				kernelCache:      map[int32][]types.ProfileFrame{0: {{Name: "kernel"}}},
+				userCache:        map[userStackCacheKey][]types.ProfileFrame{{PID: 140}: {{Name: "user"}}},
+			}
+			convert := func(value int64) (int64, error) { return value * 10_101_010, nil }
+			enqueue := func(*pipeline.SampleBatch) error { return nil }
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := processor.enqueueSamples(events, convert, enqueue); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

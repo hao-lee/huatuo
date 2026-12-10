@@ -165,6 +165,7 @@ func (p *cpuNativeProfiler) Start(ctx context.Context) error {
 
 		return readerErr
 	}
+	ringCtx.keepObservations = cfg.KeepObservations
 
 	var attachErr error
 	if offCPU {

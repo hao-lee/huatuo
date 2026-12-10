@@ -26,6 +26,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/encoding/protowire"
+
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 
 	output "github.com/ccfos/huatuo/internal/profiling/formatter"
@@ -105,6 +107,146 @@ func TestPipelineRunDrainsAcceptedRecords(t *testing.T) {
 	if len(f.windows) != 1 || f.windows[0].Aggregated.Samples[0].Value != 2 {
 		t.Fatalf("windows=%v", f.windows)
 	}
+}
+
+func TestPipelinePreservesPerfettoObservations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "capture.pftrace")
+	f, err := factory.NewFormatter(output.Config{
+		Format: output.FormatPerfetto, Destination: path, FrequencyHz: 99,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	cfg := pipelineConfig(f)
+	cfg.ProfileType = "process_cpu:cpu:nanoseconds:cpu:nanoseconds"
+	cfg.AggregationMode = AggregationModeStreaming
+	p := NewPipeline(cfg)
+	enqueue := func(batch *SampleBatch) error { return p.Enqueue(t.Context(), batch) }
+	const pidTGID = uint64(140)<<32 | 141
+	// Arrival order is A, A, B. Real time order is A, B, A, with a gap
+	// deliberately unrelated to the estimated per-sample CPU time.
+	for _, item := range [...]struct {
+		name string
+		ts   uint64
+		cpu  uint32
+	}{{"A", 1_000_000_000, 0}, {"A", 1_040_500_000, 0}, {"B", 1_003_100_000, 2}} {
+		observation := output.SampleObservation{TimestampNS: item.ts, PIDTGID: pidTGID, CPU: item.cpu}
+		var builder BatchBuilder
+		sample := aggregation.Sample{KernelFrames: []types.ProfileFrame{{Name: item.name}}, Value: 10_101_010}
+		if err := builder.AppendObserved(&sample, observation, enqueue); err != nil {
+			t.Fatal(err)
+		}
+		if err := builder.Flush(enqueue); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := enqueue(&SampleBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	if err := p.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("trace became visible before completion: %v", err)
+	}
+	if err := f.Complete(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	trace, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var timestamps, stackIDs, cpus []uint64
+	var names []string
+	metadata := make(map[string]uint64)
+	var estimatedTimeUnit uint64
+	for _, packet := range readPerfettoFields(t, trace)[1] {
+		fields := readPerfettoFields(t, packet.data)
+		for _, encoded := range fields[59] {
+			defaults := readPerfettoFields(t, encoded.data)
+			stackDefaults := readPerfettoFields(t, defaults[100][0].data)
+			estimatedTimeUnit = readPerfettoFields(t, stackDefaults[2][0].data)[3][0].number
+		}
+		for _, encoded := range fields[12] {
+			for _, function := range readPerfettoFields(t, encoded.data)[5] {
+				names = append(names, string(readPerfettoFields(t, function.data)[2][0].data))
+			}
+		}
+		for _, encoded := range fields[135] {
+			sample := readPerfettoFields(t, encoded.data)
+			task := readPerfettoFields(t, sample[1][0].data)
+			if task[2][0].number != 140 || task[3][0].number != 141 || sample[11][0].number != 10_101_010 {
+				t.Fatalf("wrong task identity or weight: task=%v sample=%v", task, sample)
+			}
+			if fields[58][0].number != 11 {
+				t.Fatalf("sample is missing the Perfetto file clock: %v", fields[58])
+			}
+			timestamps = append(timestamps, fields[8][0].number)
+			stackIDs = append(stackIDs, sample[6][0].number)
+			cpus = append(cpus, readPerfettoFields(t, sample[3][0].data)[2][0].number)
+		}
+		for _, encoded := range fields[126] {
+			for _, attribute := range readPerfettoFields(t, encoded.data)[1] {
+				kv := readPerfettoFields(t, attribute.data)
+				if n := kv[2]; len(n) == 1 {
+					metadata[string(kv[1][0].data)] = n[0].number
+				}
+			}
+		}
+	}
+	if !slices.Equal(timestamps, []uint64{1_000_000_000, 1_040_500_000, 1_003_100_000}) ||
+		!slices.Equal(stackIDs, []uint64{1, 1, 2}) || !slices.Equal(cpus, []uint64{0, 0, 2}) ||
+		!slices.Equal(names, []string{"A_[k]", "B_[k]"}) {
+		t.Fatalf("wrong samples: timestamps=%v callstacks=%v cpus=%v frames=%v", timestamps, stackIDs, cpus, names)
+	}
+	if metadata["huatuo.requested_frequency_hz"] != 99 || metadata["huatuo.target_sample_interval_ns"] != 10_101_010 ||
+		metadata["huatuo.samples"] != 3 || metadata["huatuo.reported_lost_samples"] != 2 {
+		t.Fatalf("wrong trace metadata %v", metadata)
+	}
+	if estimatedTimeUnit != 1 {
+		t.Fatalf("Perfetto CPU timebase must use nanoseconds, got %d", estimatedTimeUnit)
+	}
+}
+
+type perfettoField struct {
+	number uint64
+	data   []byte
+}
+
+func readPerfettoFields(t *testing.T, message []byte) map[protowire.Number][]perfettoField {
+	t.Helper()
+	fields := make(map[protowire.Number][]perfettoField)
+	for len(message) != 0 {
+		num, typ, tagLength := protowire.ConsumeTag(message)
+		if tagLength < 0 {
+			t.Fatal(protowire.ParseError(tagLength))
+		}
+		message = message[tagLength:]
+		var field perfettoField
+		var length int
+		switch typ {
+		case protowire.VarintType:
+			field.number, length = protowire.ConsumeVarint(message)
+		case protowire.BytesType:
+			field.data, length = protowire.ConsumeBytes(message)
+		default:
+			t.Fatalf("unexpected protobuf wire type %v in Perfetto trace", typ)
+		}
+		if length < 0 {
+			t.Fatal(protowire.ParseError(length))
+		}
+		fields[num] = append(fields[num], field)
+		message = message[length:]
+	}
+	return fields
 }
 
 func TestPipelineEnqueueFullQueue(t *testing.T) {

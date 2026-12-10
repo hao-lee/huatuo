@@ -222,11 +222,12 @@ func validateCommonOptions(ctx *cli.Context) error {
 		}
 	}
 
-	if err := validateAggregationWindow(ctx.Int("duration"), ctx.Int("aggr-interval")); err != nil {
-		return err
-	}
-
 	format, path := ctx.String("output-format"), ctx.String("output-path")
+	if format != string(output.FormatPerfetto) {
+		if err := validateAggregationWindow(ctx.Int("duration"), ctx.Int("aggr-interval")); err != nil {
+			return err
+		}
+	}
 	if format == string(output.FormatTUI) {
 		if err := output.ValidateTUIDestination(path); err != nil {
 			return err
@@ -269,6 +270,9 @@ func validateProfilerFlagCompatibility(ctx *cli.Context, lang profiling.Language
 		return err
 	}
 	offCPU := nativeCPU && cpuMode == profiling.ModeOffCPU
+	if ctx.String("output-format") == string(output.FormatPerfetto) && (!nativeCPU || offCPU) {
+		return fmt.Errorf("--output-format=perfetto requires native CPU profiling with --cpu-mode=oncpu")
+	}
 
 	if cpuMode == profiling.ModeOffCPU && !nativeCPU {
 		return fmt.Errorf("--cpu-mode=offcpu is supported only by native CPU profiling")
@@ -332,6 +336,11 @@ func validateProfilerFlagCompatibility(ctx *cli.Context, lang profiling.Language
 func validateOutputFormat(format string, profileType profiling.Type) error {
 	switch format {
 	case "collapsed", "flamegraph", "svg", "tui", "json", "speedscope", "remote-store":
+		return nil
+	case string(output.FormatPerfetto):
+		if profileType != profiling.TypeCPU {
+			return fmt.Errorf("--output-format=perfetto requires native CPU profiling with --cpu-mode=oncpu")
+		}
 		return nil
 	case "chrometrace":
 		// The trace formatter derives event durations from the sample unit, and

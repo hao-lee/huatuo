@@ -40,11 +40,14 @@ func loadConfig(cliCtx *cli.Context) (*commandConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	interval, err := parseSeconds("aggr-interval", cliCtx.Int("aggr-interval"))
-	if err != nil {
-		return nil, err
-	}
 	outputFormat := output.OutputFormat(cliCtx.String("output-format"))
+	var interval time.Duration
+	if outputFormat != output.FormatPerfetto {
+		interval, err = parseSeconds("aggr-interval", cliCtx.Int("aggr-interval"))
+		if err != nil {
+			return nil, err
+		}
+	}
 
 	outputPath := cliCtx.String("output-path")
 	var cpuIDs []int
@@ -94,6 +97,7 @@ func loadConfig(cliCtx *cli.Context) (*commandConfig, error) {
 			AggregationInterval:  interval,
 			CPUIDs:               cpuIDs,
 			RequireHardwarePMU:   cliCtx.Bool("require-hardware-pmu"),
+			KeepObservations:     outputFormat == output.FormatPerfetto,
 
 			Type:                      typ,
 			ContainerID:               cliCtx.String("container-id"),

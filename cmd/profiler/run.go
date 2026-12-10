@@ -74,6 +74,7 @@ func runAction(cliCtx *cli.Context, signalLog *bytes.Buffer) error {
 		ID:                  cfg.TaskID,
 		Duration:            cfg.Provider.Duration,
 		AggregationInterval: cfg.Provider.AggregationInterval,
+		FrequencyHz:         cfg.Provider.Freq,
 		OutputFormat:        cfg.Output.Format,
 		OutputDestination:   cfg.Output.Destination,
 		Signals:             signals,

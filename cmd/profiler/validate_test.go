@@ -247,6 +247,21 @@ func TestValidateProfilerFlagCompatibility(t *testing.T) {
 		},
 		{name: "native CPU thread group", language: "go", typ: "cpu", args: []string{"--thread-group"}},
 		{name: "native memory thread group", language: "c", typ: "memory", args: []string{"--thread-group"}},
+		{name: "native on-CPU Perfetto", language: "go", typ: "cpu", args: []string{"--output-format", "perfetto"}},
+		{
+			name:      "native off-CPU Perfetto",
+			language:  "c",
+			typ:       "cpu",
+			args:      []string{"--output-format", "perfetto", "--cpu-mode", "offcpu"},
+			wantError: "--output-format=perfetto requires native CPU profiling with --cpu-mode=oncpu",
+		},
+		{
+			name:      "Java Perfetto",
+			language:  "java",
+			typ:       "cpu",
+			args:      []string{"--output-format", "perfetto"},
+			wantError: "--output-format=perfetto requires native CPU profiling with --cpu-mode=oncpu",
+		},
 		{
 			name:      "native exec path",
 			language:  "c",
@@ -313,7 +328,7 @@ func TestOffCPUStatsFlag(t *testing.T) {
 }
 
 func TestValidateOutputFormat(t *testing.T) {
-	for _, format := range []string{"collapsed", "flamegraph", "svg", "json", "speedscope", "chrometrace", "remote-store"} {
+	for _, format := range []string{"collapsed", "flamegraph", "svg", "json", "speedscope", "chrometrace", "perfetto", "remote-store"} {
 		require.NoError(t, validateOutputFormat(format, profiling.TypeCPU))
 	}
 	require.NoError(t, validateOutputFormat("chrometrace", profiling.TypeCPU))

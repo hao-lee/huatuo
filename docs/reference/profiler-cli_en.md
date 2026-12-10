@@ -19,10 +19,10 @@ Specify `--output-format` explicitly when collecting samples. You can omit `--ou
 | `--pid`, `-p` | None | Collection | Target PID; Java and Python accept comma-separated PIDs, native collection accepts at most one |
 | `--container-id` | None | Collection | Target container ID; native CPU combines it with `--pid` as an AND filter using the host PID; otherwise mutually exclusive with `--pid` |
 | `--duration`, `-d` | `10` | Collection | Total collection duration in seconds, minimum 1 |
-| `--aggr-interval` | `10` | Collection | Aggregation interval in seconds; cannot exceed duration |
+| `--aggr-interval` | `10` | Aggregate output | Aggregation interval in seconds; cannot exceed duration |
 | `--freq`, `-F` | `99` | CPU | Samples per second; Java maximum: 1000 |
 | `--output-path` | Optional for TUI | Collection | Local file, directory, or `stdout`. Use a Unix socket for `remote-store`. End new directory paths with `/`. Specify a path explicitly for other formats |
-| `--output-format` | Required | Collection | `collapsed`, `flamegraph`, `svg`, `tui`, `json`, `speedscope`, `chrometrace` or `remote-store`. `chrometrace` requires a time-based profile |
+| `--output-format` | Required | Collection | `collapsed`, `flamegraph`, `svg`, `tui`, `json`, `speedscope`, `chrometrace`, `perfetto`, or `remote-store`. `chrometrace` requires a time-based profile. `perfetto` writes native on-CPU samples to a local file or directory |
 | `--tui-open FILE` | None | Report replay | Open a saved terminal flame graph report |
 | `--max-concurrent-procs` | `0` | Java, Python | Maximum concurrent collection child processes; `0` is unlimited |
 | `--tool-path` | None | Java, Python | Shared root directory for external tools; required |

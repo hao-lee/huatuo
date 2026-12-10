@@ -21,6 +21,7 @@ import (
 	"github.com/ccfos/huatuo/internal/bpf/abi"
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 	"github.com/ccfos/huatuo/internal/profiling/bpfmap"
+	output "github.com/ccfos/huatuo/internal/profiling/formatter"
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
@@ -37,10 +38,11 @@ func nativeProcessLabels(pid uint32, comm string) []types.ProfileLabel {
 
 // nativeSampleProcessor owns caches only for the lifetime of one drained ring.
 type nativeSampleProcessor struct {
-	mode        profiling.Mode
-	stacks      nativeStackResolver
-	kernelCache map[int32][]types.ProfileFrame
-	userCache   map[userStackCacheKey][]types.ProfileFrame
+	mode             profiling.Mode
+	keepObservations bool
+	stacks           nativeStackResolver
+	kernelCache      map[int32][]types.ProfileFrame
+	userCache        map[userStackCacheKey][]types.ProfileFrame
 }
 
 func (p *nativeSampleProcessor) enqueueSamples(
@@ -66,7 +68,7 @@ func (p *nativeSampleProcessor) enqueueSamples(
 	}
 
 	for _, record := range events {
-		base, cpu, err := extractNativeEvent(record)
+		base, onCPU, err := extractNativeEvent(record)
 		if err != nil {
 			return err
 		}
@@ -76,7 +78,7 @@ func (p *nativeSampleProcessor) enqueueSamples(
 			return err
 		}
 
-		if err := p.appendSymbolizedSample(&builder, base, cpu, value, enqueue); err != nil {
+		if err := p.appendSymbolizedSample(&builder, base, onCPU, value, enqueue); err != nil {
 			return err
 		}
 	}
@@ -84,9 +86,8 @@ func (p *nativeSampleProcessor) enqueueSamples(
 	return builder.Flush(enqueue)
 }
 
-// extractNativeEvent borrows the decoded event. CPU is present only for on-CPU
-// samples; nil must not be confused with CPU zero.
-func extractNativeEvent(record any) (*abi.ProfilerEventBase, *uint32, error) {
+// extractNativeEvent borrows the decoded event and exposes on-CPU metadata when present.
+func extractNativeEvent(record any) (*abi.ProfilerEventBase, *abi.ProfilerOnCPUEvent, error) {
 	switch event := record.(type) {
 	case *abi.ProfilerEventBase:
 		if event != nil {
@@ -94,7 +95,7 @@ func extractNativeEvent(record any) (*abi.ProfilerEventBase, *uint32, error) {
 		}
 	case *abi.ProfilerOnCPUEvent:
 		if event != nil {
-			return &event.Base, &event.CPU, nil
+			return &event.Base, event, nil
 		}
 	}
 
@@ -104,7 +105,7 @@ func extractNativeEvent(record any) (*abi.ProfilerEventBase, *uint32, error) {
 func (p *nativeSampleProcessor) appendSymbolizedSample(
 	builder *pipeline.BatchBuilder,
 	base *abi.ProfilerEventBase,
-	cpu *uint32,
+	onCPU *abi.ProfilerOnCPUEvent,
 	value int64,
 	enqueue func(*pipeline.SampleBatch) error,
 ) error {
@@ -137,8 +138,8 @@ func (p *nativeSampleProcessor) appendSymbolizedSample(
 	}
 
 	labels := nativeProcessLabels(pid, taskCommString(base.Comm))
-	if cpu != nil {
-		labels = append(labels, types.ProfileCPULabel(*cpu))
+	if onCPU != nil {
+		labels = append(labels, types.ProfileCPULabel(onCPU.CPU))
 	}
 
 	labels, err := types.NormalizeLabels(labels)
@@ -153,5 +154,15 @@ func (p *nativeSampleProcessor) appendSymbolizedSample(
 		Value:        value,
 	}
 
+	if p.keepObservations {
+		if onCPU == nil || onCPU.KernelObservedNS == 0 {
+			return fmt.Errorf("native on-CPU sample is missing its observation time")
+		}
+		return builder.AppendObserved(&sample, output.SampleObservation{
+			TimestampNS: onCPU.KernelObservedNS,
+			PIDTGID:     base.PIDTGID,
+			CPU:         onCPU.CPU,
+		}, enqueue)
+	}
 	return builder.Append(&sample, enqueue)
 }

@@ -27,6 +27,7 @@ type RunConfig struct {
 	// Duration limits collection, allowing final samples to be processed afterward.
 	Duration            time.Duration
 	AggregationInterval time.Duration
+	FrequencyHz         int
 	OutputFormat        output.OutputFormat
 	OutputDestination   string
 	// Signals is the command-owned signal subscription for this capture.

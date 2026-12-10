@@ -18,6 +18,7 @@ import (
 	"fmt"
 
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
+	output "github.com/ccfos/huatuo/internal/profiling/formatter"
 	"github.com/ccfos/huatuo/pkg/types"
 )
 
@@ -25,6 +26,7 @@ import (
 // Providers must not reuse delivered batches or retry automatically.
 type SampleBatch struct {
 	Samples        []aggregation.Sample
+	Observations   []output.SampleObservation
 	DroppedSamples map[string]uint64
 }
 
@@ -53,6 +55,18 @@ func (b *BatchBuilder) Append(sample *aggregation.Sample, enqueue func(*SampleBa
 	return nil
 }
 
+func (b *BatchBuilder) AppendObserved(
+	sample *aggregation.Sample,
+	observation output.SampleObservation,
+	enqueue func(*SampleBatch) error,
+) error {
+	if err := b.Append(sample, enqueue); err != nil {
+		return err
+	}
+	b.batch.Observations = append(b.batch.Observations, observation)
+	return nil
+}
+
 func (b *BatchBuilder) Flush(enqueue func(*SampleBatch) error) error {
 	if len(b.batch.Samples) == 0 {
 		return nil
@@ -72,6 +86,9 @@ func validateBatch(batch *SampleBatch) error {
 
 	if len(batch.Samples) > MaxBatchSamples {
 		return fmt.Errorf("profiling batch exceeds %d samples", MaxBatchSamples)
+	}
+	if len(batch.Observations) != 0 && len(batch.Observations) != len(batch.Samples) {
+		return fmt.Errorf("profiling observations must match the batch samples")
 	}
 
 	for reason := range batch.DroppedSamples {

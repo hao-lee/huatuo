@@ -41,6 +41,30 @@ func TestValidateDestination(t *testing.T) {
 	}
 }
 
+func TestStagedFileCancellationPreservesTarget(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "profile.pftrace")
+	require.NoError(t, os.WriteFile(path, []byte("previous"), 0o600))
+	d, err := NewLocalDestination(Config{Format: FormatPerfetto, Destination: path})
+	require.NoError(t, err)
+	staged, err := d.StageFile(".pftrace")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, staged.Close()) })
+	_, err = io.WriteString(staged, "incomplete")
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = staged.Commit(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NoError(t, staged.Close())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "previous", string(data))
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+}
+
 func TestValidateTUIDestination(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

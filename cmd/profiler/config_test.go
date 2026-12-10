@@ -103,6 +103,20 @@ func TestLoadConfig(t *testing.T) {
 	}
 }
 
+func TestLoadPerfettoConfig(t *testing.T) {
+	ctx := newValidationCLIContext(t, "--type", "cpu", "--language", "c", "--duration", "2", "--output-format", "perfetto", "--output-path", "cpu.pftrace")
+	if err := validateCommonOptions(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Provider.Duration != 2*time.Second || cfg.Provider.AggregationInterval != 0 || !cfg.Provider.KeepObservations {
+		t.Fatalf("incorrect Perfetto collection settings: %+v", cfg.Provider)
+	}
+}
+
 func TestParseSeconds(t *testing.T) {
 	const maxSeconds = int64(math.MaxInt64) / int64(time.Second)
 	for _, tc := range []struct {

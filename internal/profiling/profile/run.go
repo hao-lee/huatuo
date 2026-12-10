@@ -65,6 +65,7 @@ func run(
 		Destination: cfg.OutputDestination,
 		TaskID:      cfg.ID,
 		ToolName:    p.ToolName,
+		FrequencyHz: cfg.FrequencyHz,
 	})
 	if err != nil {
 		return fmt.Errorf("create profiling formatter: %w", err)

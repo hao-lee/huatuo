@@ -46,6 +46,7 @@ type ringBufferContext struct {
 	stackMapAID        uint32
 	stackMapBID        uint32
 	mode               profiling.Mode
+	keepObservations   bool
 	usym               *symbol.UsymResolver
 	synchronizeWriters func() error
 
@@ -252,7 +253,8 @@ func (r *ringBufferContext) drainRingBuffer(
 	convert func(int64) (int64, error),
 ) (accounted, expected uint64, returnErr error) {
 	processor := nativeSampleProcessor{
-		mode: r.mode,
+		mode:             r.mode,
+		keepObservations: r.keepObservations,
 		stacks: nativeStackResolver{
 			bpf:                r.bpf,
 			usym:               r.usym,

@@ -383,9 +383,21 @@ _output/bin/profiler \
 | `json` | 每个采集窗口一行 JSON，流式采集可输出多行 | 保留窗口、样本标签和有符号值 |
 | `speedscope` | Speedscope 格式的 profile JSON | 在 speedscope.app 或任意 Speedscope 查看器中交互分析 |
 | `chrometrace` | Chrome tracing 格式 JSON | 导入 `chrome://tracing` 或 Perfetto 查看；时间轴由样本单位合成，不代表真实事件顺序或并发关系 |
+| `perfetto` | `profile_*.pftrace`；原生 on-CPU 逐样本时间戳与调用栈 | 在 Perfetto 中放大真实时间轴，框选时间段查看该区间的火焰图 |
 | `remote-store` | 不生成本地火焰图，通过 Unix socket 上传 pprof 兼容数据 | 接入 HUATUO 存储链路时使用，不适合离线查看 |
 
 `chrometrace` 只能用于带时间单位的采集（CPU、off-CPU），`--type=memory` 会被直接拒绝；`speedscope` 不受这个限制。
+
+### 按时间查看 on-CPU 栈
+
+```bash
+sudo _output/bin/profiler --type cpu --language c --cpu-list 2 \
+  --duration 10 --freq 99 --output-format perfetto --output-path ./cpu.pftrace
+```
+
+在 Perfetto UI 59.1 或更新版本中打开报告。展开线程的调用栈轨道，可以点选单个样本或框选时间段生成火焰图。横轴使用内核记录的单调时间戳，选区火焰图按样本权重估算 CPU 时间。 [Perfetto 调用栈时间轴](https://perfetto.dev/blog/perfetto-v59#-new-ways-to-look-at-profiles-in-the-ui)
+
+在 **Overview → Metadata** 可查看目标频率、目标采样间隔和已报告的丢样数。99 Hz 的单 CPU 目标间隔约为 10.1 ms。放大到更细的区间可以定位单个采样点，该区间也可能没有样本。输出为逐样本记录，`--aggr-interval` 只用于聚合输出。
 
 ### 火焰图
 

@@ -18,6 +18,7 @@ package formatter
 import (
 	"context"
 
+	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 	"github.com/ccfos/huatuo/pkg/types"
 )
 
@@ -33,6 +34,7 @@ const (
 	FormatJSON        OutputFormat = "json"
 	FormatSpeedscope  OutputFormat = "speedscope"
 	FormatChromeTrace OutputFormat = "chrometrace"
+	FormatPerfetto    OutputFormat = "perfetto"
 	FormatRemoteStore OutputFormat = "remote-store" // upload to a remote storage backend
 )
 
@@ -51,6 +53,20 @@ type Formatter interface {
 	Close() error
 }
 
+// SampleObservation carries native on-CPU data that window aggregation discards.
+type SampleObservation struct {
+	TimestampNS uint64
+	PIDTGID     uint64
+	CPU         uint32
+}
+
+// ObservationFormatter consumes symbolized samples before window aggregation.
+// Each observation belongs to the sample at the same index. Both slices are borrowed.
+type ObservationFormatter interface {
+	Formatter
+	AddObservations(ctx context.Context, samples []aggregation.Sample, observations []SampleObservation, dropped uint64) error
+}
+
 // Viewer optionally displays output prepared by Complete. View runs only after
 // Complete succeeds and the runner ends the finalization timeout.
 type Viewer interface {
@@ -65,4 +81,5 @@ type Config struct {
 	Destination string
 	TaskID      string
 	ToolName    string
+	FrequencyHz int
 }

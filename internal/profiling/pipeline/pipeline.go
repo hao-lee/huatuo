@@ -42,6 +42,7 @@ type queuedBatch struct {
 // The caller stops and waits for the producer before closing input.
 type Pipeline struct {
 	formatter           output.Formatter
+	observationOutput   output.ObservationFormatter
 	aggregationMode     AggregationMode
 	aggregationInterval time.Duration
 	tracerID            string
@@ -62,15 +63,19 @@ func NewPipeline(config *PipelineConfig) *Pipeline {
 		interval = defaultAggregationInterval
 	}
 
+	observationOutput, _ := config.Formatter.(output.ObservationFormatter)
 	p := &Pipeline{
 		formatter:           config.Formatter,
+		observationOutput:   observationOutput,
 		aggregationMode:     config.AggregationMode,
 		aggregationInterval: interval,
 		tracerID:            randomid.NewIfEmpty(config.TracerID),
 		containerID:         config.ContainerID,
 		profileType:         config.ProfileType,
 		queue:               make(chan queuedBatch, pipelineQueueCapacity),
-		aggregator:          aggregation.New(),
+	}
+	if observationOutput == nil {
+		p.aggregator = aggregation.New()
 	}
 
 	return p
@@ -111,7 +116,7 @@ func (p *Pipeline) Close() { close(p.queue) }
 // and cleanup of the formatter after Run returns.
 func (p *Pipeline) Run(ctx context.Context) error {
 	var tick <-chan time.Time
-	if p.aggregationMode == AggregationModeStreaming {
+	if p.observationOutput == nil && p.aggregationMode == AggregationModeStreaming {
 		ticker := time.NewTicker(p.aggregationInterval)
 		defer ticker.Stop()
 		tick = ticker.C
@@ -127,6 +132,9 @@ func (p *Pipeline) Run(ctx context.Context) error {
 			return ctx.Err()
 		case item, ok := <-p.queue:
 			if !ok {
+				if p.observationOutput != nil {
+					return nil
+				}
 				return p.snapshot(ctx, time.Now())
 			}
 
@@ -144,6 +152,9 @@ func (p *Pipeline) Run(ctx context.Context) error {
 func (p *Pipeline) consumeBatch(ctx context.Context, item queuedBatch) error {
 	batch := item.batch
 	dropped := batch.DroppedSamples[types.DropReasonCollection]
+	if p.observationOutput != nil {
+		return p.observationOutput.AddObservations(ctx, batch.Samples, batch.Observations, dropped)
+	}
 	if len(batch.Samples) == 0 && dropped == 0 {
 		return nil
 	}
