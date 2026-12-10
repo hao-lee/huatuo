@@ -48,7 +48,7 @@ func newOperationManager(t *testing.T) *operation.Manager {
 }
 
 func TestStartValidatesThenReportsExecutorUnavailable(t *testing.T) {
-	service, err := NewService(newOperationManager(t))
+	service, err := NewService(newOperationManager(t), "")
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -67,7 +67,7 @@ func TestStartValidatesThenReportsExecutorUnavailable(t *testing.T) {
 }
 
 func TestStartRejectsUnsupportedScopeBeforeAvailability(t *testing.T) {
-	service, err := NewService(newOperationManager(t))
+	service, err := NewService(newOperationManager(t), "")
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -86,11 +86,36 @@ func TestStartRejectsUnsupportedScopeBeforeAvailability(t *testing.T) {
 }
 
 func TestStartRejectsNilRequest(t *testing.T) {
-	service, err := NewService(newOperationManager(t))
+	service, err := NewService(newOperationManager(t), "")
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
 	if _, _, err := service.Start(t.Context(), nil); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("Start() error = %v, want ErrInvalidRequest", err)
+	}
+}
+
+func TestStartPyTorchTraceValidatesBeforeCheckingConfiguration(t *testing.T) {
+	service, err := NewService(newOperationManager(t), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := StartRequest{
+		RequestID: "pytorch-1",
+		Duration:  time.Second,
+		Scope:     observation.ScopeTypeHost,
+		Spec:      tracingdomain.Spec{Type: typePyTorch},
+	}
+	if _, _, err := service.Start(t.Context(), &request); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Start() without PID got %v, want ErrInvalidRequest", err)
+	}
+	request.PID = 12345
+	request.RequestID = "../pytorch-1"
+	if _, _, err := service.Start(t.Context(), &request); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Start() with a path in request ID got %v, want ErrInvalidRequest", err)
+	}
+	request.RequestID = "pytorch-1"
+	if _, _, err := service.Start(t.Context(), &request); !errors.Is(err, ErrPyTorchNotConfigured) {
+		t.Fatalf("Start() without an output directory got %v, want ErrPyTorchNotConfigured", err)
 	}
 }

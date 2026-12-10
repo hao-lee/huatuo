@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/ccfos/huatuo/internal/nodeagent/operation"
@@ -29,8 +30,10 @@ import (
 var (
 	// ErrInvalidRequest indicates that tracing parameters are inconsistent.
 	ErrInvalidRequest = errors.New("node tracing: invalid request")
-	// ErrNotImplemented indicates that no tracing executor is available.
+	// ErrNotImplemented indicates that the tracing executor is unavailable.
 	ErrNotImplemented = errors.New("node tracing: service not implemented")
+	// ErrPyTorchNotConfigured indicates PyTorch tracing is disabled on the node.
+	ErrPyTorchNotConfigured = errors.New("PyTorch tracing requires Operations.PyTorchTraceOutputDir")
 )
 
 // StartRequest contains one on-demand tracing request.
@@ -40,23 +43,24 @@ type StartRequest struct {
 	Scope       observation.Scope
 	ContainerID string
 	Spec        tracingdomain.Spec
+	PID         int32
 }
 
-// Service validates tracing requests without exposing internal tools.
+// Service validates tracing requests and starts supported Node operations.
 type Service struct {
-	manager *operation.Manager
+	manager               *operation.Manager
+	pytorchTraceOutputDir string
 }
 
 // NewService constructs the tracing protocol service.
-func NewService(manager *operation.Manager) (*Service, error) {
+func NewService(manager *operation.Manager, pytorchTraceOutputDir string) (*Service, error) {
 	if manager == nil {
 		return nil, errors.New("create node tracing service: operation manager is required")
 	}
-	return &Service{manager: manager}, nil
+	return &Service{manager: manager, pytorchTraceOutputDir: pytorchTraceOutputDir}, nil
 }
 
-// Start validates the protocol but creates no placeholder operation while the
-// executor is unavailable.
+// Start validates the request before registering an available executor.
 func (s *Service) Start(
 	_ context.Context,
 	request *StartRequest,
@@ -72,7 +76,21 @@ func (s *Service) Start(
 	} else if !errors.Is(err, operation.ErrNotFound) {
 		return nil, false, err
 	}
-	return nil, false, ErrNotImplemented
+	if request.Spec.Type != typePyTorch {
+		return nil, false, ErrNotImplemented
+	}
+	if s.pytorchTraceOutputDir == "" {
+		return nil, false, ErrPyTorchNotConfigured
+	}
+	return s.manager.Start(operation.StartRequest{
+		RequestID: request.RequestID,
+		Kind:      operation.KindTracing,
+		Executor: &pytorchExecutor{
+			pid:        request.PID,
+			duration:   request.Duration,
+			outputPath: filepath.Join(s.pytorchTraceOutputDir, request.RequestID+".json"),
+		},
+	})
 }
 
 func validateRequest(request *StartRequest) error {
@@ -81,6 +99,12 @@ func validateRequest(request *StartRequest) error {
 	}
 	if err := observation.ValidateScope(request.Scope, request.ContainerID); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
+	}
+	if request.Spec.Type == typePyTorch {
+		return validatePyTorchRequest(request)
+	}
+	if request.PID != 0 {
+		return fmt.Errorf("%w: PID is only supported for PyTorch tracing", ErrInvalidRequest)
 	}
 	if err := request.Spec.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)

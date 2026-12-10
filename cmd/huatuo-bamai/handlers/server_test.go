@@ -16,11 +16,24 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
+	apiv1 "github.com/ccfos/huatuo/apis/v1"
+	nodeapi "github.com/ccfos/huatuo/apis/v1/node"
+	"github.com/ccfos/huatuo/internal/dynolog"
+	nodetracing "github.com/ccfos/huatuo/internal/nodeagent/tracing"
 	"github.com/ccfos/huatuo/internal/pod"
 )
 
@@ -67,6 +80,152 @@ func TestNodeRouterTokenAuthentication(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNodePyTorchTrace(t *testing.T) {
+	daemonPath := os.Getenv("HUATUO_TEST_DYNOLOG")
+	if daemonPath == "" {
+		t.Skip("set HUATUO_TEST_DYNOLOG to the Dynolog executable in the PyTorch test environment")
+	}
+	daemon := exec.CommandContext(t.Context(), daemonPath, "--enable_ipc_monitor")
+	daemonLog := startPyTorchTestProcess(t, daemon)
+	dynologClient := dynolog.NewClient("")
+	require.Eventually(t, func() bool {
+		_, err := dynologClient.Version(t.Context())
+		return err == nil
+	}, 10*time.Second, 100*time.Millisecond, "Dynolog RPC did not become ready")
+
+	workload := exec.CommandContext(t.Context(), "python3", "-u", "-c", `
+import time
+import torch
+
+torch.set_num_threads(1)
+x = torch.ones((32, 32), device="cpu")
+while True:
+    torch.mm(x, x)
+    time.sleep(0.005)
+`)
+	workload.Env = append(workload.Environ(), "KINETO_USE_DAEMON=1", "SLURM_JOB_ID=")
+	if os.Geteuid() == 0 {
+		// Exercise the staging directory handoff when the agent and worker have different UIDs.
+		workload.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
+	}
+	startPyTorchTestProcess(t, workload)
+	pid := int32(workload.Process.Pid)
+	registered := fmt.Sprintf("Registered process (%d, ", pid)
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(daemonLog)
+		return err == nil && strings.Contains(string(data), registered)
+	}, 25*time.Second, 100*time.Millisecond, "Dynolog did not register worker %d", pid)
+
+	outputDir, err := os.MkdirTemp("", "huatuo-pytorch-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(outputDir) })
+	require.NoError(t, os.Chmod(outputDir, 0o711))
+	handler := newTestNodeAPIHandler(t, time.Second)
+	tracingService, err := nodetracing.NewService(handler.operationManager, outputDir)
+	require.NoError(t, err)
+	handler.tracing = tracingService
+	client, err := nodeapi.NewClientWithResponses(startNodeAPIServer(t, handler), nodeapi.WithRequestEditorFn(
+		func(_ context.Context, request *http.Request) error {
+			request.Header.Set("Authorization", "Bearer node-secret")
+			return nil
+		},
+	))
+	require.NoError(t, err)
+	request := nodeapi.StartOperationJSONRequestBody{
+		RequestID:       "pytorch-complete",
+		DurationSeconds: 1,
+		Kind:            nodeapi.OperationKindTracing,
+		Scope:           apiv1.ObservationScopeHost,
+	}
+	require.NoError(t, request.Spec.FromTracingOperationSpec(nodeapi.TracingOperationSpec{
+		Type: nodeapi.TracingTypePyTorch,
+		PID:  &pid,
+	}))
+	created, err := client.StartOperationWithResponse(t.Context(), request)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, created.StatusCode(), string(created.Body))
+	require.Equal(t, nodeapi.OperationStatusPending, created.JSON202.Data.Status)
+	tracePath := filepath.Join(outputDir, request.RequestID+".json")
+	_, err = os.Stat(tracePath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	duplicate, err := client.StartOperationWithResponse(t.Context(), request)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, duplicate.StatusCode(), string(duplicate.Body))
+
+	state := waitForPyTorchOperation(t, client, request.RequestID, nodeapi.OperationStatusTerminal)
+	require.NotNil(t, state.Terminal)
+	require.Equal(t, nodeapi.OperationOutcomeCompleted, state.Terminal.Outcome, state.Terminal)
+	data, err := os.ReadFile(tracePath)
+	require.NoError(t, err)
+	var trace struct {
+		Events []struct {
+			Category string `json:"cat"`
+			Name     string `json:"name"`
+		} `json:"traceEvents"`
+	}
+	require.NoError(t, json.Unmarshal(data, &trace))
+	foundOperator := false
+	for _, event := range trace.Events {
+		if event.Category == "cpu_op" && event.Name == "aten::mm" {
+			foundOperator = true
+			break
+		}
+	}
+	require.True(t, foundOperator, "trace for PID %d has %d events but no aten::mm", pid, len(trace.Events))
+	t.Logf("Node operation %s published %d trace events including aten::mm", request.RequestID, len(trace.Events))
+
+	request.RequestID = "pytorch-stop"
+	created, err = client.StartOperationWithResponse(t.Context(), request)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, created.StatusCode(), string(created.Body))
+	waitForPyTorchOperation(t, client, request.RequestID, nodeapi.OperationStatusRunning)
+	stopped, err := client.StopOperationWithResponse(t.Context(), request.RequestID)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, stopped.StatusCode(), string(stopped.Body))
+	state = waitForPyTorchOperation(t, client, request.RequestID, nodeapi.OperationStatusTerminal)
+	require.NotNil(t, state.Terminal)
+	require.Equal(t, nodeapi.OperationOutcomeStopped, state.Terminal.Outcome, state.Terminal)
+	entries, err := os.ReadDir(outputDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "only the completed operation should leave a result")
+	require.Equal(t, filepath.Base(tracePath), entries[0].Name())
+}
+
+func startPyTorchTestProcess(t *testing.T, cmd *exec.Cmd) string {
+	t.Helper()
+	logPath := filepath.Join(t.TempDir(), "process.log")
+	output, err := os.Create(logPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = output.Close() })
+	cmd.Stdout, cmd.Stderr = output, output
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		if t.Failed() {
+			data, _ := os.ReadFile(logPath)
+			t.Logf("%s output:\n%s", filepath.Base(cmd.Path), data)
+		}
+	})
+	return logPath
+}
+
+func waitForPyTorchOperation(t *testing.T, client *nodeapi.ClientWithResponses, requestID string, want nodeapi.OperationStatus) nodeapi.Operation {
+	t.Helper()
+	for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		response, err := client.GetOperationWithResponse(t.Context(), requestID)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, response.StatusCode(), string(response.Body))
+		state := response.JSON200.Data
+		if state.Status == want {
+			return state
+		}
+		require.NotEqual(t, nodeapi.OperationStatusTerminal, state.Status, state.Terminal)
+	}
+	t.Fatalf("node operation %s did not reach %s", requestID, want)
+	return nodeapi.Operation{}
 }
 
 func startNodeAPIServer(t *testing.T, nodeHandler *NodeAPIHandler) string {

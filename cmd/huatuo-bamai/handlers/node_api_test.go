@@ -77,7 +77,7 @@ func newTestNodeServices(
 	if err != nil {
 		t.Fatalf("profiling.NewService() error = %v", err)
 	}
-	tracingService, err := nodetracing.NewService(manager)
+	tracingService, err := nodetracing.NewService(manager, "")
 	if err != nil {
 		t.Fatalf("tracing.NewService() error = %v", err)
 	}
