@@ -37,6 +37,10 @@ type Client struct {
 	address string
 }
 
+type rpcRequest struct {
+	Function string `json:"fn"`
+}
+
 // NewClient creates a client for address. An empty address uses the local daemon.
 func NewClient(address string) *Client {
 	if address == "" {
@@ -50,7 +54,8 @@ func (c *Client) Version(ctx context.Context) (string, error) {
 	var response struct {
 		Version string `json:"version"`
 	}
-	if err := c.call(ctx, "getVersion", &response); err != nil {
+	request := rpcRequest{Function: "getVersion"}
+	if err := c.call(ctx, request.Function, request, &response); err != nil {
 		return "", err
 	}
 	if response.Version == "" {
@@ -64,7 +69,8 @@ func (c *Client) Status(ctx context.Context) (int, error) {
 	var response struct {
 		Status *int `json:"status"`
 	}
-	if err := c.call(ctx, "getStatus", &response); err != nil {
+	request := rpcRequest{Function: "getStatus"}
+	if err := c.call(ctx, request.Function, request, &response); err != nil {
 		return 0, err
 	}
 	if response.Status == nil {
@@ -73,17 +79,15 @@ func (c *Client) Status(ctx context.Context) (int, error) {
 	return *response.Status, nil
 }
 
-func (c *Client) call(ctx context.Context, function string, response any) error {
-	request, err := json.Marshal(struct {
-		Function string `json:"fn"`
-	}{Function: function})
+func (c *Client) call(ctx context.Context, function string, request, response any) error {
+	requestPayload, err := json.Marshal(request)
 	if err != nil {
 		return fmt.Errorf("dynolog %s: encode request: %w", function, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, rpcTimeout)
 	defer cancel()
 
-	payload, err := c.exchange(ctx, request)
+	payload, err := c.exchange(ctx, requestPayload)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return fmt.Errorf("dynolog %s: %w", function, ctxErr)

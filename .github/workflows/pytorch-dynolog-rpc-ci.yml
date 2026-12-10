@@ -20,3 +20,22 @@ jobs:
         run: test -z "$(gofmt -l internal/dynolog integration/dynolog)"
       - name: Test Dynolog RPC over TCP
         run: go test -mod=vendor -race -count=1 -timeout=30s -v ./integration/dynolog
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install CPU PyTorch and extract Dynolog
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch==2.10.0+cpu'
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/dynolog.deb" \
+            https://github.com/facebookincubator/dynolog/releases/download/v0.5.0/dynolog_0.5.0-0-amd64.deb
+          dpkg-deb -x "$RUNNER_TEMP/dynolog.deb" "$RUNNER_TEMP/dynolog"
+      - name: Trigger a real PyTorch CPU trace
+        run: |
+          go test -mod=vendor -race -c -o "$RUNNER_TEMP/dynolog.test" ./integration/dynolog
+          # Dynolog v0.5.0 listens on all addresses. Keep its RPC and IPC inside this test namespace.
+          sudo env "PATH=$PATH" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" TMPDIR=/tmp \
+            "HUATUO_TEST_DYNOLOG=$RUNNER_TEMP/dynolog/usr/local/bin/dynolog" \
+            unshare --net -- bash -ec '
+              ip link set lo up
+              exec "$1" -test.run="^TestRPCTraceWithPyTorch$" -test.timeout=75s -test.v
+            ' bash "$RUNNER_TEMP/dynolog.test"
