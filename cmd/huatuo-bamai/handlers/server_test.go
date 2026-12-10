@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -105,6 +106,10 @@ while True:
     time.sleep(0.005)
 `)
 	workload.Env = append(workload.Environ(), "KINETO_USE_DAEMON=1", "SLURM_JOB_ID=")
+	if os.Geteuid() == 0 {
+		// Exercise the staging directory handoff when the agent and worker have different UIDs.
+		workload.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
+	}
 	startPyTorchTestProcess(t, workload)
 	pid := int32(workload.Process.Pid)
 	registered := fmt.Sprintf("Registered process (%d, ", pid)
@@ -113,7 +118,10 @@ while True:
 		return err == nil && strings.Contains(string(data), registered)
 	}, 25*time.Second, 100*time.Millisecond, "Dynolog did not register worker %d", pid)
 
-	outputDir := t.TempDir()
+	outputDir, err := os.MkdirTemp("", "huatuo-pytorch-")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(outputDir) })
+	require.NoError(t, os.Chmod(outputDir, 0o711))
 	handler := newTestNodeAPIHandler(t, time.Second)
 	tracingService, err := nodetracing.NewService(handler.operationManager, outputDir)
 	require.NoError(t, err)

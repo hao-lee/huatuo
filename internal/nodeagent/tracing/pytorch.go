@@ -72,12 +72,12 @@ func validatePyTorchRequest(request *StartRequest) error {
 
 func (e *pytorchExecutor) Start(ctx context.Context) (err error) {
 	outputDir := filepath.Dir(e.outputPath)
-	info, err := os.Stat(outputDir)
-	if err != nil {
+	var outputDirStat unix.Stat_t
+	if err := unix.Stat(outputDir, &outputDirStat); err != nil {
 		return fmt.Errorf("check PyTorch trace output directory: %w", err)
 	}
-	if !info.IsDir() || info.Mode().Perm()&0o022 != 0 {
-		return errors.New("PyTorch trace output directory must be a directory writable only by its owner")
+	if outputDirStat.Mode&unix.S_IFMT != unix.S_IFDIR || outputDirStat.Mode&0o022 != 0 || outputDirStat.Uid != uint32(os.Geteuid()) {
+		return errors.New("PyTorch trace output directory must be owned and writable only by the node agent user")
 	}
 	if _, err := os.Lstat(e.outputPath); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {

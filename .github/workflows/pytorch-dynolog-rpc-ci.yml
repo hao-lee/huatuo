@@ -17,7 +17,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Check Go formatting
-        run: test -z "$(gofmt -l internal/dynolog integration/dynolog)"
+        run: test -z "$(gofmt -l internal/dynolog integration/dynolog internal/nodeagent/tracing cmd/huatuo-bamai)"
       - name: Test Dynolog RPC over TCP
         run: go test -mod=vendor -race -count=1 -timeout=30s -v ./integration/dynolog
       - name: Install Huatuo generation tools
@@ -31,12 +31,7 @@ jobs:
       - name: Generate Huatuo sources
         run: |
           make gen-build
-          git diff --binary -- apis/v1/node > "$RUNNER_TEMP/node-openapi.patch"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: node-openapi-patch
-          path: ${{ runner.temp }}/node-openapi.patch
-          if-no-files-found: error
+          git diff --exit-code -- apis/v1/node
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
