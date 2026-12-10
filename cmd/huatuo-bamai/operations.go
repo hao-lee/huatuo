@@ -64,7 +64,7 @@ func startOperations(d *Daemon) (func(context.Context) error, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create profiling operation service: %w", err)
 	}
-	tracingService, err := nodetracing.NewService(manager)
+	tracingService, err := nodetracing.NewService(manager, cfg.Operations.PyTorchTraceOutputDir)
 	if err != nil {
 		return nil, fmt.Errorf("create tracing operation service: %w", err)
 	}
