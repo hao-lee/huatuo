@@ -439,11 +439,12 @@ components:
         - ProfilingModePhysicalUsage
     TracingType:
       type: string
-      enum: [networking_drop, io_tracing, tcp_retransmit]
+      enum: [networking_drop, io_tracing, tcp_retransmit, pytorch]
       x-enum-varnames:
         - TracingTypeNetworkingDrop
         - TracingTypeIO
         - TracingTypeTCPRetransmit
+        - TracingTypePyTorch
     OperationKind:
       type: string
       enum: [profiling, tracing]
@@ -527,6 +528,12 @@ components:
       properties:
         type:
           $ref: '#/components/schemas/TracingType'
+        pid:
+          description: Required for PyTorch tracing. PID of the PyTorch worker in the node PID namespace.
+          x-go-name: PID
+          type: integer
+          format: int32
+          minimum: 1
     StartOperationRequest:
       type: object
       additionalProperties: false

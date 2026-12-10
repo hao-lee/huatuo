@@ -173,7 +173,7 @@ curl -i -X PUT 'http://127.0.0.1:19704/v1/config' \
 
 #### 5.2 按需任务管理（Operations）
 
-`Operations` 为节点上的 Profiling 和 Tracing 提供统一的任务管理，包括并发限制、启动、停止、收尾和终态保留。当前按需 Tracing 尚无执行器，通过参数校验的新启动请求返回 `501`，不创建任务。
+`Operations` 为节点上的 Profiling 和 Tracing 提供统一的任务管理，包括并发限制、启动、停止、收尾和终态保留。节点 API 支持 PyTorch/Kineto 按需采集。其他 Tracing 类型通过参数校验后返回 `501`。
 
 ```toml
 # Shared lifecycle policy for on-demand operations.
@@ -183,6 +183,7 @@ curl -i -X PUT 'http://127.0.0.1:19704/v1/config' \
     # StopGracePeriodSeconds = 5
     # FinalizationTimeoutSeconds = 30
     # TerminalRetentionPeriodSeconds = 600
+    # PyTorchTraceOutputDir = "/tmp/huatuo-pytorch-traces"
 ```
 
 | 字段 | 说明 |
@@ -192,6 +193,7 @@ curl -i -X PUT 'http://127.0.0.1:19704/v1/config' \
 | `StopGracePeriodSeconds` | 停止任务时的等待期限，单位秒，默认 `5`，必须为正整数。 |
 | `FinalizationTimeoutSeconds` | 执行器收尾阶段的超时，单位秒，默认 `30`，必须为正整数。 |
 | `TerminalRetentionPeriodSeconds` | 任务结束后在节点内存中保留终态记录的时长，单位秒，默认 `600`，必须为正整数。到期后无法再通过任务接口查询该记录。 |
+| `PyTorchTraceOutputDir` | PyTorch trace 的绝对目录。默认留空，留空时 PyTorch 采集返回 `501`。重启 Node Agent 后生效。 |
 
 | 接口 | 用途 |
 | --- | --- |
@@ -200,6 +202,26 @@ curl -i -X PUT 'http://127.0.0.1:19704/v1/config' \
 | `POST /v1/operations/{request_id}/stop` | 请求停止任务。接受停止请求时返回 `202`；任务已在停止或已结束时返回 `200`。 |
 
 启动请求通过 `kind` 选择 `profiling` 或 `tracing`，通过 `duration_seconds` 指定执行时长。上述启动、停止和收尾超时分别作用于各自阶段，不替代执行时长。
+
+##### PyTorch 按需时间线
+
+在节点上启动启用了 `--enable_ipc_monitor` 的 Dynolog。Node Agent 通过 `127.0.0.1:1778` 访问它。以 `KINETO_USE_DAEMON=1` 启动支持 Kineto IPC 的 PyTorch，并使用已注册的 worker PID。worker 与 Node Agent 需共享 PID 命名空间，并通过同一个绝对路径访问输出目录。
+
+预先创建输出目录，由 Node Agent 用户拥有，并为 worker 用户保留目录遍历权限。例如，以 root 运行的 Node Agent 可使用权限 `0711` 的 `/tmp/huatuo-pytorch-traces`。目录路径须避开 `.json`、`..` 和换行。若 Kineto 构建限制按需输出目录，请使其允许该路径。采集成功后可从节点取回 `<request_id>.json`，用 Perfetto 打开。结果由 Node Agent 用户拥有，可按需清理。
+
+向 `POST /v1/operations` 提交以下 JSON。`request_id` 使用 1–128 位 ASCII 字母、数字、短横线或下划线。
+
+```json
+{
+  "request_id": "pytorch-worker-1",
+  "kind": "tracing",
+  "scope": "host",
+  "duration_seconds": 1,
+  "spec": {"type": "pytorch", "pid": 12345}
+}
+```
+
+Dynolog 确认排队后，任务等待 Kineto 导出。等待窗口包含采集时长及额外 30 秒的轮询和导出时间。文件发布后，查询接口才返回 `terminal.outcome = "completed"`。停止任务会停止节点等待并丢弃本次导出，已下发的采集仍可能在 worker 内运行至结束。
 
 #### 5.3 性能剖析（Profiling）
 

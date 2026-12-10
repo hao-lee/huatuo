@@ -10,7 +10,7 @@ permissions:
 jobs:
   dynolog-rpc:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -20,6 +20,23 @@ jobs:
         run: test -z "$(gofmt -l internal/dynolog integration/dynolog)"
       - name: Test Dynolog RPC over TCP
         run: go test -mod=vendor -race -count=1 -timeout=30s -v ./integration/dynolog
+      - name: Install Huatuo generation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - name: Generate Huatuo sources
+        run: |
+          make gen-build
+          git diff --binary -- apis/v1/node > "$RUNNER_TEMP/node-openapi.patch"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: node-openapi-patch
+          path: ${{ runner.temp }}/node-openapi.patch
+          if-no-files-found: error
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -29,13 +46,17 @@ jobs:
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/dynolog.deb" \
             https://github.com/facebookincubator/dynolog/releases/download/v0.5.0/dynolog_0.5.0-0-amd64.deb
           dpkg-deb -x "$RUNNER_TEMP/dynolog.deb" "$RUNNER_TEMP/dynolog"
-      - name: Trigger a real PyTorch CPU trace
+      - name: Build Huatuo Node Agent and test operation packages
         run: |
-          go test -mod=vendor -race -c -o "$RUNNER_TEMP/dynolog.test" ./integration/dynolog
+          go build -mod=vendor -o "$RUNNER_TEMP/huatuo-bamai" ./cmd/huatuo-bamai
+          go test -mod=vendor -count=1 -timeout=2m ./cmd/huatuo-bamai/... ./internal/nodeagent/operation ./internal/nodeagent/tracing
+      - name: Verify Node operations against a real PyTorch CPU worker
+        run: |
+          go test -mod=vendor -c -o "$RUNNER_TEMP/dynolog.test" ./cmd/huatuo-bamai/handlers
           # Dynolog v0.5.0 listens on all addresses. Keep its RPC and IPC inside this test namespace.
           sudo env "PATH=$PATH" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" TMPDIR=/tmp \
             "HUATUO_TEST_DYNOLOG=$RUNNER_TEMP/dynolog/usr/local/bin/dynolog" \
             unshare --net -- bash -ec '
               ip link set lo up
-              exec "$1" -test.run="^TestRPCTraceWithPyTorch$" -test.timeout=75s -test.v
+              exec "$1" -test.run="^TestNodePyTorchTrace$" -test.timeout=2m -test.v
             ' bash "$RUNNER_TEMP/dynolog.test"
