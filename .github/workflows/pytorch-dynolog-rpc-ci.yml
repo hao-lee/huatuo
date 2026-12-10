@@ -1,0 +1,22 @@
+name: PyTorch Dynolog RPC CI
+
+on:
+  push:
+    branches: [pytorch-dynolog-rpc-ci]
+
+permissions:
+  contents: read
+
+jobs:
+  dynolog-rpc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check Go formatting
+        run: test -z "$(gofmt -l internal/dynolog integration/dynolog)"
+      - name: Test Dynolog RPC over TCP
+        run: go test -mod=vendor -race -count=1 -timeout=30s -v ./integration/dynolog
