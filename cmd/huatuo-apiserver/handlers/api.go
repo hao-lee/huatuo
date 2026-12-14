@@ -131,6 +131,7 @@ func (h *APIHandler) CreateProfilingJob(
 			Mode:            profilingdomain.Mode(request.Body.Mode),
 			BinaryMatchPath: optionalValue(request.Body.BinaryMatchPath),
 			HostCPUList:     optionalValue(request.Body.HostCPUList),
+			PID:             optionalValue(request.Body.PID),
 		},
 	})
 	if err != nil {
@@ -461,7 +462,7 @@ func (h *APIHandler) StopTracingJob(
 
 func mapProfilingJob(source *job.Job) serverapi.ProfilingJob {
 	common := mapCommonJob(source)
-	return serverapi.ProfilingJob{
+	result := serverapi.ProfilingJob{
 		RequestID:       common.RequestID,
 		Hostname:        common.Hostname,
 		DurationSeconds: common.DurationSeconds,
@@ -479,6 +480,10 @@ func mapProfilingJob(source *job.Job) serverapi.ProfilingJob {
 		BinaryMatchPath: optionalString(source.Spec.Profiling.BinaryMatchPath),
 		HostCPUList:     optionalString(source.Spec.Profiling.HostCPUList),
 	}
+	if pid := source.Spec.Profiling.PID; pid != 0 {
+		result.PID = &pid
+	}
+	return result
 }
 
 func mapTracingJob(source *job.Job) serverapi.TracingJob {
@@ -731,9 +736,10 @@ func serverAPIError(err error) error {
 	}
 }
 
-func optionalValue[T ~string](value *T) T {
+func optionalValue[T ~string | int32](value *T) T {
 	if value == nil {
-		return ""
+		var zero T
+		return zero
 	}
 	return *value
 }

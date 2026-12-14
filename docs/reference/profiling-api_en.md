@@ -62,8 +62,8 @@ curl -sS \
 
 | Field | Description |
 | --- | --- |
-| `type` | Profiling type: `cpu`, `memory`, or `irq` |
-| `language` | Target language for CPU and memory; omitted for IRQ |
+| `type` | Profiling type: `cpu`, `memory`, `irq`, or `pytorch` |
+| `language` | Target language for CPU and memory; omitted for IRQ and PyTorch |
 | `modes` | Allowed `mode` values for this type/language combination |
 | `supports_binary_match` | Whether `binary_match_path` is allowed |
 | `supported_scopes` | Allowed `scope` values |
@@ -84,14 +84,15 @@ JSON parameters for `POST /v1/profiling`:
 
 | Parameter | Required | Description |
 | --- | --- | --- |
-| `type` | Yes | Profiling type: `cpu`, `memory`, or `irq` |
-| `language` | CPU and memory only | Target process language; omit for IRQ |
+| `type` | Yes | Profiling type: `cpu`, `memory`, `irq`, or `pytorch` |
+| `language` | CPU and memory only | Target process language; omit for IRQ and PyTorch |
 | `mode` | Yes | Mode declared by the capability table for the type and language |
 | `duration_seconds` | Yes | Collection duration in seconds |
 | `hostname` | Yes | Hostname of the node running the target process, used for scheduling |
 | `scope` | Yes | `host` or `container`, as allowed by the capability table |
 | `container_id` | For container scope | Target container ID |
 | `binary_match_path` | No | Executable-path match, when allowed by the capability table |
+| `pid` | PyTorch only | Required worker PID on the target node. Use `mode=timeline` and `scope=host`. |
 | `host_cpu_list` | No | Target host logical CPU list, such as `"1,3-10"`; omitted or empty means all CPUs |
 
 `host_cpu_list` uses the target host's logical CPU IDs for both `host` and `container` scopes. Container and CPU filters are intersected without changing the container cpuset or process affinity. It accepts one ID, comma-separated lists and inclusive ranges. Lists are sorted, deduplicated and adjacent IDs merged before storage. Leading and trailing whitespace is allowed; internal whitespace, negative IDs, reversed ranges and empty components are rejected. Input is limited to 65536 bytes and 65536 expanded entries before deduplication; IDs must be between 0 and 2147483647. The target node checks that selected CPUs are online at startup.
@@ -135,6 +136,25 @@ curl -sS -i \
     "hostname": "node-01"
   }' \
   "${API_BASE}/v1/profiling"
+```
+
+PyTorch timeline profiling
+
+Enable PyTorch profiling and register the worker as described in the [Node configuration](../configuration/huatuo-bamai-configuration_en.md). Use a user token with access to `/v1/profiling` and `/v1/profiling/**`. Only `host` scope is supported. Supply the positive worker PID on the target node. Each creation request gets a new Job ID.
+
+```bash
+auth="Authorization: Bearer ${API_TOKEN}"
+job_id=$(curl -fsS -H "$auth" -H "Content-Type: application/json" \
+  -d '{"hostname":"gpu-01","scope":"host","type":"pytorch","mode":"timeline","pid":12345,"duration_seconds":5}' \
+  "${API_BASE}/v1/profiling" | jq -er '.data.request_id')
+curl -fsS -H "$auth" "${API_BASE}/v1/profiling/${job_id}"
+curl -fsS -H "$auth" "${API_BASE}/v1/profiling"
+```
+
+When `data.terminal.outcome` is `completed`, the raw timeline is available at `<PyTorchTraceOutputDir>/<request_id>.json` on the target node. The API server stores only the Job record. To stop a running Job, use the command below. The node discards the unpublished result. Kineto may finish an already queued capture.
+
+```bash
+curl -fsS -X POST -H "$auth" "${API_BASE}/v1/profiling/${job_id}/stop"
 ```
 
 Create a host softirq profiling task:
@@ -219,8 +239,8 @@ Task information is in `data`:
 | `hostname` | Target node hostname |
 | `duration_seconds` | Requested profiling duration in seconds |
 | `scope` | `host` or `container` |
-| `type` | `cpu`, `memory`, or `irq` |
-| `language` | Target process language; omitted for IRQ |
+| `type` | `cpu`, `memory`, `irq`, or `pytorch` |
+| `language` | Target process language; omitted for IRQ and PyTorch |
 | `mode` | Profiling mode selected from the capability table |
 | `binary_match_path` | Executable match path; omitted when unused |
 | `host_cpu_list` | Normalized CPU selection; omitted when unrestricted |

@@ -398,6 +398,9 @@ func validateCreateInput(input *CreateInput) error {
 	if input.Hostname == "" || strings.TrimSpace(input.Hostname) != input.Hostname {
 		return errors.New("hostname must be a non-empty trimmed value")
 	}
+	if input.Spec.Type == profilingdomain.TypePyTorch && input.DurationSeconds > math.MaxInt32/1000 {
+		return errors.New("duration_seconds exceeds the Kineto millisecond limit")
+	}
 	if input.DurationSeconds <= 0 || input.DurationSeconds > math.MaxInt64/int64(time.Second) {
 		return errors.New("duration_seconds is outside the supported range")
 	}

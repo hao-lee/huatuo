@@ -66,8 +66,8 @@ curl -sS \
 
 | 字段 | 说明 |
 | --- | --- |
-| `type` | 剖析类型：`cpu`、`memory` 或 `irq` |
-| `language` | CPU、Memory 的目标语言；IRQ 不返回此字段 |
+| `type` | 剖析类型：`cpu`、`memory`、`irq` 或 `pytorch` |
+| `language` | CPU、Memory 的目标语言；IRQ 和 PyTorch 不返回此字段 |
 | `modes` | 此类型与语言组合允许的 `mode` |
 | `supports_binary_match` | 是否允许 `binary_match_path` |
 | `supported_scopes` | 允许的 `scope` |
@@ -89,14 +89,15 @@ curl -sS \
 
 | 参数 | 是否必需 | 说明 |
 | --- | --- | --- |
-| `type` | 是 | 剖析类型：`cpu`、`memory` 或 `irq` |
-| `language` | CPU、Memory 必需 | 目标进程语言；IRQ 不得传入 |
+| `type` | 是 | 剖析类型：`cpu`、`memory`、`irq` 或 `pytorch` |
+| `language` | CPU、Memory 必需 | 目标进程语言；IRQ 和 PyTorch 不得传入 |
 | `mode` | 是 | 能力表为对应类型和语言声明的模式 |
 | `duration_seconds` | 是 | 采集时长，单位为秒 |
 | `hostname` | 是 | 运行目标进程的节点主机名，用于任务调度 |
 | `scope` | 是 | 能力表允许的 `host` 或 `container` |
 | `container_id` | container 范围必需 | 目标容器 ID |
 | `binary_match_path` | 否 | 能力表允许时使用的可执行文件路径匹配条件 |
+| `pid` | 仅 PyTorch 必需 | 目标节点的 worker PID，使用 `mode=timeline` 和 `scope=host`。 |
 | `host_cpu_list` | 否 | 目标宿主机的逻辑 CPU 列表，如 `"1,3-10"`；省略或空字符串表示全部 CPU |
 
 `host_cpu_list` 使用目标宿主机的逻辑 CPU 编号，同时适用于 `host` 和 `container` scope。容器条件与 CPU 条件取交集，不改变容器 cpuset 或进程亲和性。支持单个编号、逗号列表及包含两端的范围；去重、排序并合并相邻编号后保存。允许首尾空白，不允许内部空白、负数、倒序范围或空片段。输入最多 65536 字节，各片段展开后的条目累计最多 65536 个（去重前），编号为 0～2147483647；目标节点启动时检查指定 CPU 是否在线。
@@ -141,6 +142,25 @@ curl -sS -i \
     "hostname": "node-01"
   }' \
   "${API_BASE}/v1/profiling"
+```
+
+创建宿主机 PyTorch 采集任务
+
+先按[节点配置](../configuration/huatuo-bamai-configuration_zh.md)启用 PyTorch 采集并注册 worker。使用有权访问 `/v1/profiling` 和 `/v1/profiling/**` 的用户令牌。仅支持 `host` 范围，`pid` 为目标节点上的正整数 worker PID。每次创建请求都会生成独立的任务 ID。
+
+```bash
+auth="Authorization: Bearer ${API_TOKEN}"
+job_id=$(curl -fsS -H "$auth" -H "Content-Type: application/json" \
+  -d '{"hostname":"gpu-01","scope":"host","type":"pytorch","mode":"timeline","pid":12345,"duration_seconds":5}' \
+  "${API_BASE}/v1/profiling" | jq -er '.data.request_id')
+curl -fsS -H "$auth" "${API_BASE}/v1/profiling/${job_id}"
+curl -fsS -H "$auth" "${API_BASE}/v1/profiling"
+```
+
+任务的 `data.terminal.outcome` 为 `completed` 后，原始时间线位于目标节点的 `<PyTorchTraceOutputDir>/<request_id>.json`。中心端只保存任务记录。可用以下命令停止正在运行的任务。节点会丢弃未发布的结果，已下发的 Kineto 采集仍可能运行至结束。
+
+```bash
+curl -fsS -X POST -H "$auth" "${API_BASE}/v1/profiling/${job_id}/stop"
 ```
 
 创建宿主机 softirq 剖析任务：
@@ -226,8 +246,8 @@ curl -sS \
 | `hostname` | 目标节点主机名 |
 | `duration_seconds` | 请求的剖析时长，单位为秒 |
 | `scope` | `host` 或 `container` |
-| `type` | `cpu`、`memory` 或 `irq` |
-| `language` | 目标进程语言；IRQ 不返回此字段 |
+| `type` | `cpu`、`memory`、`irq` 或 `pytorch` |
+| `language` | 目标进程语言；IRQ 和 PyTorch 不返回此字段 |
 | `mode` | 从能力表中选择的剖析模式 |
 | `binary_match_path` | 可执行文件匹配路径；未使用时不返回该字段 |
 | `host_cpu_list` | 规范化后的 CPU 选择条件；未限制时不返回该字段 |
