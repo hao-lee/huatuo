@@ -34,7 +34,7 @@ import (
 	nodeapi "github.com/ccfos/huatuo/apis/v1/node"
 	serverapi "github.com/ccfos/huatuo/apis/v1/server"
 	"github.com/ccfos/huatuo/internal/dynolog"
-	nodetracing "github.com/ccfos/huatuo/internal/nodeagent/tracing"
+	nodeprofiling "github.com/ccfos/huatuo/internal/nodeagent/profiling"
 	"github.com/ccfos/huatuo/internal/pod"
 )
 
@@ -125,9 +125,15 @@ while True:
 	t.Cleanup(func() { _ = os.RemoveAll(outputDir) })
 	require.NoError(t, os.Chmod(outputDir, 0o711))
 	handler := newTestNodeAPIHandler(t, time.Second)
-	tracingService, err := nodetracing.NewService(handler.operationManager, outputDir)
+	handler.profiling, err = nodeprofiling.NewService(handler.operationManager, &nodeprofiling.Config{
+		ToolBinDir:              outputDir,
+		BPFObjDir:               outputDir,
+		ToolstreamSocketPath:    filepath.Join(outputDir, "toolstream.sock"),
+		AggregationInterval:     time.Second,
+		CommandOutputLimitBytes: 1024,
+		PyTorchTraceOutputDir:   outputDir,
+	})
 	require.NoError(t, err)
-	handler.tracing = tracingService
 	return startNodeAPIServer(t, handler), outputDir, pid
 }
 
@@ -143,11 +149,12 @@ func TestNodePyTorchTrace(t *testing.T) {
 	request := nodeapi.StartOperationJSONRequestBody{
 		RequestID:       "pytorch-complete",
 		DurationSeconds: 1,
-		Kind:            nodeapi.OperationKindTracing,
+		Kind:            nodeapi.OperationKindProfiling,
 		Scope:           apiv1.ObservationScopeHost,
 	}
-	require.NoError(t, request.Spec.FromTracingOperationSpec(nodeapi.TracingOperationSpec{
-		Type: nodeapi.TracingTypePyTorch,
+	require.NoError(t, request.Spec.FromProfilingOperationSpec(nodeapi.ProfilingOperationSpec{
+		Type: nodeapi.ProfilingTypePyTorch,
+		Mode: nodeapi.ProfilingModeTimeline,
 		PID:  &pid,
 	}))
 	created, err := client.StartOperationWithResponse(t.Context(), request)
@@ -311,7 +318,7 @@ StatusPollIntervalSeconds = 1
 [[Auth.Users]]
 ID = "trace-user"
 BearerToken = "user-secret"
-Permissions = ["/v1/tracing", "/v1/tracing/**"]
+Permissions = ["/v1/profiling", "/v1/profiling/**"]
 `, addr, port)
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "huatuo-apiserver.conf"), []byte(config), 0600))
 	startPyTorchTestProcess(t, exec.CommandContext(t.Context(), binary, "--config-dir", configDir))
@@ -322,16 +329,24 @@ Permissions = ["/v1/tracing", "/v1/tracing/**"]
 	require.NoError(t, err)
 	ctx := t.Context()
 	require.Eventually(t, func() bool {
-		response, err := client.GetTracingCapabilitiesWithResponse(ctx)
+		response, err := client.GetProfilingCapabilitiesWithResponse(ctx)
 		return err == nil && response.StatusCode() == http.StatusOK
 	}, 10*time.Second, 100*time.Millisecond)
-	request := serverapi.CreateTracingJobJSONRequestBody{
+	capabilities, err := client.GetProfilingCapabilitiesWithResponse(ctx)
+	require.NoError(t, err)
+	require.Contains(t, capabilities.JSON200.Data.Items, serverapi.ProfilingCapability{
+		Type:            serverapi.ProfilingTypePyTorch,
+		Modes:           []serverapi.ProfilingMode{serverapi.ProfilingModeTimeline},
+		SupportedScopes: []apiv1.ObservationScope{apiv1.ObservationScopeHost},
+	})
+	request := serverapi.CreateProfilingJobJSONRequestBody{
 		Hostname:        host,
 		Scope:           apiv1.ObservationScopeHost,
-		Type:            serverapi.TracingTypePyTorch,
+		Type:            serverapi.ProfilingTypePyTorch,
+		Mode:            serverapi.ProfilingModeTimeline,
 		DurationSeconds: 1,
 	}
-	invalid, err := client.CreateTracingJobWithResponse(ctx, request)
+	invalid, err := client.CreateProfilingJobWithResponse(ctx, request)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusBadRequest, invalid.StatusCode(), string(invalid.Body))
 	request.PID = &pid
@@ -339,7 +354,7 @@ Permissions = ["/v1/tracing", "/v1/tracing/**"]
 		if outcome == serverapi.JobOutcomeStopped {
 			request.DurationSeconds = 10
 		}
-		created, err := client.CreateTracingJobWithResponse(ctx, request)
+		created, err := client.CreateProfilingJobWithResponse(ctx, request)
 		require.NoError(t, err)
 		require.Equal(t, http.StatusCreated, created.StatusCode(), string(created.Body))
 		task := created.JSON201.Data
@@ -347,7 +362,7 @@ Permissions = ["/v1/tracing", "/v1/tracing/**"]
 		tracePath := filepath.Join(outputDir, task.RequestID+".json")
 		stopSent := false
 		for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
-			response, err := client.GetTracingJobWithResponse(ctx, task.RequestID)
+			response, err := client.GetProfilingJobWithResponse(ctx, task.RequestID)
 			require.NoError(t, err)
 			require.Equal(t, http.StatusOK, response.StatusCode(), string(response.Body))
 			task = response.JSON200.Data
@@ -355,7 +370,7 @@ Permissions = ["/v1/tracing", "/v1/tracing/**"]
 				break
 			}
 			if outcome == serverapi.JobOutcomeStopped && task.Status == serverapi.JobStatusRunning && !stopSent {
-				stopped, err := client.StopTracingJobWithResponse(ctx, task.RequestID)
+				stopped, err := client.StopProfilingJobWithResponse(ctx, task.RequestID)
 				require.NoError(t, err)
 				require.Equal(t, http.StatusOK, stopped.StatusCode(), string(stopped.Body))
 				stopSent = true
@@ -370,7 +385,7 @@ Permissions = ["/v1/tracing", "/v1/tracing/**"]
 			require.NoFileExists(t, tracePath)
 		}
 	}
-	listed, err := client.ListTracingJobsWithResponse(ctx, nil)
+	listed, err := client.ListProfilingJobsWithResponse(ctx, nil)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, listed.StatusCode(), string(listed.Body))
 	require.Len(t, listed.JSON200.Data.Items, 2)

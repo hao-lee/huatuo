@@ -68,6 +68,9 @@ func validateRequest(request *StartRequest) error {
 			request.Spec.Language,
 		)
 	}
+	if request.Spec.Type == profilingdomain.TypePyTorch {
+		return validatePyTorchRequest(request)
+	}
 	if request.ContainerID != "" {
 		if err := pod.ValidateContainerID(request.ContainerID); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
@@ -85,6 +88,12 @@ func validateEnvironment(request *StartRequest, config *Config) error {
 		return fmt.Errorf("%w: %w", ErrEnvironmentUnsupported, err)
 	}
 
+	if request.Spec.Type == profilingdomain.TypePyTorch {
+		if config.PyTorchTraceOutputDir == "" {
+			return fmt.Errorf("%w: PyTorch requires Profiling.PyTorchTraceOutputDir", ErrEnvironmentUnsupported)
+		}
+		return nil
+	}
 	if request.Spec.Type == profilingdomain.TypeIRQ {
 		if err := validateExecutable(filepath.Join(config.ToolBinDir, "irqtracing")); err != nil {
 			return fmt.Errorf("%w: %w", ErrEnvironmentUnsupported, err)

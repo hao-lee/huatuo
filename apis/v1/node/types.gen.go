@@ -129,6 +129,7 @@ const (
 	ProfilingModePhysicalAlloc ProfilingMode = "physical_alloc"
 	ProfilingModePhysicalUsage ProfilingMode = "physical_usage"
 	ProfilingModeSoftIRQ       ProfilingMode = "softirq"
+	ProfilingModeTimeline      ProfilingMode = "timeline"
 	ProfilingModeVirtualAlloc  ProfilingMode = "virtual_alloc"
 )
 
@@ -149,6 +150,8 @@ func (e ProfilingMode) Valid() bool {
 		return true
 	case ProfilingModeSoftIRQ:
 		return true
+	case ProfilingModeTimeline:
+		return true
 	case ProfilingModeVirtualAlloc:
 		return true
 	default:
@@ -158,9 +161,10 @@ func (e ProfilingMode) Valid() bool {
 
 // Defines values for ProfilingType.
 const (
-	ProfilingTypeCPU    ProfilingType = "cpu"
-	ProfilingTypeIRQ    ProfilingType = "irq"
-	ProfilingTypeMemory ProfilingType = "memory"
+	ProfilingTypeCPU     ProfilingType = "cpu"
+	ProfilingTypeIRQ     ProfilingType = "irq"
+	ProfilingTypeMemory  ProfilingType = "memory"
+	ProfilingTypePyTorch ProfilingType = "pytorch"
 )
 
 // Valid indicates whether the value is a known member of the ProfilingType enum.
@@ -171,6 +175,8 @@ func (e ProfilingType) Valid() bool {
 	case ProfilingTypeIRQ:
 		return true
 	case ProfilingTypeMemory:
+		return true
+	case ProfilingTypePyTorch:
 		return true
 	default:
 		return false
@@ -280,7 +286,10 @@ type ProfilingOperationSpec struct {
 	HostCPUList *string            `json:"host_cpu_list,omitempty"`
 	Language    *ProfilingLanguage `json:"language,omitempty"`
 	Mode        ProfilingMode      `json:"mode"`
-	Type        ProfilingType      `json:"type"`
+
+	// PID Required only for PyTorch profiling. Worker PID in the node PID namespace.
+	PID  *int32        `json:"pid,omitempty"`
+	Type ProfilingType `json:"type"`
 }
 
 // ProfilingType defines model for ProfilingType.

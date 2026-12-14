@@ -19,7 +19,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"time"
 
 	"github.com/ccfos/huatuo/internal/nodeagent/operation"
@@ -30,10 +29,8 @@ import (
 var (
 	// ErrInvalidRequest indicates that tracing parameters are inconsistent.
 	ErrInvalidRequest = errors.New("node tracing: invalid request")
-	// ErrNotImplemented indicates that the tracing executor is unavailable.
+	// ErrNotImplemented indicates that no tracing executor is available.
 	ErrNotImplemented = errors.New("node tracing: service not implemented")
-	// ErrPyTorchNotConfigured indicates PyTorch tracing is disabled on the node.
-	ErrPyTorchNotConfigured = errors.New("PyTorch tracing requires Operations.PyTorchTraceOutputDir")
 )
 
 // StartRequest contains one on-demand tracing request.
@@ -45,21 +42,21 @@ type StartRequest struct {
 	Spec        tracingdomain.Spec
 }
 
-// Service validates tracing requests and starts supported Node operations.
+// Service validates tracing requests without exposing internal tools.
 type Service struct {
-	manager               *operation.Manager
-	pytorchTraceOutputDir string
+	manager *operation.Manager
 }
 
 // NewService constructs the tracing protocol service.
-func NewService(manager *operation.Manager, pytorchTraceOutputDir string) (*Service, error) {
+func NewService(manager *operation.Manager) (*Service, error) {
 	if manager == nil {
 		return nil, errors.New("create node tracing service: operation manager is required")
 	}
-	return &Service{manager: manager, pytorchTraceOutputDir: pytorchTraceOutputDir}, nil
+	return &Service{manager: manager}, nil
 }
 
-// Start validates the request before registering an available executor.
+// Start validates the protocol but creates no placeholder operation while the
+// executor is unavailable.
 func (s *Service) Start(
 	_ context.Context,
 	request *StartRequest,
@@ -75,21 +72,7 @@ func (s *Service) Start(
 	} else if !errors.Is(err, operation.ErrNotFound) {
 		return nil, false, err
 	}
-	if request.Spec.Type != tracingdomain.TypePyTorch {
-		return nil, false, ErrNotImplemented
-	}
-	if s.pytorchTraceOutputDir == "" {
-		return nil, false, ErrPyTorchNotConfigured
-	}
-	return s.manager.Start(operation.StartRequest{
-		RequestID: request.RequestID,
-		Kind:      operation.KindTracing,
-		Executor: &pytorchExecutor{
-			pid:        request.Spec.PID,
-			duration:   request.Duration,
-			outputPath: filepath.Join(s.pytorchTraceOutputDir, request.RequestID+".json"),
-		},
-	})
+	return nil, false, ErrNotImplemented
 }
 
 func validateRequest(request *StartRequest) error {
@@ -109,9 +92,6 @@ func validateRequest(request *StartRequest) error {
 			request.Scope,
 			request.Spec.Type,
 		)
-	}
-	if request.Spec.Type == tracingdomain.TypePyTorch {
-		return validatePyTorchRequest(request)
 	}
 	return nil
 }

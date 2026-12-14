@@ -78,6 +78,14 @@ func TestValidateCreateInput(t *testing.T) {
 			wantErr: "duration_seconds",
 		},
 		{
+			name: "Kineto duration overflow",
+			mutate: func(input *CreateInput) {
+				input.Spec = profilingdomain.Spec{Type: profilingdomain.TypePyTorch, Mode: profilingdomain.ModeTimeline, PID: 12345}
+				input.DurationSeconds = math.MaxInt32/1000 + 1
+			},
+			wantErr: "duration_seconds",
+		},
+		{
 			name: "overflowing duration",
 			mutate: func(input *CreateInput) {
 				input.DurationSeconds = math.MaxInt64

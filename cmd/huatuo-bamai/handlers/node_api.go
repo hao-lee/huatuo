@@ -115,6 +115,9 @@ func (h *NodeAPIHandler) startProfilingOperation(
 			HostCPUList:     optionalString(spec.HostCPUList),
 		},
 	}
+	if spec.PID != nil {
+		request.Spec.PID = *spec.PID
+	}
 	snapshot, created, err := h.profiling.Start(ctx, &request)
 	if err != nil {
 		return nil, false, fmt.Errorf("start profiling operation: %w", err)
@@ -139,9 +142,6 @@ func (h *NodeAPIHandler) startTracingOperation(
 		Spec: tracingdomain.Spec{
 			Type: tracingdomain.Type(spec.Type),
 		},
-	}
-	if spec.PID != nil {
-		request.Spec.PID = *spec.PID
 	}
 	snapshot, created, err := h.tracing.Start(ctx, &request)
 	if err != nil {
@@ -302,8 +302,6 @@ func nodeAPIError(err error) error {
 		return response.NewAPIError(nodeapi.ErrorCodeEventStreamLimitExceeded, "event stream capacity is exhausted")
 	case errors.Is(err, nodeprofiling.ErrEnvironmentUnsupported):
 		return response.NewAPIError(nodeapi.ErrorCodeExecutionEnvironmentUnsupported, err.Error())
-	case errors.Is(err, nodetracing.ErrPyTorchNotConfigured):
-		return response.NewAPIError(nodeapi.ErrorCodeServiceNotImplemented, nodetracing.ErrPyTorchNotConfigured.Error())
 	case errors.Is(err, nodetracing.ErrNotImplemented):
 		return response.NewAPIError(nodeapi.ErrorCodeServiceNotImplemented, "tracing service is not implemented")
 	case errors.Is(err, operation.ErrNotFound):

@@ -24,14 +24,14 @@ import (
 
 func TestCapabilityDefinitions(t *testing.T) {
 	t.Parallel()
-	wantTypes := []Type{TypeNetworkingDrop, TypeIO, TypeTCPRetransmit, TypePyTorch}
+	wantTypes := []Type{TypeNetworkingDrop, TypeIO, TypeTCPRetransmit}
 	require.Len(t, capabilityDefinitions, len(wantTypes))
 	seen := make(map[Type]struct{}, len(capabilityDefinitions))
 	for i, definition := range capabilityDefinitions {
 		require.Equal(t, wantTypes[i], definition.Type)
 		require.NotEqual(t, TypeUnknown, definition.Type)
 		require.Equal(t, []observation.Scope{observation.ScopeTypeHost}, definition.SupportedScopes)
-		require.Equal(t, definition.Type == TypePyTorch, definition.available)
+		require.False(t, definition.available)
 		_, duplicate := seen[definition.Type]
 		require.False(t, duplicate, "duplicate tracing type %q", definition.Type)
 		seen[definition.Type] = struct{}{}
@@ -40,7 +40,7 @@ func TestCapabilityDefinitions(t *testing.T) {
 
 func TestParseType(t *testing.T) {
 	t.Parallel()
-	for _, typ := range []Type{TypeNetworkingDrop, TypeIO, TypeTCPRetransmit, TypePyTorch} {
+	for _, typ := range []Type{TypeNetworkingDrop, TypeIO, TypeTCPRetransmit} {
 		got, err := ParseType(string(typ))
 		require.NoError(t, err)
 		require.Equal(t, typ, got)
@@ -52,11 +52,10 @@ func TestParseType(t *testing.T) {
 	}
 }
 
-func TestCapabilitiesRemainStatic(t *testing.T) {
+func TestCapabilitiesRemainStaticWithoutExecutors(t *testing.T) {
 	t.Parallel()
 	capabilities := Capabilities()
-	require.Len(t, capabilities, 4)
-	require.True(t, IsAvailable(TypePyTorch))
+	require.Len(t, capabilities, 3)
 	capabilities[0].SupportedScopes[0] = observation.ScopeTypeContainer
 	require.Equal(t, observation.ScopeTypeHost, Capabilities()[0].SupportedScopes[0])
 	for _, typ := range []Type{TypeNetworkingDrop, TypeIO, TypeTCPRetransmit} {

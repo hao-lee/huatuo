@@ -29,7 +29,6 @@ const (
 	TypeNetworkingDrop Type = "networking_drop"
 	TypeIO             Type = "io_tracing"
 	TypeTCPRetransmit  Type = "tcp_retransmit"
-	TypePyTorch        Type = "pytorch"
 )
 
 // Capability describes an available on-demand tracing capability.
@@ -61,10 +60,6 @@ var capabilityDefinitions = []capabilityDefinition{
 			Type:            TypeTCPRetransmit,
 			SupportedScopes: []observation.Scope{observation.ScopeTypeHost},
 		},
-	},
-	{
-		Capability: Capability{Type: TypePyTorch, SupportedScopes: []observation.Scope{observation.ScopeTypeHost}},
-		available:  true,
 	},
 }
 

@@ -131,6 +131,7 @@ func (h *APIHandler) CreateProfilingJob(
 			Mode:            profilingdomain.Mode(request.Body.Mode),
 			BinaryMatchPath: optionalValue(request.Body.BinaryMatchPath),
 			HostCPUList:     optionalValue(request.Body.HostCPUList),
+			PID:             optionalValue(request.Body.PID),
 		},
 	})
 	if err != nil {
@@ -374,7 +375,6 @@ func (h *APIHandler) CreateTracingJob(
 		ContainerID:     optionalValue(request.Body.ContainerID),
 		Spec: tracingdomain.Spec{
 			Type: tracingdomain.Type(request.Body.Type),
-			PID:  optionalValue(request.Body.PID),
 		},
 	})
 	if err != nil {
@@ -462,7 +462,7 @@ func (h *APIHandler) StopTracingJob(
 
 func mapProfilingJob(source *job.Job) serverapi.ProfilingJob {
 	common := mapCommonJob(source)
-	return serverapi.ProfilingJob{
+	result := serverapi.ProfilingJob{
 		RequestID:       common.RequestID,
 		Hostname:        common.Hostname,
 		DurationSeconds: common.DurationSeconds,
@@ -480,11 +480,15 @@ func mapProfilingJob(source *job.Job) serverapi.ProfilingJob {
 		BinaryMatchPath: optionalString(source.Spec.Profiling.BinaryMatchPath),
 		HostCPUList:     optionalString(source.Spec.Profiling.HostCPUList),
 	}
+	if pid := source.Spec.Profiling.PID; pid != 0 {
+		result.PID = &pid
+	}
+	return result
 }
 
 func mapTracingJob(source *job.Job) serverapi.TracingJob {
 	common := mapCommonJob(source)
-	result := serverapi.TracingJob{
+	return serverapi.TracingJob{
 		RequestID:       common.RequestID,
 		Hostname:        common.Hostname,
 		DurationSeconds: common.DurationSeconds,
@@ -498,10 +502,6 @@ func mapTracingJob(source *job.Job) serverapi.TracingJob {
 		EndedAt:         common.EndedAt,
 		Type:            serverapi.TracingType(source.Spec.Tracing.Type),
 	}
-	if pid := source.Spec.Tracing.PID; pid != 0 {
-		result.PID = &pid
-	}
-	return result
 }
 
 func mapCommonJob(source *job.Job) serverapi.Job {

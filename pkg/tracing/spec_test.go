@@ -27,10 +27,6 @@ func TestSpecValidate(t *testing.T) {
 	for _, typ := range []Type{TypeNetworkingDrop, TypeIO, TypeTCPRetransmit} {
 		require.NoError(t, (Spec{Type: typ}).Validate())
 	}
-	require.NoError(t, (Spec{Type: TypePyTorch, PID: 12345}).Validate())
-	require.Error(t, (Spec{Type: TypePyTorch}).Validate())
-	require.Error(t, (Spec{Type: TypePyTorch, PID: -1}).Validate())
-	require.Error(t, (Spec{Type: TypeIO, PID: 12345}).Validate())
 	for _, typ := range []Type{TypeUnknown, "dropwatch"} {
 		require.EqualError(
 			t,

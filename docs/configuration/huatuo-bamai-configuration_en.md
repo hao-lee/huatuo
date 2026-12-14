@@ -172,7 +172,7 @@ Components that read configuration dynamically can use the new values without re
 
 #### 5.2 On-demand task management (Operations)
 
-`Operations` provides shared management for Profiling and Tracing on a node, including concurrency limits, launch, stop, finalization, and terminal record retention. The Node API supports on-demand PyTorch/Kineto traces. Other tracing types return `501` after validation.
+`Operations` provides shared management for Profiling and Tracing on a node, including concurrency limits, launch, stop, finalization, and terminal record retention. On-demand Tracing currently has no executor: new start requests that pass parameter validation return `501` without creating an operation.
 
 ```toml
 # Shared lifecycle policy for on-demand operations.
@@ -182,7 +182,6 @@ Components that read configuration dynamically can use the new values without re
     # StopGracePeriodSeconds = 5
     # FinalizationTimeoutSeconds = 30
     # TerminalRetentionPeriodSeconds = 600
-    # PyTorchTraceOutputDir = "/tmp/huatuo-pytorch-traces"
 ```
 
 | Field | Description |
@@ -192,7 +191,6 @@ Components that read configuration dynamically can use the new values without re
 | `StopGracePeriodSeconds` | Wait deadline when stopping an operation, in seconds. Default: `5`; must be a positive integer. |
 | `FinalizationTimeoutSeconds` | Executor finalization timeout in seconds. Default: `30`; must be a positive integer. |
 | `TerminalRetentionPeriodSeconds` | Time to retain an operation's terminal record in node memory after completion, in seconds. Default: `600`; must be a positive integer. The record is no longer available through the operation API after it expires. |
-| `PyTorchTraceOutputDir` | Absolute directory for PyTorch traces. An empty value is the default and returns `501` for PyTorch tracing requests. Restart the Node Agent to apply changes. |
 
 | Endpoint | Purpose |
 | --- | --- |
@@ -202,33 +200,14 @@ Components that read configuration dynamically can use the new values without re
 
 Start requests select `profiling` or `tracing` through `kind` and specify the execution duration through `duration_seconds`. The launch, stop, and finalization timeouts apply to their respective stages; they do not replace the execution duration.
 
-##### On-demand PyTorch traces
-
-Start Dynolog with `--enable_ipc_monitor`. The Node Agent connects on `127.0.0.1:1778`. Start an IPC-enabled PyTorch build with `KINETO_USE_DAEMON=1` and target a registered worker PID. The worker and Node Agent must share a PID namespace and see the output directory at the same absolute path.
-
-Create the directory in advance. Give the Node Agent user ownership and give the worker user permission to traverse the directory. For example, a root Node Agent can use `/tmp/huatuo-pytorch-traces` with mode `0711`. Choose a directory path free of `.json`, `..`, and line breaks. If your Kineto build restricts on-demand output paths, allow this directory in the workload. After success, retrieve `<request_id>.json` from the node and open it in Perfetto. The Node Agent user owns the result files and can clean them up independently of the operation records.
-
-Send the following JSON to `POST /v1/operations`. Use 1–128 ASCII letters, digits, hyphens, or underscores for `request_id`.
-
-```json
-{
-  "request_id": "pytorch-worker-1",
-  "kind": "tracing",
-  "scope": "host",
-  "duration_seconds": 1,
-  "spec": {"type": "pytorch", "pid": 12345}
-}
-```
-
-After Dynolog queues the request, the operation waits for Kineto to export the trace. The wait budget includes the requested duration and an extra 30 seconds for polling and export. The API reports `terminal.outcome = "completed"` after the file is published. Stopping an operation cancels the node's wait and discards its export. Any capture already queued in Dynolog can still run to completion in the worker.
-
 #### 5.3 Profiling
 
-Start profiling through `POST /v1/operations`. Provide `request_id`, `duration_seconds`, and `scope`; set `kind = "profiling"`; and include `type`, `language`, and `mode` in `spec`. Container scope also requires `container_id`. Use the shared operation endpoints in Section 5.2 to query or stop the operation.
+Start profiling through `POST /v1/operations`. Provide `request_id`, `duration_seconds`, and `scope`; set `kind = "profiling"`; and include `type` and `mode` in `spec`. CPU and memory also require `language`. Container scope also requires `container_id`. Use the shared operation endpoints in Section 5.2 to query or stop the operation.
 
 ```toml
 # Node-local on-demand profiling settings.
 [Profiling]
+    # PyTorchTraceOutputDir = "/tmp/huatuo-pytorch-traces"
     # AggregationIntervalSeconds = 10
     # MaxConcurrentProcesses = 10
     # CommandOutputLimitBytes = 65536
@@ -241,12 +220,33 @@ Start profiling through `POST /v1/operations`. Provide `request_id`, `duration_s
 | --- | --- |
 | `AggregationIntervalSeconds` | Sample aggregation interval in seconds. Default: `10`; must be a positive integer. The effective interval does not exceed the request duration. Python uses the entire request duration as its aggregation window. |
 | `MaxConcurrentProcesses` | Maximum concurrent profiling subprocesses within one profiler execution. Default: `10`; must be a nonnegative integer. `0` means unlimited. Total operation concurrency remains subject to `Operations.MaxConcurrent`. |
+| `PyTorchTraceOutputDir` | Absolute directory for PyTorch timelines. Defaults to empty. The node returns `422` when unset. |
 | `CommandOutputLimitBytes` | Maximum profiler stdout bytes retained by the Node. Default: `65536`; must be a positive integer. When exceeded, the most recent output is retained for error diagnostics. This setting does not limit profiling result size. |
 | `ToolDir` | Root directory for external profiling tools. The built-in default is `""`; `/opt/huatuo/tools` is an inactive commented example. Passed to the profiler's `--tool-path`. |
 
 Java uses `bin/asprof` and `lib/libasyncProfiler.so` under `ToolDir`; Python uses `py-spy`. Native profiling does not require these external tools. Only tools required by the requested language are checked. Missing tools cause the request to be rejected without creating an operation.
 
 `Operations` and `Profiling` settings are read at service startup. Changes made through the API require restarting `huatuo-bamai` to take effect.
+
+##### On-demand PyTorch traces
+
+Start Dynolog with `--enable_ipc_monitor`. The Node Agent connects on `127.0.0.1:1778`. Start an IPC-enabled PyTorch build with `KINETO_USE_DAEMON=1` and target a registered worker PID. The worker and Node Agent must share a PID namespace and see the output directory at the same absolute path.
+
+Create the directory in advance. Give the Node Agent user ownership and give the worker user permission to traverse the directory. For example, a root Node Agent can use `/tmp/huatuo-pytorch-traces` with mode `0711`. Choose a directory path free of `.json`, `..`, and line breaks. If your Kineto build restricts on-demand output paths, allow this directory in the workload. After success, retrieve `<request_id>.json` from the node and open it in Perfetto. The Node Agent user owns the result files and can clean them up independently of the operation records.
+
+Send the following JSON to `POST /v1/operations`. Use 1–128 ASCII letters, digits, hyphens, or underscores for `request_id`.
+
+```json
+{
+  "request_id": "pytorch-worker-1",
+  "kind": "profiling",
+  "scope": "host",
+  "duration_seconds": 1,
+  "spec": {"type": "pytorch", "mode": "timeline", "pid": 12345}
+}
+```
+
+After Dynolog queues the request, the operation waits for Kineto to export the trace. The wait budget includes the requested duration and an extra 30 seconds for polling and export. The API reports `terminal.outcome = "completed"` after the file is published. Stopping an operation cancels the node's wait and discards its export. Any capture already queued in Dynolog can still run to completion in the worker.
 
 ### 6. Data storage
 

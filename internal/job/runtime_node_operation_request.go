@@ -38,6 +38,9 @@ func buildStartOperationRequest(job *Job) (*nodeapi.StartOperationRequest, error
 			Type: nodeapi.ProfilingType(spec.Type),
 			Mode: nodeapi.ProfilingMode(spec.Mode),
 		}
+		if spec.PID != 0 {
+			profilingSpec.PID = &spec.PID
+		}
 		if spec.Language != "" {
 			language := nodeapi.ProfilingLanguage(spec.Language)
 			profilingSpec.Language = &language
@@ -52,12 +55,9 @@ func buildStartOperationRequest(job *Job) (*nodeapi.StartOperationRequest, error
 		return request, request.Spec.FromProfilingOperationSpec(profilingSpec)
 	case KindTracing:
 		request.Kind = nodeapi.OperationKindTracing
-		spec := job.Spec.Tracing
-		tracingSpec := nodeapi.TracingOperationSpec{Type: nodeapi.TracingType(spec.Type)}
-		if spec.PID != 0 {
-			tracingSpec.PID = &spec.PID
-		}
-		return request, request.Spec.FromTracingOperationSpec(tracingSpec)
+		return request, request.Spec.FromTracingOperationSpec(nodeapi.TracingOperationSpec{
+			Type: nodeapi.TracingType(job.Spec.Tracing.Type),
+		})
 	default:
 		return nil, fmt.Errorf("%w: unsupported Job kind %q", ErrUnsupportedKind, job.Kind)
 	}

@@ -176,25 +176,6 @@ Profiling and Tracing jobs are counted separately and have independent limits. A
 
 Service shutdown does not stop active Operations on nodes. After restarting, the service recovers unfinished jobs from the database and resumes managing them. Operations already initiated are not started again.
 
-#### 5.4 On-demand PyTorch tracing
-
-Enable PyTorch tracing and register the worker as described in the [Node configuration](huatuo-bamai-configuration_en.md). Use a user token with access to `/v1/tracing` and `/v1/tracing/**`. Only `host` scope is supported. Supply the positive worker PID on the target node. Each creation request gets a new Job ID.
-
-```bash
-auth="Authorization: Bearer ${API_TOKEN}"
-job_id=$(curl -fsS -H "$auth" -H "Content-Type: application/json" \
-  -d '{"hostname":"gpu-01","scope":"host","type":"pytorch","pid":12345,"duration_seconds":5}' \
-  "${API_BASE}/v1/tracing" | jq -er '.data.request_id')
-curl -fsS -H "$auth" "${API_BASE}/v1/tracing/${job_id}"
-curl -fsS -H "$auth" "${API_BASE}/v1/tracing"
-```
-
-When `data.terminal.outcome` is `completed`, the raw timeline is available at `<PyTorchTraceOutputDir>/<request_id>.json` on the target node. The API server stores only the Job record. To stop a running Job, use the command below. The node discards the unpublished result. Kineto may finish an already queued capture.
-
-```bash
-curl -fsS -X POST -H "$auth" "${API_BASE}/v1/tracing/${job_id}/stop"
-```
-
 ### 6. Node Communication
 
 These settings control API server access to huatuo-bamai nodes. They are separate from `Auth.Users`, which controls client access to the API server.

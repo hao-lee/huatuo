@@ -79,12 +79,12 @@ type OperationsConfig struct {
 	StopGracePeriodSeconds         int `default:"5"`
 	FinalizationTimeoutSeconds     int `default:"30"`
 	TerminalRetentionPeriodSeconds int `default:"600"`
-	// PyTorchTraceOutputDir enables node-local Kineto tracing when configured.
-	PyTorchTraceOutputDir string
 }
 
 // ProfilingConfig controls Node-local profiler execution.
 type ProfilingConfig struct {
+	// PyTorchTraceOutputDir enables node-local Kineto tracing when configured.
+	PyTorchTraceOutputDir      string
 	AggregationIntervalSeconds int `default:"10"`
 	MaxConcurrentProcesses     int `default:"10"`
 	CommandOutputLimitBytes    int `default:"65536"`
@@ -256,10 +256,6 @@ func (c OperationsConfig) Validate() error {
 	if c.MaxConcurrent <= 0 {
 		return errors.New("maximum concurrent operations must be greater than zero")
 	}
-	if dir := c.PyTorchTraceOutputDir; dir != "" &&
-		(!filepath.IsAbs(dir) || strings.Contains(dir, ".json") || strings.Contains(dir, "..") || strings.ContainsAny(dir, "\x00\r\n")) {
-		return errors.New("PyTorch trace output directory must be an absolute path without .json, .., or line breaks")
-	}
 	values := []struct {
 		name  string
 		value int
@@ -279,6 +275,10 @@ func (c OperationsConfig) Validate() error {
 
 // Validate rejects invalid profiler execution settings.
 func (c ProfilingConfig) Validate() error {
+	if dir := c.PyTorchTraceOutputDir; dir != "" &&
+		(!filepath.IsAbs(dir) || strings.Contains(dir, ".json") || strings.Contains(dir, "..") || strings.ContainsAny(dir, "\x00\r\n")) {
+		return errors.New("PyTorch trace output directory must be an absolute path without .json, .., or line breaks")
+	}
 	if c.AggregationIntervalSeconds <= 0 {
 		return errors.New("aggregation interval must be greater than zero seconds")
 	}

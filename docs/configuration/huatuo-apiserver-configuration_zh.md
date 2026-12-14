@@ -176,25 +176,6 @@ Profiling 和 Tracing 分别计数、独立限额。以下配额均为正整数�
 
 服务退出不会停止节点上的活动 Operation。重启后从数据库恢复未结束任务并继续管理；已发起的 Operation 不会重复启动。
 
-#### 5.4 PyTorch 按需采集
-
-先按[节点配置](huatuo-bamai-configuration_zh.md)启用 PyTorch 采集并注册 worker。使用有权访问 `/v1/tracing` 和 `/v1/tracing/**` 的用户令牌。仅支持 `host` 范围，`pid` 为目标节点上的正整数 worker PID。每次创建请求都会生成独立的任务 ID。
-
-```bash
-auth="Authorization: Bearer ${API_TOKEN}"
-job_id=$(curl -fsS -H "$auth" -H "Content-Type: application/json" \
-  -d '{"hostname":"gpu-01","scope":"host","type":"pytorch","pid":12345,"duration_seconds":5}' \
-  "${API_BASE}/v1/tracing" | jq -er '.data.request_id')
-curl -fsS -H "$auth" "${API_BASE}/v1/tracing/${job_id}"
-curl -fsS -H "$auth" "${API_BASE}/v1/tracing"
-```
-
-任务的 `data.terminal.outcome` 为 `completed` 后，原始时间线位于目标节点的 `<PyTorchTraceOutputDir>/<request_id>.json`。中心端只保存任务记录。可用以下命令停止正在运行的任务。节点会丢弃未发布的结果，已下发的 Kineto 采集仍可能运行至结束。
-
-```bash
-curl -fsS -X POST -H "$auth" "${API_BASE}/v1/tracing/${job_id}/stop"
-```
-
 ### 6. 节点通信
 
 以下配置用于 API 服务访问 huatuo-bamai 节点，与客户端访问 API 服务所需的 `Auth.Users` 配置不同。

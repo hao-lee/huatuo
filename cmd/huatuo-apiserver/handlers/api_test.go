@@ -164,10 +164,10 @@ func TestIRQJobAndCapabilitiesOmitLanguage(t *testing.T) {
 	for i := range capabilities {
 		capability := &capabilities[i]
 		result := profilingCapability(capability)
-		if capability.Type == profiling.TypeIRQ && result.Language != nil {
-			t.Fatalf("IRQ capability language = %v", result.Language)
+		if capability.Language == profiling.LanguageUnknown && result.Language != nil {
+			t.Fatalf("%s capability language = %v", capability.Type, result.Language)
 		}
-		if capability.Type != profiling.TypeIRQ && (result.Language == nil || string(*result.Language) != string(capability.Language)) {
+		if capability.Language != profiling.LanguageUnknown && (result.Language == nil || string(*result.Language) != string(capability.Language)) {
 			t.Fatalf("lost language for capability %+v", capability)
 		}
 	}

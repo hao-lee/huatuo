@@ -30,6 +30,9 @@ func TestSpecValidateAcceptsEveryCapabilityMode(t *testing.T) {
 				Language: capability.Language,
 				Mode:     mode,
 			}
+			if spec.Type == TypePyTorch {
+				spec.PID = 12345
+			}
 			require.NoError(t, spec.Validate(), "%q/%q/%q", spec.Type, spec.Language, spec.Mode)
 
 			if capability.SupportsBinaryMatch {
@@ -108,12 +111,20 @@ func TestSpecValidateRejectsInvalidCombination(t *testing.T) {
 	}
 }
 
-func TestIRQSpecValidation(t *testing.T) {
+func TestProfilingLanguageAndPID(t *testing.T) {
 	tests := []struct {
 		name      string
 		spec      Spec
 		wantError bool
 	}{
+		{
+			name: "PyTorch timeline",
+			spec: Spec{Type: TypePyTorch, Mode: ModeTimeline, PID: 12345},
+		},
+		{name: "PyTorch without PID", spec: Spec{Type: TypePyTorch, Mode: ModeTimeline}, wantError: true},
+		{name: "PyTorch negative PID", spec: Spec{Type: TypePyTorch, Mode: ModeTimeline, PID: -1}, wantError: true},
+		{name: "PyTorch with language", spec: Spec{Type: TypePyTorch, Mode: ModeTimeline, PID: 1, Language: LanguagePython}, wantError: true},
+		{name: "CPU with PID", spec: Spec{Type: TypeCPU, Mode: ModeOnCPU, PID: 1, Language: LanguageGo}, wantError: true},
 		{
 			name: "softirq without language",
 			spec: Spec{

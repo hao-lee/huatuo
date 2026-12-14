@@ -39,10 +39,6 @@ func TestValidateCreateInput(t *testing.T) {
 		wantErr string
 	}{
 		{name: "valid"},
-		{name: "Kineto milliseconds overflow", mutate: func(input *CreateInput) {
-			input.Spec = tracingdomain.Spec{Type: tracingdomain.TypePyTorch, PID: 12345}
-			input.DurationSeconds = math.MaxInt32/1000 + 1
-		}, wantErr: "duration_seconds"},
 		{
 			name: "overflowing duration",
 			mutate: func(input *CreateInput) {
@@ -109,8 +105,8 @@ func TestCreateRejectsInvalidDurationAtServiceBoundary(t *testing.T) {
 func TestCapabilitiesRemainStatic(t *testing.T) {
 	service := &Service{}
 	first := service.Capabilities()
-	if len(first) != 4 {
-		t.Fatalf("Capabilities() count = %d, want 4", len(first))
+	if len(first) != 3 {
+		t.Fatalf("Capabilities() count = %d, want 3", len(first))
 	}
 	first[0].SupportedScopes[0] = observation.ScopeTypeContainer
 	second := service.Capabilities()

@@ -52,10 +52,11 @@ func startOperations(d *Daemon) (func(context.Context) error, error) {
 	}()
 
 	profilingService, err := nodeprofiling.NewService(manager, &nodeprofiling.Config{
-		ToolBinDir:           d.opts.ToolBinDir,
-		BPFObjDir:            d.opts.BPFObjDir,
-		ToolstreamSocketPath: toolstream.DefaultSockPath,
-		ToolDir:              cfg.Profiling.ToolDir,
+		ToolBinDir:            d.opts.ToolBinDir,
+		BPFObjDir:             d.opts.BPFObjDir,
+		ToolstreamSocketPath:  toolstream.DefaultSockPath,
+		ToolDir:               cfg.Profiling.ToolDir,
+		PyTorchTraceOutputDir: cfg.Profiling.PyTorchTraceOutputDir,
 		AggregationInterval: time.Duration(cfg.Profiling.AggregationIntervalSeconds) *
 			time.Second,
 		MaxConcurrentProcesses:  cfg.Profiling.MaxConcurrentProcesses,
@@ -64,7 +65,7 @@ func startOperations(d *Daemon) (func(context.Context) error, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create profiling operation service: %w", err)
 	}
-	tracingService, err := nodetracing.NewService(manager, cfg.Operations.PyTorchTraceOutputDir)
+	tracingService, err := nodetracing.NewService(manager)
 	if err != nil {
 		return nil, fmt.Errorf("create tracing operation service: %w", err)
 	}
