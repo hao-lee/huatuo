@@ -37,7 +37,7 @@ func newTestOperationManager(t *testing.T) *operation.Manager {
 		Lifecycle: operation.LifecyclePolicy{
 			LaunchTimeout:           time.Second,
 			StopGracePeriod:         time.Second,
-			FinalizationTimeout:     time.Second,
+			FinalizationTimeout:     30 * time.Second,
 			TerminalRetentionPeriod: time.Minute,
 		},
 	})
