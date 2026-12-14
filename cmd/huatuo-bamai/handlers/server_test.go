@@ -133,7 +133,10 @@ while True:
 	stream, err := toolstream.NewServer(socketPath)
 	require.NoError(t, err)
 	cleanup, err := profiling.Register(t.Context(), stream, profilingstore.Config{
-		Addresses: []string{os.Getenv("HUATUO_TEST_ELASTICSEARCH")}, Username: "elastic", Password: "test-secret", Index: "huatuo_pytorch_test",
+		Addresses: []string{os.Getenv("HUATUO_TEST_ELASTICSEARCH")},
+		Username:  "elastic",
+		Password:  "test-secret",
+		Index:     "huatuo_pytorch_test",
 	}, &observation.Metadata{Hostname: "127.0.0.1", Region: "test"})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cleanup(context.Background()) })
@@ -349,6 +352,7 @@ Permissions = ["/v1/profiling", "/v1/profiling/**"]
 	}, 10*time.Second, 100*time.Millisecond)
 	capabilities, err := client.GetProfilingCapabilitiesWithResponse(ctx)
 	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, capabilities.StatusCode(), string(capabilities.Body))
 	require.Contains(t, capabilities.JSON200.Data.Items, serverapi.ProfilingCapability{
 		Type:            serverapi.ProfilingTypePyTorch,
 		Modes:           []serverapi.ProfilingMode{serverapi.ProfilingModeTimeline},

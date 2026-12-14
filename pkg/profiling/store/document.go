@@ -20,7 +20,6 @@ import (
 	"errors"
 
 	"github.com/ccfos/huatuo/pkg/profiling"
-
 	"github.com/ccfos/huatuo/pkg/types"
 
 	profilev1 "github.com/grafana/pyroscope/api/gen/proto/go/google/v1"

@@ -151,10 +151,11 @@ curl -fsS -H "$auth" "${API_BASE}/v1/profiling/${job_id}"
 curl -fsS -H "$auth" "${API_BASE}/v1/profiling"
 ```
 
-When `data.terminal.outcome` is `completed`, the raw timeline is available at `<PyTorchTraceOutputDir>/<request_id>.json` on the target node. The API server stores only the Job record. To stop a running Job, use the command below. The node discards the unpublished result. Kineto may finish an already queued capture.
+Once `data.terminal.outcome` is `completed`, retrieve the timeline through the raw results endpoint. Configure the same Elasticsearch index on the node and API server. Stopping a job discards unpublished results. Kineto may finish an already queued capture.
 
 ```bash
-curl -fsS -X POST -H "$auth" "${API_BASE}/v1/profiling/${job_id}/stop"
+curl -fsS -H "$auth" "${API_BASE}/v1/profiling/${job_id}/raw" \
+  | jq -e '.data.items[0].profile' > trace.json
 ```
 
 Create a host softirq profiling task:
@@ -244,6 +245,7 @@ Task information is in `data`:
 | `mode` | Profiling mode selected from the capability table |
 | `binary_match_path` | Executable match path; omitted when unused |
 | `host_cpu_list` | Normalized CPU selection; omitted when unrestricted |
+| `pid` | Target worker PID for PyTorch jobs only. |
 | `status` | Current task status |
 | `terminal` | Terminal details `{outcome, reason, message}`; omitted before termination |
 | `created_at` | Task creation time |
@@ -278,7 +280,7 @@ curl -sS \
   "${API_BASE}/v1/profiling/${JOB_ID}/raw?limit=100&offset=0"
 ```
 
-Windows are in `data.items`; `data.limit`, `data.offset`, and `data.has_more` describe pagination. Each record includes `uploaded_timestamp`, `started_timestamp`, `profile_type`, and pprof-compatible `profile` data.
+Windows are in `data.items`; `data.limit`, `data.offset`, and `data.has_more` describe pagination. Each record includes `uploaded_timestamp`, `started_timestamp`, `profile_type`, and `profile` data. PyTorch returns one `pytorch:timeline` window with the Kineto Chrome Trace JSON object in `profile`. Storage keeps the JSON text in `profile_data.timeline_json`. The node records the request start time in `started_timestamp`. Other profile types use pprof.
 
 Memory profiles use `memory:<mode>:bytes:space:bytes`, where `<mode>` is
 `virtual_alloc`, `physical_alloc`, `physical_usage`, `object_alloc`, or `object_usage`.

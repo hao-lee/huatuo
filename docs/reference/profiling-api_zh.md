@@ -157,10 +157,11 @@ curl -fsS -H "$auth" "${API_BASE}/v1/profiling/${job_id}"
 curl -fsS -H "$auth" "${API_BASE}/v1/profiling"
 ```
 
-任务的 `data.terminal.outcome` 为 `completed` 后，原始时间线位于目标节点的 `<PyTorchTraceOutputDir>/<request_id>.json`。中心端只保存任务记录。可用以下命令停止正在运行的任务。节点会丢弃未发布的结果，已下发的 Kineto 采集仍可能运行至结束。
+当 `data.terminal.outcome` 为 `completed` 时，使用现有的原始结果接口保存时间线。节点和 apiserver 必须使用同一个 Elasticsearch 索引。停止任务会丢弃未发布的结果，已经排队的 Kineto 采集仍可能运行至结束。
 
 ```bash
-curl -fsS -X POST -H "$auth" "${API_BASE}/v1/profiling/${job_id}/stop"
+curl -fsS -H "$auth" "${API_BASE}/v1/profiling/${job_id}/raw" \
+  | jq -e '.data.items[0].profile' > trace.json
 ```
 
 创建宿主机 softirq 剖析任务：
@@ -251,6 +252,7 @@ curl -sS \
 | `mode` | 从能力表中选择的剖析模式 |
 | `binary_match_path` | 可执行文件匹配路径；未使用时不返回该字段 |
 | `host_cpu_list` | 规范化后的 CPU 选择条件；未限制时不返回该字段 |
+| `pid` | 仅 PyTorch 返回目标 worker PID。 |
 | `status` | 当前任务状态 |
 | `terminal` | 终态详情 `{outcome, reason, message}`；非终态不返回 |
 | `created_at` | 任务创建时间 |
@@ -297,7 +299,7 @@ curl -sS \
 
 剖析窗口位于响应体的 `data.items` 字段；`data.limit`、`data.offset`
 和 `data.has_more` 描述分页。每条记录包含 `uploaded_timestamp`、`started_timestamp`、
-`profile_type` 和兼容 pprof 的 `profile` 数据。
+`profile_type` 和 `profile` 数据。PyTorch 返回一个 `pytorch:timeline` 窗口，`profile` 为 Kineto 的 Chrome Trace JSON 对象。该对象以 JSON 文本保存在 `profile_data.timeline_json`，`started_timestamp` 记录节点发起采集的时间。其他类型的 `profile` 保持 pprof 格式。
 
 内存 profile 使用 `memory:<mode>:bytes:space:bytes`。其中 `<mode>` 为
 `virtual_alloc`、`physical_alloc`、`physical_usage`、`object_alloc` 或 `object_usage`，

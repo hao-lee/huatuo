@@ -3014,3 +3014,27 @@ func TestProfileQueryErrorContract(t *testing.T) {
 		t.Fatalf("backend deadline misclassified as caller deadline: %v", err)
 	}
 }
+
+func TestSampleLabelsSkipPyTorchTimelines(t *testing.T) {
+	timeline := json.RawMessage(`{
+ "hostname":"node-1","region":"test","tracer_type":"profiling","tracer_id":"timeline",
+ "uploaded_timestamp":"2026-10-08T00:00:00Z","started_timestamp":"2026-10-08T00:00:00Z",
+ "profile_data":{"profile_type":"pytorch:timeline","timeline_json":"{\"traceEvents\":[]}"}
+ }`)
+	cpu := labelQueryDocument(t, profiling.ProfileTypeCpuSample, 1)
+	service, err := NewProfileQueryService(newProfileQueryStore(t, 2, false, timeline, cpu))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var visited []string
+	err = service.visitSelectedProfileDocuments(t.Context(), &profilingstore.Filter{}, func(doc *profilingstore.Document) error {
+		visited = append(visited, doc.ProfileData.ProfileType)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(visited, []string{profiling.ProfileTypeCpuSample}) {
+		t.Fatalf("sample label profiles = %v, want CPU only", visited)
+	}
+}

@@ -45,8 +45,14 @@ jobs:
         run: |
           go build -mod=vendor -o "$RUNNER_TEMP/huatuo-apiserver" ./cmd/huatuo-apiserver
           go build -mod=vendor -o "$RUNNER_TEMP/huatuo-bamai" ./cmd/huatuo-bamai
-          go test -mod=vendor -count=1 -timeout=2m ./cmd/huatuo-bamai/... ./internal/nodeagent/operation ./internal/nodeagent/profiling ./internal/job ./pkg/profiling/... ./internal/profiling ./internal/profiling/query ./cmd/huatuo-apiserver/... ./apis/v1/server ./apis/v1/node
-      - name: Verify Node operations against a real PyTorch CPU worker
+          go test -mod=vendor -count=1 -timeout=2m ./cmd/huatuo-bamai/... ./internal/nodeagent/operation ./internal/nodeagent/profiling ./internal/job ./pkg/profiling/... ./internal/profiling ./internal/profiling/query ./internal/agent/mcp ./cmd/huatuo-apiserver/... ./apis/v1/server ./apis/v1/node
+      - name: Verify profiling capabilities and authorization without storage
+        run: |
+          sudo env ROOT_DIR="$PWD" HUATUO_APISERVER_BIN="$RUNNER_TEMP/huatuo-apiserver" \
+            HUATUO_BAMAI_TEST_TMPDIR="$(mktemp -d)" HUATUO_BAMAI_ADDR=http://127.0.0.1:19704 \
+            WAIT_HUATUO_APISERVER_TIMEOUT=20 WAIT_HUATUO_APISERVER_INTERVAL=0.1 \
+            bash integration/test_apiserver_profile_disabled.sh
+      - name: Verify PyTorch through Toolstream, Elasticsearch and the raw API
         run: |
           go test -mod=vendor -c -o "$RUNNER_TEMP/dynolog.test" ./cmd/huatuo-bamai/handlers
           # Keep Dynolog and the shared test index on an isolated loopback.

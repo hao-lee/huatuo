@@ -163,7 +163,9 @@ func (e *pytorchExecutor) Finalize(ctx context.Context, mode operation.FinalizeM
 		SockPath:    e.socketPath,
 		ServiceName: profiling.StoreServiceName,
 		ToolName:    types.ProfileToolProfiler,
+		// Version 2 carries complete windows. Version 3 requires aggregated stacks.
 		Version:     "2",
+		SendTimeout: 30 * time.Second,
 		TaskID:      e.requestID,
 	})
 	if err != nil {

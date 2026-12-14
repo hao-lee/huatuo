@@ -220,7 +220,7 @@ Start profiling through `POST /v1/operations`. Provide `request_id`, `duration_s
 | --- | --- |
 | `AggregationIntervalSeconds` | Sample aggregation interval in seconds. Default: `10`; must be a positive integer. The effective interval does not exceed the request duration. Python uses the entire request duration as its aggregation window. |
 | `MaxConcurrentProcesses` | Maximum concurrent profiling subprocesses within one profiler execution. Default: `10`; must be a nonnegative integer. `0` means unlimited. Total operation concurrency remains subject to `Operations.MaxConcurrent`. |
-| `PyTorchTraceOutputDir` | Absolute directory for PyTorch timelines. Defaults to empty. The node returns `422` when unset. |
+| `PyTorchTraceOutputDir` | Absolute directory for temporary Kineto exports. Defaults to empty. The node returns `422` when unset. |
 | `CommandOutputLimitBytes` | Maximum profiler stdout bytes retained by the Node. Default: `65536`; must be a positive integer. When exceeded, the most recent output is retained for error diagnostics. This setting does not limit profiling result size. |
 | `ToolDir` | Root directory for external profiling tools. The built-in default is `""`; `/opt/huatuo/tools` is an inactive commented example. Passed to the profiler's `--tool-path`. |
 
@@ -232,9 +232,9 @@ Java uses `bin/asprof` and `lib/libasyncProfiler.so` under `ToolDir`; Python use
 
 Start Dynolog with `--enable_ipc_monitor`. The Node Agent connects on `127.0.0.1:1778`. Start an IPC-enabled PyTorch build with `KINETO_USE_DAEMON=1` and target a registered worker PID. The worker and Node Agent must share a PID namespace and see the output directory at the same absolute path.
 
-Create the directory in advance. Give the Node Agent user ownership and give the worker user permission to traverse the directory. For example, a root Node Agent can use `/tmp/huatuo-pytorch-traces` with mode `0711`. Choose a directory path free of `.json`, `..`, and line breaks. If your Kineto build restricts on-demand output paths, allow this directory in the workload. After success, retrieve `<request_id>.json` from the node and open it in Perfetto. The Node Agent user owns the result files and can clean them up independently of the operation records.
+Create the directory in advance. Give the Node Agent user ownership and give the worker user permission to traverse the directory. For example, a root Node Agent can use `/tmp/huatuo-pytorch-traces` with mode `0711`. Choose a directory path free of `.json`, `..`, and line breaks. If your Kineto build restricts on-demand output paths, allow this directory in the workload. The node publishes the timeline through Toolstream to the Profiling store and removes temporary files during finalization. Configure the same Elasticsearch index on the node and API server.
 
-Send the following JSON to `POST /v1/operations`. Use 1–128 ASCII letters, digits, hyphens, or underscores for `request_id`.
+Send the following JSON to `POST /v1/operations`.
 
 ```json
 {
@@ -246,7 +246,7 @@ Send the following JSON to `POST /v1/operations`. Use 1–128 ASCII letters, dig
 }
 ```
 
-After Dynolog queues the request, the operation waits for Kineto to export the trace. The wait budget includes the requested duration and an extra 30 seconds for polling and export. The API reports `terminal.outcome = "completed"` after the file is published. Stopping an operation cancels the node's wait and discards its export. Any capture already queued in Dynolog can still run to completion in the worker.
+After Dynolog queues the request, the operation waits for Kineto to export the trace. The wait budget includes the requested duration and an extra 30 seconds for polling and export. The API reports `terminal.outcome = "completed"` after the result is published in Elasticsearch. Stopping an operation cancels the node's wait and discards its export. Any capture already queued in Dynolog can still run to completion in the worker.
 
 ### 6. Data storage
 
