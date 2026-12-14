@@ -104,12 +104,12 @@ func TestStartPyTorchTraceValidatesBeforeCheckingConfiguration(t *testing.T) {
 		RequestID: "pytorch-1",
 		Duration:  time.Second,
 		Scope:     observation.ScopeTypeHost,
-		Spec:      tracingdomain.Spec{Type: typePyTorch},
+		Spec:      tracingdomain.Spec{Type: tracingdomain.TypePyTorch},
 	}
 	if _, _, err := service.Start(t.Context(), &request); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("Start() without PID got %v, want ErrInvalidRequest", err)
 	}
-	request.PID = 12345
+	request.Spec.PID = 12345
 	request.RequestID = "../pytorch-1"
 	if _, _, err := service.Start(t.Context(), &request); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("Start() with a path in request ID got %v, want ErrInvalidRequest", err)

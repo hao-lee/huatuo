@@ -43,7 +43,6 @@ type StartRequest struct {
 	Scope       observation.Scope
 	ContainerID string
 	Spec        tracingdomain.Spec
-	PID         int32
 }
 
 // Service validates tracing requests and starts supported Node operations.
@@ -76,7 +75,7 @@ func (s *Service) Start(
 	} else if !errors.Is(err, operation.ErrNotFound) {
 		return nil, false, err
 	}
-	if request.Spec.Type != typePyTorch {
+	if request.Spec.Type != tracingdomain.TypePyTorch {
 		return nil, false, ErrNotImplemented
 	}
 	if s.pytorchTraceOutputDir == "" {
@@ -86,7 +85,7 @@ func (s *Service) Start(
 		RequestID: request.RequestID,
 		Kind:      operation.KindTracing,
 		Executor: &pytorchExecutor{
-			pid:        request.PID,
+			pid:        request.Spec.PID,
 			duration:   request.Duration,
 			outputPath: filepath.Join(s.pytorchTraceOutputDir, request.RequestID+".json"),
 		},
@@ -100,12 +99,6 @@ func validateRequest(request *StartRequest) error {
 	if err := observation.ValidateScope(request.Scope, request.ContainerID); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
-	if request.Spec.Type == typePyTorch {
-		return validatePyTorchRequest(request)
-	}
-	if request.PID != 0 {
-		return fmt.Errorf("%w: PID is only supported for PyTorch tracing", ErrInvalidRequest)
-	}
 	if err := request.Spec.Validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
@@ -116,6 +109,9 @@ func validateRequest(request *StartRequest) error {
 			request.Scope,
 			request.Spec.Type,
 		)
+	}
+	if request.Spec.Type == tracingdomain.TypePyTorch {
+		return validatePyTorchRequest(request)
 	}
 	return nil
 }

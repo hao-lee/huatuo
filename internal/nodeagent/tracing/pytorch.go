@@ -31,15 +31,11 @@ import (
 	"github.com/ccfos/huatuo/internal/dynolog"
 	"github.com/ccfos/huatuo/internal/log"
 	"github.com/ccfos/huatuo/internal/nodeagent/operation"
-	"github.com/ccfos/huatuo/pkg/observation"
-	tracingdomain "github.com/ccfos/huatuo/pkg/tracing"
 )
 
 const (
-	// PyTorch is a Node-only tracing type until Apiserver can target a PID.
-	typePyTorch           tracingdomain.Type = "pytorch"
-	kinetoExportAllowance                    = 30 * time.Second
-	tracePollInterval                        = 100 * time.Millisecond
+	kinetoExportAllowance = 30 * time.Second
+	tracePollInterval     = 100 * time.Millisecond
 )
 
 var pytorchRequestID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
@@ -57,10 +53,6 @@ type pytorchExecutor struct {
 
 func validatePyTorchRequest(request *StartRequest) error {
 	switch {
-	case request.Scope != observation.ScopeTypeHost:
-		return fmt.Errorf("%w: PyTorch tracing requires host scope", ErrInvalidRequest)
-	case request.PID <= 0:
-		return fmt.Errorf("%w: PyTorch tracing requires a positive worker PID", ErrInvalidRequest)
 	case request.Duration < time.Second || request.Duration%time.Second != 0 || request.Duration.Milliseconds() > math.MaxInt32:
 		return fmt.Errorf("%w: PyTorch trace duration is outside the supported range", ErrInvalidRequest)
 	case !pytorchRequestID.MatchString(request.RequestID):

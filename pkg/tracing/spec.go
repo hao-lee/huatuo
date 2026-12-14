@@ -14,13 +14,25 @@
 
 package tracing
 
+import "errors"
+
 // Spec contains stable on-demand tracing service parameters.
 type Spec struct {
-	Type Type `json:"type"`
+	Type Type  `json:"type"`
+	PID  int32 `json:"pid,omitempty"`
 }
 
-// Validate checks whether the tracing type is defined by the protocol.
+// Validate checks the tracing type and its worker selection.
 func (s Spec) Validate() error {
-	_, err := ParseType(string(s.Type))
-	return err
+	if _, err := ParseType(string(s.Type)); err != nil {
+		return err
+	}
+	if s.Type == TypePyTorch {
+		if s.PID <= 0 {
+			return errors.New("PyTorch tracing requires a positive worker PID")
+		}
+	} else if s.PID != 0 {
+		return errors.New("PID is only supported for PyTorch tracing")
+	}
+	return nil
 }

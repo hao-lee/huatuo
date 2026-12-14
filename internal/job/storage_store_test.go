@@ -26,6 +26,7 @@ import (
 
 	"github.com/ccfos/huatuo/pkg/observation"
 	"github.com/ccfos/huatuo/pkg/profiling"
+	"github.com/ccfos/huatuo/pkg/tracing"
 )
 
 func openTestStore(t *testing.T) Store {
@@ -307,5 +308,33 @@ func TestIRQJobRoundTripAndNodeRequest(t *testing.T) {
 	})
 	if err != nil || len(listed) != 1 || listed[0].ID != source.ID {
 		t.Fatalf("IRQ job query = %+v, error %v", listed, err)
+	}
+}
+
+func TestPyTorchJobRoundTripAndNodeRequest(t *testing.T) {
+	store := openTestStore(t)
+	source := storedTestJob("pytorch-job", "user-1", "node-1", StatusPending, time.Now())
+	source.Kind = KindTracing
+	source.Spec = Spec{Tracing: &tracing.Spec{Type: tracing.TypePyTorch, PID: 12345}}
+	if err := store.Create(t.Context(), source); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.Get(t.Context(), source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Spec.Tracing == nil || *stored.Spec.Tracing != *source.Spec.Tracing {
+		t.Fatalf("stored tracing spec = %+v, want %+v", stored.Spec.Tracing, source.Spec.Tracing)
+	}
+	request, err := buildStartOperationRequest(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := request.Spec.AsTracingOperationSpec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.PID == nil || *spec.PID != 12345 || spec.Type != "pytorch" || request.RequestID != source.ID {
+		t.Fatalf("node request = %+v, spec %+v", request, spec)
 	}
 }
