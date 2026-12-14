@@ -32,6 +32,7 @@ import (
 
 	apiv1 "github.com/ccfos/huatuo/apis/v1"
 	nodeapi "github.com/ccfos/huatuo/apis/v1/node"
+	serverapi "github.com/ccfos/huatuo/apis/v1/server"
 	"github.com/ccfos/huatuo/internal/dynolog"
 	nodetracing "github.com/ccfos/huatuo/internal/nodeagent/tracing"
 	"github.com/ccfos/huatuo/internal/pod"
@@ -82,7 +83,8 @@ func TestNodeRouterTokenAuthentication(t *testing.T) {
 	}
 }
 
-func TestNodePyTorchTrace(t *testing.T) {
+func startPyTorchTestNode(t *testing.T) (string, string, int32) {
+	t.Helper()
 	daemonPath := os.Getenv("HUATUO_TEST_DYNOLOG")
 	if daemonPath == "" {
 		t.Skip("set HUATUO_TEST_DYNOLOG to the Dynolog executable in the PyTorch test environment")
@@ -126,7 +128,12 @@ while True:
 	tracingService, err := nodetracing.NewService(handler.operationManager, outputDir)
 	require.NoError(t, err)
 	handler.tracing = tracingService
-	client, err := nodeapi.NewClientWithResponses(startNodeAPIServer(t, handler), nodeapi.WithRequestEditorFn(
+	return startNodeAPIServer(t, handler), outputDir, pid
+}
+
+func TestNodePyTorchTrace(t *testing.T) {
+	nodeURL, outputDir, pid := startPyTorchTestNode(t)
+	client, err := nodeapi.NewClientWithResponses(nodeURL, nodeapi.WithRequestEditorFn(
 		func(_ context.Context, request *http.Request) error {
 			request.Header.Set("Authorization", "Bearer node-secret")
 			return nil
@@ -157,24 +164,7 @@ while True:
 	state := waitForPyTorchOperation(t, client, request.RequestID, nodeapi.OperationStatusTerminal)
 	require.NotNil(t, state.Terminal)
 	require.Equal(t, nodeapi.OperationOutcomeCompleted, state.Terminal.Outcome, state.Terminal)
-	data, err := os.ReadFile(tracePath)
-	require.NoError(t, err)
-	var trace struct {
-		Events []struct {
-			Category string `json:"cat"`
-			Name     string `json:"name"`
-		} `json:"traceEvents"`
-	}
-	require.NoError(t, json.Unmarshal(data, &trace))
-	foundOperator := false
-	for _, event := range trace.Events {
-		if event.Category == "cpu_op" && event.Name == "aten::mm" {
-			foundOperator = true
-			break
-		}
-	}
-	require.True(t, foundOperator, "trace for PID %d has %d events but no aten::mm", pid, len(trace.Events))
-	t.Logf("Node operation %s published %d trace events including aten::mm", request.RequestID, len(trace.Events))
+	checkPyTorchTrace(t, tracePath, pid)
 
 	request.RequestID = "pytorch-stop"
 	created, err = client.StartOperationWithResponse(t.Context(), request)
@@ -272,4 +262,119 @@ func nodeRequestStatus(t *testing.T, url, token string) int {
 	}
 	defer response.Body.Close()
 	return response.StatusCode
+}
+
+func checkPyTorchTrace(t *testing.T, tracePath string, pid int32) {
+	t.Helper()
+	data, err := os.ReadFile(tracePath)
+	require.NoError(t, err)
+	var trace struct {
+		Events []struct {
+			Category string `json:"cat"`
+			Name     string `json:"name"`
+		} `json:"traceEvents"`
+	}
+	require.NoError(t, json.Unmarshal(data, &trace))
+	foundOperator := false
+	for _, event := range trace.Events {
+		if event.Category == "cpu_op" && event.Name == "aten::mm" {
+			foundOperator = true
+			break
+		}
+	}
+	require.True(t, foundOperator, "trace for PID %d has %d events but no aten::mm", pid, len(trace.Events))
+	t.Logf("%s published %d trace events including aten::mm", filepath.Base(tracePath), len(trace.Events))
+}
+
+func TestAPIServerPyTorchTrace(t *testing.T) {
+	binary := os.Getenv("HUATUO_TEST_APISERVER")
+	if binary == "" {
+		t.Skip("set HUATUO_TEST_APISERVER to the huatuo-apiserver executable")
+	}
+	nodeURL, outputDir, pid := startPyTorchTestNode(t)
+	host, port, err := net.SplitHostPort(strings.TrimPrefix(nodeURL, "http://"))
+	require.NoError(t, err)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := listener.Addr().String()
+	require.NoError(t, listener.Close())
+	configDir := t.TempDir()
+	config := fmt.Sprintf(`
+[APIServer]
+ListenAddress = "%s"
+[Agent]
+HTTPPort = %s
+[Agent.Auth]
+BearerToken = "node-secret"
+[Jobs.Controller]
+StatusPollIntervalSeconds = 1
+[[Auth.Users]]
+ID = "trace-user"
+BearerToken = "user-secret"
+Permissions = ["/v1/tracing", "/v1/tracing/**"]
+`, addr, port)
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "huatuo-apiserver.conf"), []byte(config), 0600))
+	startPyTorchTestProcess(t, exec.CommandContext(t.Context(), binary, "--config-dir", configDir))
+	client, err := serverapi.NewClientWithResponses("http://"+addr, serverapi.WithRequestEditorFn(func(_ context.Context, r *http.Request) error {
+		r.Header.Set("Authorization", "Bearer user-secret")
+		return nil
+	}))
+	require.NoError(t, err)
+	ctx := t.Context()
+	require.Eventually(t, func() bool {
+		response, err := client.GetTracingCapabilitiesWithResponse(ctx)
+		return err == nil && response.StatusCode() == http.StatusOK
+	}, 10*time.Second, 100*time.Millisecond)
+	request := serverapi.CreateTracingJobJSONRequestBody{
+		Hostname:        host,
+		Scope:           apiv1.ObservationScopeHost,
+		Type:            serverapi.TracingTypePyTorch,
+		DurationSeconds: 1,
+	}
+	invalid, err := client.CreateTracingJobWithResponse(ctx, request)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadRequest, invalid.StatusCode(), string(invalid.Body))
+	request.PID = &pid
+	for _, outcome := range []serverapi.JobOutcome{serverapi.JobOutcomeCompleted, serverapi.JobOutcomeStopped} {
+		if outcome == serverapi.JobOutcomeStopped {
+			request.DurationSeconds = 10
+		}
+		created, err := client.CreateTracingJobWithResponse(ctx, request)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusCreated, created.StatusCode(), string(created.Body))
+		task := created.JSON201.Data
+		require.Equal(t, &pid, task.PID)
+		tracePath := filepath.Join(outputDir, task.RequestID+".json")
+		stopSent := false
+		for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+			response, err := client.GetTracingJobWithResponse(ctx, task.RequestID)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode(), string(response.Body))
+			task = response.JSON200.Data
+			if task.Status == serverapi.JobStatusTerminal {
+				break
+			}
+			if outcome == serverapi.JobOutcomeStopped && task.Status == serverapi.JobStatusRunning && !stopSent {
+				stopped, err := client.StopTracingJobWithResponse(ctx, task.RequestID)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusOK, stopped.StatusCode(), string(stopped.Body))
+				stopSent = true
+			}
+		}
+		require.NotNil(t, task.Terminal)
+		require.Equal(t, outcome, task.Terminal.Outcome, task.Terminal)
+		require.Equal(t, &pid, task.PID)
+		if outcome == serverapi.JobOutcomeCompleted {
+			checkPyTorchTrace(t, tracePath, pid)
+		} else {
+			require.NoFileExists(t, tracePath)
+		}
+	}
+	listed, err := client.ListTracingJobsWithResponse(ctx, nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, listed.StatusCode(), string(listed.Body))
+	require.Len(t, listed.JSON200.Data.Items, 2)
+	for _, task := range listed.JSON200.Data.Items {
+		require.Equal(t, &pid, task.PID)
+	}
 }

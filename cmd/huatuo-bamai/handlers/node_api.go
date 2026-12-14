@@ -141,7 +141,7 @@ func (h *NodeAPIHandler) startTracingOperation(
 		},
 	}
 	if spec.PID != nil {
-		request.PID = *spec.PID
+		request.Spec.PID = *spec.PID
 	}
 	snapshot, created, err := h.tracing.Start(ctx, &request)
 	if err != nil {

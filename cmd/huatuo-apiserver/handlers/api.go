@@ -374,6 +374,7 @@ func (h *APIHandler) CreateTracingJob(
 		ContainerID:     optionalValue(request.Body.ContainerID),
 		Spec: tracingdomain.Spec{
 			Type: tracingdomain.Type(request.Body.Type),
+			PID:  optionalValue(request.Body.PID),
 		},
 	})
 	if err != nil {
@@ -483,7 +484,7 @@ func mapProfilingJob(source *job.Job) serverapi.ProfilingJob {
 
 func mapTracingJob(source *job.Job) serverapi.TracingJob {
 	common := mapCommonJob(source)
-	return serverapi.TracingJob{
+	result := serverapi.TracingJob{
 		RequestID:       common.RequestID,
 		Hostname:        common.Hostname,
 		DurationSeconds: common.DurationSeconds,
@@ -497,6 +498,10 @@ func mapTracingJob(source *job.Job) serverapi.TracingJob {
 		EndedAt:         common.EndedAt,
 		Type:            serverapi.TracingType(source.Spec.Tracing.Type),
 	}
+	if pid := source.Spec.Tracing.PID; pid != 0 {
+		result.PID = &pid
+	}
+	return result
 }
 
 func mapCommonJob(source *job.Job) serverapi.Job {
@@ -731,9 +736,10 @@ func serverAPIError(err error) error {
 	}
 }
 
-func optionalValue[T ~string](value *T) T {
+func optionalValue[T ~string | int32](value *T) T {
 	if value == nil {
-		return ""
+		var zero T
+		return zero
 	}
 	return *value
 }
