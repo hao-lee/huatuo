@@ -56,12 +56,12 @@ jobs:
         run: |
           go test -mod=vendor -c -o "$RUNNER_TEMP/dynolog.test" ./cmd/huatuo-bamai/handlers
           # Keep Dynolog and the shared test index on an isolated loopback.
-          docker run --network none -d --name pytorch-es \
-            -e discovery.type=single-node -e xpack.security.enabled=false \
+          docker run --network none --hostname pytorch-es --add-host pytorch-es:127.0.0.1 -d --name pytorch-es \
+            -e network.host=127.0.0.1 -e discovery.type=single-node -e xpack.security.enabled=false \
             -e xpack.ml.enabled=false -e node.store.allow_mmap=false \
             -e ES_JAVA_OPTS="-Xms512m -Xmx512m" \
             docker.elastic.co/elasticsearch/elasticsearch:8.15.5
-          trap 'docker logs --tail 15 pytorch-es; docker rm -f pytorch-es' EXIT
+          trap 'docker logs --tail 60 pytorch-es; docker rm -f pytorch-es' EXIT
           pid=$(docker inspect -f '{{.State.Pid}}' pytorch-es)
           sudo nsenter -t "$pid" -n curl -fsS --retry 45 --retry-delay 2 --retry-connrefused \
             'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=30s'
