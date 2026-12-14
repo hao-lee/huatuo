@@ -119,7 +119,7 @@ func TestCapabilityDefinitionsAreUnique(t *testing.T) {
 		}{typ: capability.Type, language: capability.Language}
 
 		require.NotEqual(t, TypeUnknown, capability.Type)
-		if capability.Type == TypeIRQ {
+		if capability.Type == TypeIRQ || capability.Type == TypePyTorch {
 			require.Equal(t, LanguageUnknown, capability.Language)
 			require.Equal(t, ImplementationUnknown, capability.implementation)
 		} else {
@@ -161,7 +161,7 @@ func TestCapabilitiesExposeSupportedScopeAndBinaryMatch(t *testing.T) {
 		case capability.Type == TypeCPU:
 			require.Equal(t, containerOnly, capability.SupportedScopes)
 			require.True(t, capability.SupportsBinaryMatch)
-		case capability.Type == TypeIRQ:
+		case capability.Type == TypeIRQ || capability.Type == TypePyTorch:
 			require.Equal(t, []observation.Scope{observation.ScopeTypeHost}, capability.SupportedScopes)
 			require.False(t, capability.SupportsBinaryMatch)
 		case capability.Type == TypeMemory:
@@ -174,7 +174,7 @@ func TestCapabilitiesExposeSupportedScopeAndBinaryMatch(t *testing.T) {
 }
 
 func TestParsers(t *testing.T) {
-	for _, typ := range []Type{TypeCPU, TypeMemory, TypeIRQ} {
+	for _, typ := range []Type{TypeCPU, TypeMemory, TypeIRQ, TypePyTorch} {
 		parsed, err := ParseType(string(typ))
 		require.NoError(t, err)
 		require.Equal(t, typ, parsed)
@@ -195,6 +195,7 @@ func TestParsers(t *testing.T) {
 
 	for _, mode := range []Mode{
 		ModeSoftIRQ,
+		ModeTimeline,
 		ModeOnCPU,
 		ModeOffCPU,
 		ModeObjectAlloc,

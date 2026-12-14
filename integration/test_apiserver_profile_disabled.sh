@@ -110,19 +110,21 @@ assert_profile_api_without_storage \
 			supported_scopes:["container"], supports_binary_match:false}),
 		{type:"memory", language:"java", modes:["object_alloc", "object_usage"],
 			supported_scopes:["container"], supports_binary_match:false},
+		{type:"pytorch", language:null, modes:["timeline"],
+			supported_scopes:["host"], supports_binary_match:false},
 		{type:"irq", language:null, modes:["softirq"],
 			supported_scopes:["host"], supports_binary_match:false}
 	] | sort_by(.type, .language))' \
 	"${HUATUO_BAMAI_TEST_TMPDIR}/profile-capabilities.json"
-jq -e 'all(.data.items[] | select(.type == "irq"); has("language") | not)' \
+jq -e 'all(.data.items[] | select(.type == "irq" or .type == "pytorch"); has("language") | not)' \
 	"${HUATUO_BAMAI_TEST_TMPDIR}/profile-capabilities.json" > /dev/null \
-	|| fatal "IRQ capability exposed a language"
+	|| fatal "IRQ or PyTorch capability exposed a language"
 # The shared request schema keeps language conditional on the profiling type.
 for profile_disabled_extra in '{"language":"c"}' '{"mode":"oncpu"}' \
 	'{"binary_match_path":"/usr/bin/worker"}' \
 	'{"scope":"container","container_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}' \
 	'{"type":"cpu","mode":"oncpu"}' '{"type":"memory","mode":"physical_usage"}' \
-	'{"target_cpu":0}' '{"irq_options":{}}'; do
+	'{"type":"pytorch","mode":"timeline"}' '{"pid":12345}' '{"target_cpu":0}' '{"irq_options":{}}'; do
 	profile_disabled_body=$(jq -nc --argjson extra "${profile_disabled_extra}" \
 		'{hostname:"127.0.0.1",duration_seconds:10,scope:"host",type:"irq",mode:"softirq"}+$extra')
 	profile_disabled_curl_status=0

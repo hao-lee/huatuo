@@ -41,6 +41,7 @@ type Config struct {
 	ToolstreamSocketPath string
 	// ToolDir is the shared root of external profiling tools.
 	ToolDir                 string
+	PyTorchTraceOutputDir   string
 	AggregationInterval     time.Duration
 	MaxConcurrentProcesses  int
 	CommandOutputLimitBytes int
@@ -92,18 +93,35 @@ func (s *Service) Start(
 		return nil, false, err
 	}
 
-	commandSpec, err := buildCommand(request, &s.config)
+	executor, err := s.buildExecutor(request)
 	if err != nil {
 		return nil, false, err
 	}
-	process, err := executil.New(commandSpec)
-	if err != nil {
-		return nil, false, fmt.Errorf("%w: build profiling tool process: %w", ErrInvalidRequest, err)
-	}
-
 	return s.manager.Start(operation.StartRequest{
 		RequestID: request.RequestID,
 		Kind:      operation.KindProfiling,
-		Executor:  newExecutor(process),
+		Executor:  executor,
 	})
+}
+
+func (s *Service) buildExecutor(request *StartRequest) (operation.Executor, error) {
+	if request.Spec.Type == profilingdomain.TypePyTorch {
+		return &pytorchExecutor{
+			pid:        request.Spec.PID,
+			duration:   request.Duration,
+			outputDir:  s.config.PyTorchTraceOutputDir,
+			socketPath: s.config.ToolstreamSocketPath,
+			requestID:  request.RequestID,
+		}, nil
+	}
+	commandSpec, err := buildCommand(request, &s.config)
+	if err != nil {
+		return nil, err
+	}
+	process, err := executil.New(commandSpec)
+	if err != nil {
+		return nil, fmt.Errorf("%w: build profiling tool process: %w", ErrInvalidRequest, err)
+	}
+
+	return newExecutor(process), nil
 }

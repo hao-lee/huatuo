@@ -28,6 +28,7 @@ const (
 	TypeCPU     Type = "cpu"
 	TypeMemory  Type = "memory"
 	TypeIRQ     Type = "irq"
+	TypePyTorch Type = "pytorch"
 	TypeLock    Type = "lock"
 )
 
@@ -97,6 +98,11 @@ var capabilities = []Capability{
 		Modes:           []Mode{ModeSoftIRQ},
 		SupportedScopes: []observation.Scope{observation.ScopeTypeHost},
 	},
+	{
+		Type:            TypePyTorch,
+		Modes:           []Mode{ModeTimeline},
+		SupportedScopes: []observation.Scope{observation.ScopeTypeHost},
+	},
 }
 
 func newNativeCapability(language Language, typ Type) Capability {
@@ -131,7 +137,7 @@ func Capabilities() []Capability {
 
 func ParseType(value string) (Type, error) {
 	typ := Type(value)
-	if typ == TypeCPU || typ == TypeMemory || typ == TypeIRQ {
+	if typ == TypeCPU || typ == TypeMemory || typ == TypeIRQ || typ == TypePyTorch {
 		return typ, nil
 	}
 	return TypeUnknown, fmt.Errorf("unsupported profiling type %q", value)

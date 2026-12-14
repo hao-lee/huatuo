@@ -32,6 +32,7 @@ const (
 	ModeOnCPU         Mode = "oncpu"
 	ModeOffCPU        Mode = "offcpu"
 	ModeSoftIRQ       Mode = "softirq"
+	ModeTimeline      Mode = "timeline"
 )
 
 // OffCPUPhase selects which part of a deschedule interval is accumulated.
