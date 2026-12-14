@@ -113,6 +113,7 @@ const (
 	ProfilingModePhysicalAlloc ProfilingMode = "physical_alloc"
 	ProfilingModePhysicalUsage ProfilingMode = "physical_usage"
 	ProfilingModeSoftIRQ       ProfilingMode = "softirq"
+	ProfilingModeTimeline      ProfilingMode = "timeline"
 	ProfilingModeVirtualAlloc  ProfilingMode = "virtual_alloc"
 )
 
@@ -133,6 +134,8 @@ func (e ProfilingMode) Valid() bool {
 		return true
 	case ProfilingModeSoftIRQ:
 		return true
+	case ProfilingModeTimeline:
+		return true
 	case ProfilingModeVirtualAlloc:
 		return true
 	default:
@@ -142,9 +145,10 @@ func (e ProfilingMode) Valid() bool {
 
 // Defines values for ProfilingType.
 const (
-	ProfilingTypeCPU    ProfilingType = "cpu"
-	ProfilingTypeIRQ    ProfilingType = "irq"
-	ProfilingTypeMemory ProfilingType = "memory"
+	ProfilingTypeCPU     ProfilingType = "cpu"
+	ProfilingTypeIRQ     ProfilingType = "irq"
+	ProfilingTypeMemory  ProfilingType = "memory"
+	ProfilingTypePyTorch ProfilingType = "pytorch"
 )
 
 // Valid indicates whether the value is a known member of the ProfilingType enum.
@@ -155,6 +159,8 @@ func (e ProfilingType) Valid() bool {
 	case ProfilingTypeIRQ:
 		return true
 	case ProfilingTypeMemory:
+		return true
+	case ProfilingTypePyTorch:
 		return true
 	default:
 		return false
@@ -193,6 +199,9 @@ type CreateProfilingJobRequest struct {
 	Hostname    string             `json:"hostname"`
 	Language    *ProfilingLanguage `json:"language,omitempty"`
 	Mode        ProfilingMode      `json:"mode"`
+
+	// PID Required only for PyTorch profiling. Worker PID in the node PID namespace.
+	PID *int32 `json:"pid,omitempty"`
 
 	// Scope Boundary observed by an on-demand operation.
 	Scope externalRef0.ObservationScope `json:"scope"`
@@ -279,8 +288,11 @@ type ProfilingJob struct {
 	Hostname    string             `json:"hostname"`
 	Language    *ProfilingLanguage `json:"language,omitempty"`
 	Mode        ProfilingMode      `json:"mode"`
-	RequestID   string             `json:"request_id"`
-	ResultURL   *string            `json:"result_url,omitempty"`
+
+	// PID Required only for PyTorch profiling. Worker PID in the node PID namespace.
+	PID       *int32  `json:"pid,omitempty"`
+	RequestID string  `json:"request_id"`
+	ResultURL *string `json:"result_url,omitempty"`
 
 	// Scope Boundary observed by an on-demand operation.
 	Scope     externalRef0.ObservationScope `json:"scope"`

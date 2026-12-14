@@ -81,6 +81,7 @@ type RawProfile struct {
 	ContainerQoS      string
 	ProfileType       string
 	Profile           *profilev1.Profile
+	TimelineJSON      string
 	DroppedSamples    map[string]uint64
 }
 
@@ -259,6 +260,7 @@ func (s *Service) RawProfiles(
 			ContainerQoS:      document.ContainerQoS,
 			ProfileType:       document.ProfileData.ProfileType,
 			Profile:           document.ProfileData.Profile,
+			TimelineJSON:      document.ProfileData.TimelineJSON,
 			DroppedSamples:    droppedSamples,
 		})
 	}
@@ -286,6 +288,9 @@ func (s *Service) ResultURL(
 	if resultJob.Status != job.StatusTerminal || resultJob.Terminal == nil ||
 		(resultJob.Terminal.Outcome != job.OutcomeCompleted &&
 			resultJob.Terminal.Outcome != job.OutcomeUnknown) {
+		return nil, nil
+	}
+	if resultJob.Spec.Profiling != nil && resultJob.Spec.Profiling.Type == profilingdomain.TypePyTorch {
 		return nil, nil
 	}
 	if s.profileStore == nil {
@@ -397,6 +402,9 @@ func validateCreateInput(input *CreateInput) error {
 	}
 	if input.Hostname == "" || strings.TrimSpace(input.Hostname) != input.Hostname {
 		return errors.New("hostname must be a non-empty trimmed value")
+	}
+	if input.Spec.Type == profilingdomain.TypePyTorch && input.DurationSeconds > math.MaxInt32/1000 {
+		return errors.New("duration_seconds exceeds the Kineto millisecond limit")
 	}
 	if input.DurationSeconds <= 0 || input.DurationSeconds > math.MaxInt64/int64(time.Second) {
 		return errors.New("duration_seconds is outside the supported range")

@@ -38,6 +38,9 @@ func buildStartOperationRequest(job *Job) (*nodeapi.StartOperationRequest, error
 			Type: nodeapi.ProfilingType(spec.Type),
 			Mode: nodeapi.ProfilingMode(spec.Mode),
 		}
+		if spec.PID != 0 {
+			profilingSpec.PID = &spec.PID
+		}
 		if spec.Language != "" {
 			language := nodeapi.ProfilingLanguage(spec.Language)
 			profilingSpec.Language = &language

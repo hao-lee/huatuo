@@ -195,6 +195,13 @@
           "mode": {
             "$ref": "#/components/schemas/ProfilingMode"
           },
+          "pid": {
+            "description": "Required only for PyTorch profiling. Worker PID in the node PID namespace.",
+            "format": "int32",
+            "minimum": 1,
+            "type": "integer",
+            "x-go-name": "PID"
+          },
           "scope": {
             "$ref": "#/components/schemas/apis_v1_components_ObservationScope"
           },
@@ -456,6 +463,13 @@
               "mode": {
                 "$ref": "#/components/schemas/ProfilingMode"
               },
+              "pid": {
+                "description": "Required only for PyTorch profiling. Worker PID in the node PID namespace.",
+                "format": "int32",
+                "minimum": 1,
+                "type": "integer",
+                "x-go-name": "PID"
+              },
               "type": {
                 "$ref": "#/components/schemas/ProfilingType"
               }
@@ -538,6 +552,7 @@
           "oncpu",
           "offcpu",
           "softirq",
+          "timeline",
           "object_alloc",
           "object_usage",
           "virtual_alloc",
@@ -549,6 +564,7 @@
           "ProfilingModeOnCPU",
           "ProfilingModeOffCPU",
           "ProfilingModeSoftIRQ",
+          "ProfilingModeTimeline",
           "ProfilingModeObjectAlloc",
           "ProfilingModeObjectUsage",
           "ProfilingModeVirtualAlloc",
@@ -560,13 +576,15 @@
         "enum": [
           "cpu",
           "memory",
-          "irq"
+          "irq",
+          "pytorch"
         ],
         "type": "string",
         "x-enum-varnames": [
           "ProfilingTypeCPU",
           "ProfilingTypeMemory",
-          "ProfilingTypeIRQ"
+          "ProfilingTypeIRQ",
+          "ProfilingTypePyTorch"
         ]
       },
       "ProtobufPayload": {
