@@ -21,13 +21,14 @@ const (
 	ProfileToolProfiler = "profiler"
 )
 
-// ProfilingWindow is the legacy complete pprof envelope. It preserves metadata
-// that the scalar aggregation protocol cannot represent.
+// ProfilingWindow carries a complete pprof profile or a Kineto timeline.
 type ProfilingWindow struct {
-	ContainerID    string             `json:"container_id,omitempty"`
-	ProfileType    string             `json:"profile_type"`
-	Profile        *profilev1.Profile `json:"profile,omitempty"`
-	DroppedSamples map[string]uint64  `json:"dropped_samples,omitempty"`
+	TimelineJSON       string             `json:"timeline_json,omitempty"`
+	TimelineStartNanos int64              `json:"timeline_start_nanos,omitempty"`
+	ContainerID        string             `json:"container_id,omitempty"`
+	ProfileType        string             `json:"profile_type"`
+	Profile            *profilev1.Profile `json:"profile,omitempty"`
+	DroppedSamples     map[string]uint64  `json:"dropped_samples,omitempty"`
 }
 
 const (

@@ -22,7 +22,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"regexp"
 	"time"
 
 	"github.com/prometheus/procfs"
@@ -31,6 +30,9 @@ import (
 	"github.com/ccfos/huatuo/internal/dynolog"
 	"github.com/ccfos/huatuo/internal/log"
 	"github.com/ccfos/huatuo/internal/nodeagent/operation"
+	"github.com/ccfos/huatuo/internal/toolstream"
+	"github.com/ccfos/huatuo/pkg/profiling"
+	"github.com/ccfos/huatuo/pkg/types"
 )
 
 const (
@@ -38,12 +40,13 @@ const (
 	tracePollInterval     = 100 * time.Millisecond
 )
 
-var pytorchRequestID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
-
 type pytorchExecutor struct {
 	pid        int32
 	duration   time.Duration
-	outputPath string
+	outputDir  string
+	requestID  string
+	socketPath string
+	started    time.Time
 
 	stagingDir string
 	traceFile  *os.File
@@ -52,30 +55,20 @@ type pytorchExecutor struct {
 }
 
 func validatePyTorchRequest(request *StartRequest) error {
-	switch {
-	case request.Duration < time.Second || request.Duration%time.Second != 0 || request.Duration.Milliseconds() > math.MaxInt32:
+	if request.Duration < time.Second || request.Duration%time.Second != 0 || request.Duration.Milliseconds() > math.MaxInt32 {
 		return fmt.Errorf("%w: PyTorch trace duration is outside the supported range", ErrInvalidRequest)
-	case !pytorchRequestID.MatchString(request.RequestID):
-		return fmt.Errorf("%w: PyTorch request ID must contain 1–128 ASCII letters, digits, hyphens, or underscores", ErrInvalidRequest)
-	default:
-		return nil
 	}
+	return nil
 }
 
 func (e *pytorchExecutor) Start(ctx context.Context) (err error) {
-	outputDir := filepath.Dir(e.outputPath)
+	outputDir := e.outputDir
 	var outputDirStat unix.Stat_t
 	if err := unix.Stat(outputDir, &outputDirStat); err != nil {
 		return fmt.Errorf("check PyTorch trace output directory: %w", err)
 	}
 	if outputDirStat.Mode&unix.S_IFMT != unix.S_IFDIR || outputDirStat.Mode&0o022 != 0 || outputDirStat.Uid != uint32(os.Geteuid()) {
 		return errors.New("PyTorch trace output directory must be owned and writable only by the node agent user")
-	}
-	if _, err := os.Lstat(e.outputPath); !errors.Is(err, os.ErrNotExist) {
-		if err == nil {
-			return errors.New("a PyTorch trace already exists for this request ID")
-		}
-		return fmt.Errorf("check PyTorch trace output path: %w", err)
 	}
 	uid, err := workerFileUID(e.pid)
 	if err != nil {
@@ -95,6 +88,7 @@ func (e *pytorchExecutor) Start(ctx context.Context) (err error) {
 			return fmt.Errorf("give PyTorch worker access to its staging directory: %w", err)
 		}
 	}
+	e.started = time.Now()
 	result, err := dynolog.NewClient("").TriggerTrace(ctx, dynolog.TraceRequest{
 		PID:      e.pid,
 		Duration: e.duration,
@@ -158,18 +152,31 @@ func (e *pytorchExecutor) Finalize(ctx context.Context, mode operation.FinalizeM
 	if !info.Mode().IsRegular() || info.Size() == 0 {
 		return errors.New("exported PyTorch trace must be a nonempty regular file")
 	}
-	staged, err := os.CreateTemp(filepath.Dir(e.outputPath), ".pytorch-")
+	data, err := io.ReadAll(io.LimitReader(e.traceFile, info.Size()))
 	if err != nil {
-		return fmt.Errorf("create pending PyTorch result: %w", err)
+		return fmt.Errorf("read exported PyTorch trace: %w", err)
 	}
-	defer func() { _ = os.Remove(staged.Name()) }()
-	_, copyErr := io.CopyN(staged, e.traceFile, info.Size())
-	if err := errors.Join(copyErr, staged.Close(), ctx.Err()); err != nil {
-		return fmt.Errorf("copy exported PyTorch trace: %w", err)
+	if int64(len(data)) != info.Size() {
+		return io.ErrUnexpectedEOF
 	}
-	// Link publishes a node-owned file atomically and preserves any older result.
-	if err := os.Link(staged.Name(), e.outputPath); err != nil {
-		return fmt.Errorf("publish PyTorch trace: %w", err)
+	client, err := toolstream.NewClient(&toolstream.ClientOptions{
+		SockPath:    e.socketPath,
+		ServiceName: profiling.StoreServiceName,
+		ToolName:    types.ProfileToolProfiler,
+		Version:     "2",
+		TaskID:      e.requestID,
+	})
+	if err != nil {
+		return fmt.Errorf("connect to profiling store: %w", err)
+	}
+	defer func() { _ = client.Close() }()
+	window := types.ProfilingWindow{
+		ProfileType:        profiling.ProfileTypePyTorchTimeline,
+		TimelineJSON:       string(data),
+		TimelineStartNanos: e.started.UnixNano(),
+	}
+	if err := client.Send(ctx, &window, toolstream.SendOptions{End: true, Commit: true}); err != nil {
+		return fmt.Errorf("publish PyTorch timeline: %w", err)
 	}
 	return nil
 }

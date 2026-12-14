@@ -36,6 +36,11 @@ import (
 	"github.com/ccfos/huatuo/internal/dynolog"
 	nodeprofiling "github.com/ccfos/huatuo/internal/nodeagent/profiling"
 	"github.com/ccfos/huatuo/internal/pod"
+	"github.com/ccfos/huatuo/internal/profiling"
+	"github.com/ccfos/huatuo/internal/toolstream"
+	"github.com/ccfos/huatuo/pkg/observation"
+	profilingdomain "github.com/ccfos/huatuo/pkg/profiling"
+	profilingstore "github.com/ccfos/huatuo/pkg/profiling/store"
 )
 
 func TestNodeRouterTokenAuthentication(t *testing.T) {
@@ -86,8 +91,8 @@ func TestNodeRouterTokenAuthentication(t *testing.T) {
 func startPyTorchTestNode(t *testing.T) (string, string, int32) {
 	t.Helper()
 	daemonPath := os.Getenv("HUATUO_TEST_DYNOLOG")
-	if daemonPath == "" {
-		t.Skip("set HUATUO_TEST_DYNOLOG to the Dynolog executable in the PyTorch test environment")
+	if daemonPath == "" || os.Getenv("HUATUO_TEST_ELASTICSEARCH") == "" {
+		t.Skip("set HUATUO_TEST_DYNOLOG and HUATUO_TEST_ELASTICSEARCH in the PyTorch test environment")
 	}
 	daemon := exec.CommandContext(t.Context(), daemonPath, "--enable_ipc_monitor")
 	daemonLog := startPyTorchTestProcess(t, daemon)
@@ -124,11 +129,21 @@ while True:
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(outputDir) })
 	require.NoError(t, os.Chmod(outputDir, 0o711))
+	socketPath := filepath.Join(t.TempDir(), "toolstream.sock")
+	stream, err := toolstream.NewServer(socketPath)
+	require.NoError(t, err)
+	cleanup, err := profiling.Register(t.Context(), stream, profilingstore.Config{
+		Addresses: []string{os.Getenv("HUATUO_TEST_ELASTICSEARCH")}, Username: "elastic", Password: "test-secret", Index: "huatuo_pytorch_test",
+	}, &observation.Metadata{Hostname: "127.0.0.1", Region: "test"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup(context.Background()) })
+	require.NoError(t, stream.Start())
+	t.Cleanup(func() { _ = stream.Close() })
 	handler := newTestNodeAPIHandler(t, time.Second)
 	handler.profiling, err = nodeprofiling.NewService(handler.operationManager, &nodeprofiling.Config{
 		ToolBinDir:              outputDir,
 		BPFObjDir:               outputDir,
-		ToolstreamSocketPath:    filepath.Join(outputDir, "toolstream.sock"),
+		ToolstreamSocketPath:    socketPath,
 		AggregationInterval:     time.Second,
 		CommandOutputLimitBytes: 1024,
 		PyTorchTraceOutputDir:   outputDir,
@@ -161,9 +176,6 @@ func TestNodePyTorchTrace(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusAccepted, created.StatusCode(), string(created.Body))
 	require.Equal(t, nodeapi.OperationStatusPending, created.JSON202.Data.Status)
-	tracePath := filepath.Join(outputDir, request.RequestID+".json")
-	_, err = os.Stat(tracePath)
-	require.ErrorIs(t, err, os.ErrNotExist)
 	duplicate, err := client.StartOperationWithResponse(t.Context(), request)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, duplicate.StatusCode(), string(duplicate.Body))
@@ -171,7 +183,6 @@ func TestNodePyTorchTrace(t *testing.T) {
 	state := waitForPyTorchOperation(t, client, request.RequestID, nodeapi.OperationStatusTerminal)
 	require.NotNil(t, state.Terminal)
 	require.Equal(t, nodeapi.OperationOutcomeCompleted, state.Terminal.Outcome, state.Terminal)
-	checkPyTorchTrace(t, tracePath, pid)
 
 	request.RequestID = "pytorch-stop"
 	created, err = client.StartOperationWithResponse(t.Context(), request)
@@ -186,8 +197,7 @@ func TestNodePyTorchTrace(t *testing.T) {
 	require.Equal(t, nodeapi.OperationOutcomeStopped, state.Terminal.Outcome, state.Terminal)
 	entries, err := os.ReadDir(outputDir)
 	require.NoError(t, err)
-	require.Len(t, entries, 1, "only the completed operation should leave a result")
-	require.Equal(t, filepath.Base(tracePath), entries[0].Name())
+	require.Empty(t, entries, "temporary Kineto files must be removed")
 }
 
 func startPyTorchTestProcess(t *testing.T, cmd *exec.Cmd) string {
@@ -271,9 +281,9 @@ func nodeRequestStatus(t *testing.T, url, token string) int {
 	return response.StatusCode
 }
 
-func checkPyTorchTrace(t *testing.T, tracePath string, pid int32) {
+func checkPyTorchTrace(t *testing.T, profile any, pid int32) {
 	t.Helper()
-	data, err := os.ReadFile(tracePath)
+	data, err := json.Marshal(profile)
 	require.NoError(t, err)
 	var trace struct {
 		Events []struct {
@@ -290,7 +300,7 @@ func checkPyTorchTrace(t *testing.T, tracePath string, pid int32) {
 		}
 	}
 	require.True(t, foundOperator, "trace for PID %d has %d events but no aten::mm", pid, len(trace.Events))
-	t.Logf("%s published %d trace events including aten::mm", filepath.Base(tracePath), len(trace.Events))
+	t.Logf("Profiling raw result for PID %d contains %d trace events including aten::mm", pid, len(trace.Events))
 }
 
 func TestAPIServerPyTorchTrace(t *testing.T) {
@@ -313,13 +323,18 @@ ListenAddress = "%s"
 HTTPPort = %s
 [Agent.Auth]
 BearerToken = "node-secret"
+[Elasticsearch]
+Address = %q
+Username = "elastic"
+Password = "test-secret"
+Index = "huatuo_pytorch_test"
 [Jobs.Controller]
 StatusPollIntervalSeconds = 1
 [[Auth.Users]]
 ID = "trace-user"
 BearerToken = "user-secret"
 Permissions = ["/v1/profiling", "/v1/profiling/**"]
-`, addr, port)
+`, addr, port, os.Getenv("HUATUO_TEST_ELASTICSEARCH"))
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "huatuo-apiserver.conf"), []byte(config), 0600))
 	startPyTorchTestProcess(t, exec.CommandContext(t.Context(), binary, "--config-dir", configDir))
 	client, err := serverapi.NewClientWithResponses("http://"+addr, serverapi.WithRequestEditorFn(func(_ context.Context, r *http.Request) error {
@@ -359,7 +374,7 @@ Permissions = ["/v1/profiling", "/v1/profiling/**"]
 		require.Equal(t, http.StatusCreated, created.StatusCode(), string(created.Body))
 		task := created.JSON201.Data
 		require.Equal(t, &pid, task.PID)
-		tracePath := filepath.Join(outputDir, task.RequestID+".json")
+
 		stopSent := false
 		for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
 			response, err := client.GetProfilingJobWithResponse(ctx, task.RequestID)
@@ -379,11 +394,20 @@ Permissions = ["/v1/profiling", "/v1/profiling/**"]
 		require.NotNil(t, task.Terminal)
 		require.Equal(t, outcome, task.Terminal.Outcome, task.Terminal)
 		require.Equal(t, &pid, task.PID)
-		if outcome == serverapi.JobOutcomeCompleted {
-			checkPyTorchTrace(t, tracePath, pid)
-		} else {
-			require.NoFileExists(t, tracePath)
+		entries, err := os.ReadDir(outputDir)
+		require.NoError(t, err)
+		require.Empty(t, entries)
+		raw, err := client.GetRawProfilesWithResponse(ctx, task.RequestID, nil)
+		require.NoError(t, err)
+		if outcome == serverapi.JobOutcomeStopped {
+			require.Equal(t, http.StatusConflict, raw.StatusCode(), string(raw.Body))
+			continue
 		}
+		require.Equal(t, http.StatusOK, raw.StatusCode(), string(raw.Body))
+		require.Len(t, raw.JSON200.Data.Items, 1)
+		item := raw.JSON200.Data.Items[0]
+		require.Equal(t, profilingdomain.ProfileTypePyTorchTimeline, item.ProfileType)
+		checkPyTorchTrace(t, item.Profile, pid)
 	}
 	listed, err := client.ListProfilingJobsWithResponse(ctx, nil)
 	require.NoError(t, err)

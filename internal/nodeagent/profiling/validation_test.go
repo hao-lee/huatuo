@@ -200,8 +200,8 @@ func TestPyTorchRequestAndEnvironment(t *testing.T) {
 	if err := validateEnvironment(request, config); err != nil {
 		t.Fatal(err)
 	}
-	request.RequestID = "../job"
+	request.Duration = 0
 	if err := validateRequest(request); !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("unsafe request ID: %v", err)
+		t.Fatalf("invalid duration: %v", err)
 	}
 }

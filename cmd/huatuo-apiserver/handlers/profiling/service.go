@@ -81,6 +81,7 @@ type RawProfile struct {
 	ContainerQoS      string
 	ProfileType       string
 	Profile           *profilev1.Profile
+	TimelineJSON      string
 	DroppedSamples    map[string]uint64
 }
 
@@ -259,6 +260,7 @@ func (s *Service) RawProfiles(
 			ContainerQoS:      document.ContainerQoS,
 			ProfileType:       document.ProfileData.ProfileType,
 			Profile:           document.ProfileData.Profile,
+			TimelineJSON:      document.ProfileData.TimelineJSON,
 			DroppedSamples:    droppedSamples,
 		})
 	}
@@ -286,6 +288,9 @@ func (s *Service) ResultURL(
 	if resultJob.Status != job.StatusTerminal || resultJob.Terminal == nil ||
 		(resultJob.Terminal.Outcome != job.OutcomeCompleted &&
 			resultJob.Terminal.Outcome != job.OutcomeUnknown) {
+		return nil, nil
+	}
+	if resultJob.Spec.Profiling != nil && resultJob.Spec.Profiling.Type == profilingdomain.TypePyTorch {
 		return nil, nil
 	}
 	if s.profileStore == nil {

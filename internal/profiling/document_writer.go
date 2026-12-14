@@ -109,11 +109,14 @@ func (w *DocumentWriter) writeWindow(ctx context.Context, request *toolstream.Re
 		return errors.New("profiling window profile type is required")
 	}
 
-	if window.Profile == nil {
+	startedNanos := window.TimelineStartNanos
+	if window.Profile != nil {
+		startedNanos = window.Profile.TimeNanos
+	} else if window.TimelineJSON == "" {
 		return errors.New("profiling window profile is required")
 	}
 
-	if window.Profile.TimeNanos == 0 {
+	if startedNanos == 0 {
 		return errors.New("profiling window profile start timestamp is required")
 	}
 
@@ -121,7 +124,7 @@ func (w *DocumentWriter) writeWindow(ctx context.Context, request *toolstream.Re
 		TracerName:       request.ToolName,
 		TracerID:         request.TaskID,
 		ContainerID:      window.ContainerID,
-		StartedTimestamp: timeutil.Timestamp{Time: time.Unix(0, window.Profile.TimeNanos)},
+		StartedTimestamp: timeutil.Timestamp{Time: time.Unix(0, startedNanos)},
 		TracerRunType:    types.TracerRunTypeProfiling,
 	})
 	if err != nil {
@@ -131,8 +134,9 @@ func (w *DocumentWriter) writeWindow(ctx context.Context, request *toolstream.Re
 	document := &profilingstore.Document{
 		Document: metadata,
 		ProfileData: &profilingstore.ProfileData{
-			ProfileType: window.ProfileType,
-			Profile:     window.Profile,
+			ProfileType:  window.ProfileType,
+			Profile:      window.Profile,
+			TimelineJSON: window.TimelineJSON,
 			Metrics: &profilingstore.Metrics{
 				DroppedSamples: window.DroppedSamples,
 			},
@@ -195,7 +199,7 @@ func (w *DocumentWriter) HandleStream(ctx context.Context, request *toolstream.R
 		} else {
 			legacy.Data = &types.ProfilingWindow{}
 			if err := decoder.Decode(legacy.Data); err != nil {
-				return fmt.Errorf("decode legacy complete pprof: %w", err)
+				return fmt.Errorf("decode complete profiling window: %w", err)
 			}
 		}
 		log.Debugf("profiling window decoded: request_id=%s elapsed=%s", request.TaskID, time.Since(started))

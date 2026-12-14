@@ -576,7 +576,11 @@ func tracingCapability(capability *tracingdomain.Capability) serverapi.TracingCa
 }
 
 func rawProfile(profile *profilinghandler.RawProfile) (serverapi.RawProfile, int, error) {
-	data, err := json.Marshal(profile.Profile)
+	var payload any = profile.Profile
+	if profile.TimelineJSON != "" {
+		payload = json.RawMessage(profile.TimelineJSON)
+	}
+	data, err := json.Marshal(payload)
 	if err != nil {
 		return serverapi.RawProfile{}, 0, fmt.Errorf("map raw Profile: encode payload: %w", err)
 	}

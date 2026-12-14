@@ -24,6 +24,7 @@ import (
 
 const (
 	// ProfileTypeCpuSample is the profile type for CPU sample.
+	ProfileTypePyTorchTimeline  = "pytorch:timeline"
 	ProfileTypeCpuSample        = "process_cpu:cpu:nanoseconds:cpu:nanoseconds"
 	ProfileTypeOffCpuSample     = "process_offcpu:offcpu:nanoseconds:offcpu:nanoseconds"
 	ProfileTypeVirtualAlloc     = "memory:virtual_alloc:bytes:space:bytes"

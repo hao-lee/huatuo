@@ -27,6 +27,7 @@ import (
 	"github.com/ccfos/huatuo/internal/storage/driver"
 	"github.com/ccfos/huatuo/internal/timeutil"
 	"github.com/ccfos/huatuo/pkg/observation"
+	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 
 	profilev1 "github.com/grafana/pyroscope/api/gen/proto/go/google/v1"
@@ -546,5 +547,29 @@ func TestProfileObservationWindow(t *testing.T) {
 				t.Fatalf("invalid window error=%v", err)
 			}
 		})
+	}
+}
+
+func TestPyTorchTimelineDocument(t *testing.T) {
+	store, backend := newTestStore(t)
+	document := validDocument()
+	data := document.ProfileData
+	data.ProfileType = profiling.ProfileTypePyTorchTimeline
+	data.TimelineJSON = `{"traceEvents":[{"name":"aten::mm"}]}`
+	if err := store.SaveSync(t.Context(), document); err == nil {
+		t.Fatal("accepted both a timeline and a pprof profile")
+	}
+	data.Profile = nil
+	if err := store.SaveSync(t.Context(), document); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []string{"", `{}`, `{"traceEvents":null}`, `{"traceEvents":{}}`} {
+		data.TimelineJSON = invalid
+		if err := store.SaveSync(t.Context(), document); err == nil {
+			t.Fatalf("accepted invalid timeline %q", invalid)
+		}
+	}
+	if backend.syncSaves != 1 {
+		t.Fatalf("saved %d windows, want 1", backend.syncSaves)
 	}
 }

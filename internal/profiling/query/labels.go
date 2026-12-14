@@ -193,6 +193,10 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 				return err
 			}
 
+			if document.ProfileData != nil && document.ProfileData.ProfileType == profiling.ProfileTypePyTorchTimeline {
+				// Timeline events have no pprof sample labels.
+				continue
+			}
 			if document.ProfileData == nil || document.ProfileData.Profile == nil {
 				return errors.New("stored profile data is missing")
 			}

@@ -19,7 +19,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"time"
 
 	"github.com/ccfos/huatuo/internal/executil"
@@ -110,7 +109,9 @@ func (s *Service) buildExecutor(request *StartRequest) (operation.Executor, erro
 		return &pytorchExecutor{
 			pid:        request.Spec.PID,
 			duration:   request.Duration,
-			outputPath: filepath.Join(s.config.PyTorchTraceOutputDir, request.RequestID+".json"),
+			outputDir:  s.config.PyTorchTraceOutputDir,
+			socketPath: s.config.ToolstreamSocketPath,
+			requestID:  request.RequestID,
 		}, nil
 	}
 	commandSpec, err := buildCommand(request, &s.config)

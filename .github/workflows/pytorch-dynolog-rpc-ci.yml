@@ -45,15 +45,23 @@ jobs:
         run: |
           go build -mod=vendor -o "$RUNNER_TEMP/huatuo-apiserver" ./cmd/huatuo-apiserver
           go build -mod=vendor -o "$RUNNER_TEMP/huatuo-bamai" ./cmd/huatuo-bamai
-          go test -mod=vendor -count=1 -timeout=2m ./cmd/huatuo-bamai/... ./internal/nodeagent/operation ./internal/nodeagent/profiling ./internal/job ./pkg/profiling ./cmd/huatuo-apiserver/... ./apis/v1/server ./apis/v1/node
+          go test -mod=vendor -count=1 -timeout=2m ./cmd/huatuo-bamai/... ./internal/nodeagent/operation ./internal/nodeagent/profiling ./internal/job ./pkg/profiling/... ./internal/profiling ./internal/profiling/query ./cmd/huatuo-apiserver/... ./apis/v1/server ./apis/v1/node
       - name: Verify Node operations against a real PyTorch CPU worker
         run: |
           go test -mod=vendor -c -o "$RUNNER_TEMP/dynolog.test" ./cmd/huatuo-bamai/handlers
-          # Dynolog v0.5.0 listens on all addresses. Keep its RPC and IPC inside this test namespace.
+          # Keep Dynolog and the shared test index on an isolated loopback.
+          docker run --network none -d --name pytorch-es \
+            -e discovery.type=single-node -e xpack.security.enabled=false \
+            -e xpack.ml.enabled=false -e node.store.allow_mmap=false \
+            -e ES_JAVA_OPTS="-Xms512m -Xmx512m" \
+            docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker logs --tail 15 pytorch-es; docker rm -f pytorch-es' EXIT
+          pid=$(docker inspect -f '{{.State.Pid}}' pytorch-es)
+          sudo nsenter -t "$pid" -n curl -fsS --retry 45 --retry-delay 2 --retry-connrefused \
+            'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=30s'
           sudo env "PATH=$PATH" "LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" TMPDIR=/tmp \
+            "HUATUO_TEST_ELASTICSEARCH=http://127.0.0.1:9200" \
             "HUATUO_TEST_APISERVER=$RUNNER_TEMP/huatuo-apiserver" \
             "HUATUO_TEST_DYNOLOG=$RUNNER_TEMP/dynolog/usr/local/bin/dynolog" \
-            unshare --net -- bash -ec '
-              ip link set lo up
-              exec "$1" -test.run="^Test(Node|APIServer)PyTorchTrace$" -test.timeout=4m -test.v
-            ' bash "$RUNNER_TEMP/dynolog.test"
+            nsenter -t "$pid" -n "$RUNNER_TEMP/dynolog.test" \
+              -test.run="^Test(Node|APIServer)PyTorchTrace$" -test.timeout=4m -test.v
