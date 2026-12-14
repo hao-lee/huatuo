@@ -16,8 +16,10 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 
+	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 
 	profilev1 "github.com/grafana/pyroscope/api/gen/proto/go/google/v1"
@@ -35,11 +37,13 @@ type Metrics struct {
 	DroppedSamples map[string]uint64 `json:"dropped_samples,omitempty"`
 }
 
-// ProfileData contains one Pyroscope-compatible profile and its diagnostics.
+// ProfileData holds one complete result. Keep Kineto event arguments out of
+// the Elasticsearch mapping by storing the timeline as JSON text.
 type ProfileData struct {
-	ProfileType string             `json:"profile_type"`
-	Profile     *profilev1.Profile `json:"profile"`
-	Metrics     *Metrics           `json:"metrics,omitempty"`
+	ProfileType  string             `json:"profile_type"`
+	Profile      *profilev1.Profile `json:"profile,omitempty"`
+	TimelineJSON string             `json:"timeline_json,omitempty"`
+	Metrics      *Metrics           `json:"metrics,omitempty"`
 }
 
 func (d *Document) validate() error {
@@ -57,6 +61,24 @@ func (d *Document) validate() error {
 	}
 	if d.ProfileData.ProfileType == "" {
 		return errors.New("profiling document profile type is required")
+	}
+	if d.ProfileData.ProfileType == profiling.ProfileTypePyTorchTimeline {
+		var timeline struct {
+			Events json.RawMessage `json:"traceEvents"`
+		}
+		if d.ProfileData.Profile != nil {
+			return errors.New("PyTorch timeline cannot contain a pprof profile")
+		}
+		if err := json.Unmarshal([]byte(d.ProfileData.TimelineJSON), &timeline); err != nil {
+			return errors.New("invalid Kineto timeline JSON")
+		}
+		if len(timeline.Events) == 0 || timeline.Events[0] != '[' {
+			return errors.New("PyTorch profile requires a Kineto timeline with a traceEvents array")
+		}
+		return nil
+	}
+	if d.ProfileData.TimelineJSON != "" {
+		return errors.New("timeline data is only valid for PyTorch profiles")
 	}
 	if d.ProfileData.Profile == nil {
 		return errors.New("profiling document profile is required")

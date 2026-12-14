@@ -422,6 +422,10 @@ func (s *Queries) SearchObservations(ctx context.Context, input *SearchObservati
 				return SearchObservationsResponse{}, err
 			}
 			for _, profileType := range profileTypes {
+				// QueryProfiles only accepts pprof sample types.
+				if profileType == profiling.ProfileTypePyTorchTimeline {
+					continue
+				}
 				kind, mode, sampleType, unit, err := profiling.DescribeType(profileType)
 				if err != nil {
 					return SearchObservationsResponse{}, err
