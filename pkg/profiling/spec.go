@@ -23,6 +23,7 @@ import (
 
 // Spec contains stable profiling service parameters.
 type Spec struct {
+	PID             int32    `json:"pid,omitempty"`
 	HostCPUList     string   `json:"host_cpu_list,omitempty"`
 	Type            Type     `json:"type"`
 	Language        Language `json:"language,omitempty"`
@@ -38,12 +39,17 @@ func (s *Spec) Validate() error {
 	if _, err := ParseType(string(s.Type)); err != nil {
 		return err
 	}
-	if s.Type == TypeIRQ {
-		if s.Language != LanguageUnknown {
-			return fmt.Errorf("language %q is not supported for IRQ profiling", s.Language)
+	if s.Type == TypePyTorch {
+		if s.PID <= 0 {
+			return fmt.Errorf("PyTorch profiling requires a positive worker PID")
 		}
-	} else if _, err := ParseLanguage(string(s.Language)); err != nil {
-		return err
+	} else if s.PID != 0 {
+		return fmt.Errorf("PID is only supported for PyTorch profiling")
+	}
+	if s.Language != LanguageUnknown {
+		if _, err := ParseLanguage(string(s.Language)); err != nil {
+			return err
+		}
 	}
 	if _, err := ParseMode(string(s.Mode)); err != nil {
 		return err

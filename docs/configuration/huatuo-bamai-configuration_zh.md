@@ -203,11 +203,12 @@ curl -i -X PUT 'http://127.0.0.1:19704/v1/config' \
 
 #### 5.3 性能剖析（Profiling）
 
-Profiling 通过 `POST /v1/operations` 启动。请求需提供 `request_id`、`duration_seconds`、`scope`，设置 `kind = "profiling"`，并在 `spec` 中提供 `type`、`language` 和 `mode`；容器范围还需提供 `container_id`。查询与停止使用 5.2 节的统一任务接口。
+Profiling 通过 `POST /v1/operations` 启动。请求需提供 `request_id`、`duration_seconds`、`scope`，设置 `kind = "profiling"`，并在 `spec` 中提供 `type` 和 `mode`，CPU 和 Memory 还需提供 `language`；容器范围还需提供 `container_id`。查询与停止使用 5.2 节的统一任务接口。
 
 ```toml
 # Node-local on-demand profiling settings.
 [Profiling]
+    # PyTorchTraceOutputDir = "/tmp/huatuo-pytorch-traces"
     # AggregationIntervalSeconds = 10
     # MaxConcurrentProcesses = 10
     # CommandOutputLimitBytes = 65536
@@ -220,12 +221,33 @@ Profiling 通过 `POST /v1/operations` 启动。请求需提供 `request_id`、`
 | --- | --- |
 | `AggregationIntervalSeconds` | 采样结果聚合间隔，单位秒，默认 `10`，必须为正整数。实际间隔不超过请求时长；Python 使用整个请求时长作为聚合窗口。 |
 | `MaxConcurrentProcesses` | 单次 profiler 执行允许的最大并发采样子进程数，默认 `10`，必须为非负整数；`0` 表示不限。任务总并发数仍受 `Operations.MaxConcurrent` 限制。 |
+| `PyTorchTraceOutputDir` | PyTorch 时间线的绝对输出目录。默认留空，未配置时节点返回 `422`。 |
 | `CommandOutputLimitBytes` | Node 保留的 profiler 标准输出上限，单位字节，默认 `65536`，必须为正整数。超出时保留末尾内容，用于错误诊断；该值不限制剖析结果大小。 |
 | `ToolDir` | 外部采样工具根目录，内置默认值为 `""`；`/opt/huatuo/tools` 是未生效的注释示例。该值传给 profiler 的 `--tool-path`。 |
 
 Java 使用 `ToolDir` 下的 `bin/asprof` 和 `lib/libasyncProfiler.so`，Python 使用 `py-spy`；原生采集不需要这些外部工具。只检查请求语言所需的工具，缺少工具时拒绝请求且不创建任务。
 
 `Operations` 和 `Profiling` 配置在服务启动时读取，通过 API 更新后需重启 `huatuo-bamai` 才能生效。
+
+##### PyTorch 按需时间线
+
+在节点上启动启用了 `--enable_ipc_monitor` 的 Dynolog。Node Agent 通过 `127.0.0.1:1778` 访问它。以 `KINETO_USE_DAEMON=1` 启动支持 Kineto IPC 的 PyTorch，并使用已注册的 worker PID。worker 与 Node Agent 需共享 PID 命名空间，并通过同一个绝对路径访问输出目录。
+
+预先创建输出目录，由 Node Agent 用户拥有，并为 worker 用户保留目录遍历权限。例如，以 root 运行的 Node Agent 可使用权限 `0711` 的 `/tmp/huatuo-pytorch-traces`。目录路径须避开 `.json`、`..` 和换行。若 Kineto 构建限制按需输出目录，请使其允许该路径。采集成功后可从节点取回 `<request_id>.json`，用 Perfetto 打开。结果由 Node Agent 用户拥有，可按需清理。
+
+向 `POST /v1/operations` 提交以下 JSON。`request_id` 使用 1–128 位 ASCII 字母、数字、短横线或下划线。
+
+```json
+{
+  "request_id": "pytorch-worker-1",
+  "kind": "profiling",
+  "scope": "host",
+  "duration_seconds": 1,
+  "spec": {"type": "pytorch", "mode": "timeline", "pid": 12345}
+}
+```
+
+Dynolog 确认排队后，任务等待 Kineto 导出。等待窗口包含采集时长及额外 30 秒的轮询和导出时间。文件发布后，查询接口才返回 `terminal.outcome = "completed"`。停止任务会停止节点等待并丢弃本次导出，已下发的采集仍可能在 worker 内运行至结束。
 
 ### 6. 数据存储
 

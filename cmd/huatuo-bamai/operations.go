@@ -52,10 +52,11 @@ func startOperations(d *Daemon) (func(context.Context) error, error) {
 	}()
 
 	profilingService, err := nodeprofiling.NewService(manager, &nodeprofiling.Config{
-		ToolBinDir:           d.opts.ToolBinDir,
-		BPFObjDir:            d.opts.BPFObjDir,
-		ToolstreamSocketPath: toolstream.DefaultSockPath,
-		ToolDir:              cfg.Profiling.ToolDir,
+		ToolBinDir:            d.opts.ToolBinDir,
+		BPFObjDir:             d.opts.BPFObjDir,
+		ToolstreamSocketPath:  toolstream.DefaultSockPath,
+		ToolDir:               cfg.Profiling.ToolDir,
+		PyTorchTraceOutputDir: cfg.Profiling.PyTorchTraceOutputDir,
 		AggregationInterval: time.Duration(cfg.Profiling.AggregationIntervalSeconds) *
 			time.Second,
 		MaxConcurrentProcesses:  cfg.Profiling.MaxConcurrentProcesses,

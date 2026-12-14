@@ -115,6 +115,9 @@ func (h *NodeAPIHandler) startProfilingOperation(
 			HostCPUList:     optionalString(spec.HostCPUList),
 		},
 	}
+	if spec.PID != nil {
+		request.Spec.PID = *spec.PID
+	}
 	snapshot, created, err := h.profiling.Start(ctx, &request)
 	if err != nil {
 		return nil, false, fmt.Errorf("start profiling operation: %w", err)

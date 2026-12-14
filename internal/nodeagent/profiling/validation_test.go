@@ -188,3 +188,20 @@ func TestCPUSelectionErrorsPrecedeToolDependencies(t *testing.T) {
 		})
 	}
 }
+
+func TestPyTorchRequestAndEnvironment(t *testing.T) {
+	request := testProfilingRequest()
+	request.Spec = profilingdomain.Spec{Type: profilingdomain.TypePyTorch, Mode: profilingdomain.ModeTimeline, PID: 12345}
+	config := testProfilingConfig(t)
+	if err := validateEnvironment(request, config); !errors.Is(err, ErrEnvironmentUnsupported) {
+		t.Fatalf("missing PyTorch output directory: %v", err)
+	}
+	config.PyTorchTraceOutputDir = t.TempDir()
+	if err := validateEnvironment(request, config); err != nil {
+		t.Fatal(err)
+	}
+	request.RequestID = "../job"
+	if err := validateRequest(request); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("unsafe request ID: %v", err)
+	}
+}
