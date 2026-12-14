@@ -181,7 +181,6 @@ func (e ProfilingType) Valid() bool {
 const (
 	TracingTypeIO             TracingType = "io_tracing"
 	TracingTypeNetworkingDrop TracingType = "networking_drop"
-	TracingTypePyTorch        TracingType = "pytorch"
 	TracingTypeTCPRetransmit  TracingType = "tcp_retransmit"
 )
 
@@ -191,8 +190,6 @@ func (e TracingType) Valid() bool {
 	case TracingTypeIO:
 		return true
 	case TracingTypeNetworkingDrop:
-		return true
-	case TracingTypePyTorch:
 		return true
 	case TracingTypeTCPRetransmit:
 		return true
@@ -308,8 +305,6 @@ type StartOperationRequest_Spec struct {
 
 // TracingOperationSpec defines model for TracingOperationSpec.
 type TracingOperationSpec struct {
-	// PID Required for PyTorch tracing. PID of the PyTorch worker in the node PID namespace.
-	PID  *int32      `json:"pid,omitempty"`
 	Type TracingType `json:"type"`
 }
 

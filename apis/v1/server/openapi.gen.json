@@ -227,13 +227,6 @@
             "minLength": 1,
             "type": "string"
           },
-          "pid": {
-            "description": "PyTorch worker PID in the node PID namespace. Required only for PyTorch tracing.",
-            "format": "int32",
-            "minimum": 1,
-            "type": "integer",
-            "x-go-name": "PID"
-          },
           "scope": {
             "$ref": "#/components/schemas/apis_v1_components_ObservationScope"
           },
@@ -736,13 +729,6 @@
           {
             "additionalProperties": false,
             "properties": {
-              "pid": {
-                "description": "PyTorch worker PID in the node PID namespace. Required only for PyTorch tracing.",
-                "format": "int32",
-                "minimum": 1,
-                "type": "integer",
-                "x-go-name": "PID"
-              },
               "type": {
                 "$ref": "#/components/schemas/TracingType"
               }
@@ -806,15 +792,13 @@
         "enum": [
           "networking_drop",
           "io_tracing",
-          "tcp_retransmit",
-          "pytorch"
+          "tcp_retransmit"
         ],
         "type": "string",
         "x-enum-varnames": [
           "TracingTypeNetworkingDrop",
           "TracingTypeIO",
-          "TracingTypeTCPRetransmit",
-          "TracingTypePyTorch"
+          "TracingTypeTCPRetransmit"
         ]
       },
       "apis_v1_components_Error": {

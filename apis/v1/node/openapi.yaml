@@ -406,8 +406,8 @@ components:
               name: json
     ProfilingType:
       type: string
-      enum: [cpu, memory, irq]
-      x-enum-varnames: [ProfilingTypeCPU, ProfilingTypeMemory, ProfilingTypeIRQ]
+      enum: [cpu, memory, irq, pytorch]
+      x-enum-varnames: [ProfilingTypeCPU, ProfilingTypeMemory, ProfilingTypeIRQ, ProfilingTypePyTorch]
     ProfilingLanguage:
       type: string
       enum: [c, c++, go, java, python]
@@ -423,6 +423,7 @@ components:
         - oncpu
         - offcpu
         - softirq
+        - timeline
         - object_alloc
         - object_usage
         - virtual_alloc
@@ -432,6 +433,7 @@ components:
         - ProfilingModeOnCPU
         - ProfilingModeOffCPU
         - ProfilingModeSoftIRQ
+        - ProfilingModeTimeline
         - ProfilingModeObjectAlloc
         - ProfilingModeObjectUsage
         - ProfilingModeVirtualAlloc
@@ -439,12 +441,11 @@ components:
         - ProfilingModePhysicalUsage
     TracingType:
       type: string
-      enum: [networking_drop, io_tracing, tcp_retransmit, pytorch]
+      enum: [networking_drop, io_tracing, tcp_retransmit]
       x-enum-varnames:
         - TracingTypeNetworkingDrop
         - TracingTypeIO
         - TracingTypeTCPRetransmit
-        - TracingTypePyTorch
     OperationKind:
       type: string
       enum: [profiling, tracing]
@@ -514,6 +515,12 @@ components:
           $ref: '#/components/schemas/ProfilingLanguage'
         mode:
           $ref: '#/components/schemas/ProfilingMode'
+        pid:
+          description: Required only for PyTorch profiling. Worker PID in the node PID namespace.
+          x-go-name: PID
+          type: integer
+          format: int32
+          minimum: 1
         host_cpu_list:
           type: string
           maxLength: 65536
@@ -528,12 +535,6 @@ components:
       properties:
         type:
           $ref: '#/components/schemas/TracingType'
-        pid:
-          description: Required for PyTorch tracing. PID of the PyTorch worker in the node PID namespace.
-          x-go-name: PID
-          type: integer
-          format: int32
-          minimum: 1
     StartOperationRequest:
       type: object
       additionalProperties: false

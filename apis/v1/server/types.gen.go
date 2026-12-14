@@ -165,7 +165,6 @@ func (e ProfilingType) Valid() bool {
 const (
 	TracingTypeIO             TracingType = "io_tracing"
 	TracingTypeNetworkingDrop TracingType = "networking_drop"
-	TracingTypePyTorch        TracingType = "pytorch"
 	TracingTypeTCPRetransmit  TracingType = "tcp_retransmit"
 )
 
@@ -175,8 +174,6 @@ func (e TracingType) Valid() bool {
 	case TracingTypeIO:
 		return true
 	case TracingTypeNetworkingDrop:
-		return true
-	case TracingTypePyTorch:
 		return true
 	case TracingTypeTCPRetransmit:
 		return true
@@ -207,9 +204,6 @@ type CreateTracingJobRequest struct {
 	ContainerID     *string `json:"container_id,omitempty"`
 	DurationSeconds int64   `json:"duration_seconds"`
 	Hostname        string  `json:"hostname"`
-
-	// PID PyTorch worker PID in the node PID namespace. Required only for PyTorch tracing.
-	PID *int32 `json:"pid,omitempty"`
 
 	// Scope Boundary observed by an on-demand operation.
 	Scope externalRef0.ObservationScope `json:"scope"`
@@ -381,11 +375,8 @@ type TracingJob struct {
 	DurationSeconds int64      `json:"duration_seconds"`
 	EndedAt         *time.Time `json:"ended_at,omitempty"`
 	Hostname        string     `json:"hostname"`
-
-	// PID PyTorch worker PID in the node PID namespace. Required only for PyTorch tracing.
-	PID       *int32  `json:"pid,omitempty"`
-	RequestID string  `json:"request_id"`
-	ResultURL *string `json:"result_url,omitempty"`
+	RequestID       string     `json:"request_id"`
+	ResultURL       *string    `json:"result_url,omitempty"`
 
 	// Scope Boundary observed by an on-demand operation.
 	Scope     externalRef0.ObservationScope `json:"scope"`

@@ -445,13 +445,6 @@
       "TracingOperationSpec": {
         "additionalProperties": false,
         "properties": {
-          "pid": {
-            "description": "Required for PyTorch tracing. PID of the PyTorch worker in the node PID namespace.",
-            "format": "int32",
-            "minimum": 1,
-            "type": "integer",
-            "x-go-name": "PID"
-          },
           "type": {
             "$ref": "#/components/schemas/TracingType"
           }
@@ -465,15 +458,13 @@
         "enum": [
           "networking_drop",
           "io_tracing",
-          "tcp_retransmit",
-          "pytorch"
+          "tcp_retransmit"
         ],
         "type": "string",
         "x-enum-varnames": [
           "TracingTypeNetworkingDrop",
           "TracingTypeIO",
-          "TracingTypeTCPRetransmit",
-          "TracingTypePyTorch"
+          "TracingTypeTCPRetransmit"
         ]
       },
       "UpdateConfigRequest": {
