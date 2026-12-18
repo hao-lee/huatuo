@@ -43,6 +43,7 @@ func New(implementation profiling.Implementation, config *Config) (*profile.Prof
 	switch {
 	case implementation == profiling.ImplementationNative && cfg.Type == profiling.TypeCPU:
 		meta.Description = "Native CPU profiler using eBPF"
+		meta.AggregationConfig.NativeOnCPU = cfg.Mode == profiling.ModeOnCPU
 		meta.Impl = &cpuNativeProfiler{config: cfg}
 	case implementation == profiling.ImplementationNative && cfg.Type == profiling.TypeMemory:
 		if _, err := resolveMemMode(cfg.Mode); err != nil {

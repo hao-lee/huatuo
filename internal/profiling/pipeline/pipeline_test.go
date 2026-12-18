@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 
 	output "github.com/ccfos/huatuo/internal/profiling/formatter"
 	"github.com/ccfos/huatuo/internal/profiling/formatter/factory"
+	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 )
 
@@ -625,5 +627,102 @@ func TestPipelineSnapshotEmitsInitialZeroAndRejectsLoss(t *testing.T) {
 	p.droppedSamples = map[string]uint64{types.DropReasonCollection: 1}
 	if err := p.snapshot(t.Context(), time.Now()); err == nil || len(f.windows) != 1 {
 		t.Fatal("collection loss published a live result")
+	}
+}
+
+func TestNativeOnCPUBatchValidation(t *testing.T) {
+	cfg := pipelineConfig(&captureOutput{})
+	cfg.NativeOnCPU = true
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("accepted OnCPU input for an IRQ profile")
+	}
+	cfg.ProfileType = profiling.ProfileTypeCpuSample
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	p := NewPipeline(cfg)
+	hit := OnCPUHit{PID: 12345, CPU: 0, Comm: "worker", Count: 1}
+	cpu := &OnCPUBatch{FrequencyHz: 99, Hits: []OnCPUHit{hit}}
+	for name, batch := range map[string]*SampleBatch{
+		"mixed":             {OnCPU: cpu, Samples: testBatch(1).Samples},
+		"wrong input":       testBatch(1),
+		"empty hits":        {OnCPU: &OnCPUBatch{FrequencyHz: 99}},
+		"zero frequency":    {OnCPU: &OnCPUBatch{Hits: cpu.Hits}},
+		"invalid frequency": {OnCPU: &OnCPUBatch{FrequencyHz: 1_000_000_001, Hits: cpu.Hits}},
+		"too many hits":     {OnCPU: &OnCPUBatch{FrequencyHz: 99, Hits: make([]OnCPUHit, MaxBatchSamples+1)}},
+		"too many frames":   {OnCPU: &OnCPUBatch{FrequencyHz: 99, Hits: []OnCPUHit{{UserFrames: make([]types.ProfileFrame, MaxSampleFrames+1)}}}},
+		"too much text":     {OnCPU: &OnCPUBatch{FrequencyHz: 99, Hits: []OnCPUHit{{Comm: strings.Repeat("x", MaxBatchTextBytes/2)}, {Comm: strings.Repeat("y", MaxBatchTextBytes/2)}}}},
+	} {
+		if err := p.Enqueue(t.Context(), batch); err == nil {
+			t.Fatalf("accepted %s", name)
+		}
+	}
+	cfg.NativeOnCPU = false
+	folded := NewPipeline(cfg)
+	if err := folded.Enqueue(t.Context(), &SampleBatch{OnCPU: cpu}); err == nil {
+		t.Fatal("accepted hits for a folded CPU profile")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := p.Enqueue(ctx, &SampleBatch{OnCPU: cpu}); !errors.Is(err, context.Canceled) || len(p.queue) != 0 {
+		t.Fatalf("enqueue after cancellation: err=%v queued=%d", err, len(p.queue))
+	}
+	if err := p.Enqueue(t.Context(), &SampleBatch{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Enqueue(t.Context(), &SampleBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: 2}}); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	if err := p.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	windows := cfg.Formatter.(*captureOutput).windows
+	if len(windows) != 1 || len(windows[0].Aggregated.Samples) != 0 || windows[0].DroppedSamples[types.DropReasonCollection] != 2 {
+		t.Fatalf("drop-only window: %+v", windows)
+	}
+}
+
+func TestOnCPUHitTextSize(t *testing.T) {
+	hit := OnCPUHit{
+		Comm: "worker", PID: 12345, CPU: 0,
+		UserFrames:   []types.ProfileFrame{{Name: "main", File: "work.c"}},
+		KernelFrames: []types.ProfileFrame{{Name: "sys_read"}},
+	}
+	for _, cpu := range []uint32{0, 123, math.MaxUint32} {
+		hit.CPU = cpu
+		want, err := SampleTextSize(&aggregation.Sample{
+			UserFrames: hit.UserFrames, KernelFrames: hit.KernelFrames,
+			Labels: []types.ProfileLabel{
+				types.ProfileStringLabel(types.ProfileLabelComm, hit.Comm),
+				types.ProfileCPULabel(cpu), types.ProfilePIDLabel(hit.PID),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := hit.TextSize(); err != nil || got != want {
+			t.Fatalf("CPU %d: bytes=%d want %d err=%v", cpu, got, want, err)
+		}
+	}
+}
+
+func TestOnCPUWeightOverflow(t *testing.T) {
+	for _, hits := range [][]OnCPUHit{
+		{{Count: math.MaxInt64}},
+		{{Count: math.MaxInt64 / 2}, {Count: 1}},
+	} {
+		out := &captureOutput{}
+		cfg := pipelineConfig(out)
+		cfg.NativeOnCPU = true
+		cfg.ProfileType = profiling.ProfileTypeCpuSample
+		p := NewPipeline(cfg)
+		if err := p.Enqueue(t.Context(), &SampleBatch{OnCPU: &OnCPUBatch{FrequencyHz: 500_000_000, Hits: hits}}); err != nil {
+			t.Fatal(err)
+		}
+		p.Close()
+		if err := p.Run(t.Context()); err == nil || !strings.Contains(err.Error(), "overflows") || len(out.windows) != 0 {
+			t.Fatalf("overflow: err=%v windows=%v", err, out.windows)
+		}
 	}
 }

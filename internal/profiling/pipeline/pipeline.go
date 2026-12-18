@@ -22,6 +22,7 @@ import (
 	"github.com/ccfos/huatuo/internal/log"
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 	output "github.com/ccfos/huatuo/internal/profiling/formatter"
+	"github.com/ccfos/huatuo/internal/profiling/window"
 	"github.com/ccfos/huatuo/internal/randomid"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
@@ -41,6 +42,7 @@ type queuedBatch struct {
 // Pipeline is a single-use processor. Run exclusively owns aggregation and output.
 // The caller stops and waits for the producer before closing input.
 type Pipeline struct {
+	nativeOnCPU         bool
 	formatter           output.Formatter
 	aggregationMode     AggregationMode
 	aggregationInterval time.Duration
@@ -63,6 +65,7 @@ func NewPipeline(config *PipelineConfig) *Pipeline {
 	}
 
 	p := &Pipeline{
+		nativeOnCPU:         config.NativeOnCPU,
 		formatter:           config.Formatter,
 		aggregationMode:     config.AggregationMode,
 		aggregationInterval: interval,
@@ -82,7 +85,7 @@ func NewPipeline(config *PipelineConfig) *Pipeline {
 // the consumer exits before input is closed.
 // The producer must finish all Enqueue calls before Close.
 func (p *Pipeline) Enqueue(ctx context.Context, batch *SampleBatch) error {
-	if err := validateBatch(batch); err != nil {
+	if err := p.validateBatch(batch); err != nil {
 		return err
 	}
 
@@ -144,7 +147,7 @@ func (p *Pipeline) Run(ctx context.Context) error {
 func (p *Pipeline) consumeBatch(ctx context.Context, item queuedBatch) error {
 	batch := item.batch
 	dropped := batch.DroppedSamples[types.DropReasonCollection]
-	if len(batch.Samples) == 0 && dropped == 0 {
+	if batch.OnCPU == nil && len(batch.Samples) == 0 && dropped == 0 {
 		return nil
 	}
 
@@ -160,6 +163,10 @@ func (p *Pipeline) consumeBatch(ctx context.Context, item queuedBatch) error {
 		p.droppedSamples[types.DropReasonCollection] += dropped
 	}
 
+	if batch.OnCPU != nil {
+		return p.aggregateOnCPU(ctx, batch.OnCPU)
+	}
+
 	for i := range batch.Samples {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -170,6 +177,37 @@ func (p *Pipeline) consumeBatch(ctx context.Context, item queuedBatch) error {
 		}
 	}
 
+	return nil
+}
+
+func (p *Pipeline) aggregateOnCPU(ctx context.Context, batch *OnCPUBatch) error {
+	periodNS := int64(time.Second) / int64(batch.FrequencyHz)
+	for i := range batch.Hits {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		hit := &batch.Hits[i]
+		weight, err := window.ScaleValue(hit.Count, periodNS)
+		if err != nil {
+			return fmt.Errorf("scale OnCPU hit %d: %w", i, err)
+		}
+		// Keep the original canonical label order. Neither TID nor time
+		// should split a stack that previously occupied a single row.
+		sample := aggregation.Sample{
+			UserFrames:   hit.UserFrames,
+			KernelFrames: hit.KernelFrames,
+			Value:        weight,
+			Labels: []types.ProfileLabel{
+				types.ProfileStringLabel(types.ProfileLabelComm, hit.Comm),
+				types.ProfileCPULabel(hit.CPU),
+				types.ProfilePIDLabel(hit.PID),
+			},
+		}
+		if err := p.aggregator.Add(&sample); err != nil {
+			return fmt.Errorf("aggregate OnCPU hit %d: %w", i, err)
+		}
+	}
 	return nil
 }
 

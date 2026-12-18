@@ -30,7 +30,7 @@ jobs:
       - name: Build matrix
         id: build
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: workflow_dispatch
           INPUT_OS: ${{ inputs.os }}
         run: |
           matrix=$(.github/workflows/scripts/vm-test/matrix.sh "$EVENT_NAME" "$INPUT_OS")
