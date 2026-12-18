@@ -46,6 +46,7 @@ type ringBufferContext struct {
 	stackMapAID        uint32
 	stackMapBID        uint32
 	mode               profiling.Mode
+	onCPUFrequencyHz   int
 	usym               *symbol.UsymResolver
 	synchronizeWriters func() error
 
@@ -270,7 +271,11 @@ func (r *ringBufferContext) drainRingBuffer(
 		}
 
 		accounted += uint64(len(batch.Events)) + batch.LostSamples
-		if err := processor.enqueueSamples(batch.Events, convert, enqueue); err != nil {
+		if r.mode == profiling.ModeOnCPU {
+			if err := processor.enqueueOnCPU(batch.Events, r.onCPUFrequencyHz, enqueue); err != nil {
+				return accounted, expected, err
+			}
+		} else if err := processor.enqueueSamples(batch.Events, convert, enqueue); err != nil {
 			return accounted, expected, err
 		}
 

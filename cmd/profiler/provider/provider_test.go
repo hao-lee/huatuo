@@ -103,6 +103,11 @@ func TestNewSelectsAggregationPolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			nativeHits := tc.implementation == profiling.ImplementationNative && tc.mode == profiling.ModeOnCPU
+			if task.AggregationConfig.NativeOnCPU != nativeHits {
+				t.Fatalf("native OnCPU input = %t, want %t", task.AggregationConfig.NativeOnCPU, nativeHits)
+			}
+
 			if task.AggregationMode != tc.aggregation {
 				t.Fatalf("mode = %v, want %v", task.AggregationMode, tc.aggregation)
 			}
