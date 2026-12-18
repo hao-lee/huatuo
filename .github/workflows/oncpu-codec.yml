@@ -49,3 +49,22 @@ jobs:
       - name: OnCPU benchmark
         run: |
           go test -count=3 -run '^$' -bench '^BenchmarkNativeOnCPU(Handoff|Perfetto)$' -benchmem -benchtime=500ms ./cmd/profiler/provider
+      - name: Replay native hits through the Go encoder and decoder
+        working-directory: .github/workflows/scripts/oncpu-codec
+        run: go run .
+      - name: Cross-check with Perfetto v59.1
+        working-directory: .github/workflows/scripts/oncpu-codec
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install perfetto==0.59.1 protobuf==7.37.0
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tp" https://commondatastorage.googleapis.com/perfetto-luci-artifacts/v59.1/linux-amd64/trace_processor_shell
+          echo "2434129a3af4dc9e2034a476f7b76447b490975213e301769310d3bd0d5d6458  $RUNNER_TEMP/tp" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/tp"
+          "$RUNNER_TEMP/venv/bin/python" verify.py "$RUNNER_TEMP/tp"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oncpu-replay
+          path: .github/workflows/scripts/oncpu-codec/*.pftrace
+      - name: Check OnCPU tests for races
+        run: go test -race -count=1 -run 'TestNativeOnCPU' ./cmd/profiler/provider
