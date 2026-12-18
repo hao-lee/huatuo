@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
+	"github.com/ccfos/huatuo/internal/profiling/profile"
 	"github.com/ccfos/huatuo/pkg/profiling"
 )
 
@@ -104,8 +105,9 @@ func TestNewSelectsAggregationPolicy(t *testing.T) {
 			}
 
 			nativeHits := tc.implementation == profiling.ImplementationNative && tc.mode == profiling.ModeOnCPU
-			if task.AggregationConfig.NativeOnCPU != nativeHits {
-				t.Fatalf("native OnCPU input = %t, want %t", task.AggregationConfig.NativeOnCPU, nativeHits)
+			_, onCPU := task.Impl.(*profile.Collection[*pipeline.OnCPUBatch])
+			if onCPU != nativeHits {
+				t.Fatalf("native OnCPU input = %t, want %t", onCPU, nativeHits)
 			}
 
 			if task.AggregationMode != tc.aggregation {
@@ -141,12 +143,12 @@ func TestNewOwnsConfigurationAndCollectorState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a, ok := first.Impl.(*cpuNativeProfiler)
+	a, ok := first.Impl.(*profile.Collection[*pipeline.OnCPUBatch]).Collector.(*onCPUProfiler)
 	if !ok {
 		t.Fatalf("collector type=%T", first.Impl)
 	}
 
-	b, ok := second.Impl.(*cpuNativeProfiler)
+	b, ok := second.Impl.(*profile.Collection[*pipeline.OnCPUBatch]).Collector.(*onCPUProfiler)
 	if !ok {
 		t.Fatalf("collector type=%T", second.Impl)
 	}

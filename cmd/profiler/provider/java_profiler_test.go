@@ -77,7 +77,7 @@ func TestJavaProfilerCapturesConfiguration(t *testing.T) {
 
 	cfg.Freq = 1
 	cfg.ContainerID = "changed-container"
-	if task.AggregationConfig.ContainerID != "original-container" || task.Impl.(*javaProfiler).config.Freq != 100 {
+	if task.AggregationConfig.ContainerID != "original-container" || task.Impl.(*profile.Collection[*pipeline.SampleBatch]).Collector.(*javaProfiler).config.Freq != 100 {
 		t.Fatal("task aliases configuration")
 	}
 }
@@ -167,7 +167,7 @@ func TestJavaProfilerSampleWeights(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			p, ok := task.Impl.(*javaProfiler)
+			p, ok := task.Impl.(*profile.Collection[*pipeline.SampleBatch]).Collector.(*javaProfiler)
 			if !ok {
 				t.Fatalf("Java implementation = %T, want *javaProfiler", task.Impl)
 			}
@@ -256,7 +256,7 @@ func TestJavaProfilerStreamsAndDrainsFinalFile(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			p := task.Impl.(*javaProfiler)
+			p := task.Impl.(*profile.Collection[*pipeline.SampleBatch]).Collector.(*javaProfiler)
 			p.samplingOpt = &javaruntime.AsprofSamplingOption{Pids: []int{123}}
 			p.profileOutFile = map[int]string{123: filepath.Join(dir, "profile-*.collapsed")}
 			p.labels = map[int][]types.ProfileLabel{123: {types.ProfileStringLabel("pid", "123")}}

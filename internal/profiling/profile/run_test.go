@@ -60,7 +60,7 @@ func newMeta(implementation profiling.Implementation, typ profiling.Type) *Profi
 		Type:              typ,
 		Implementation:    implementation,
 		Description:       "fake",
-		Impl:              fakeProfiler{},
+		Impl:              Samples(fakeProfiler{}),
 		AggregationConfig: testAggregationConfig(),
 	}
 }
@@ -139,7 +139,7 @@ func TestRunPropagatesFailures(t *testing.T) {
 				ctx,
 				cfg,
 				&ProfilerMeta{
-					Impl:              provider,
+					Impl:              Samples(provider),
 					AggregationConfig: testAggregationConfig(),
 				},
 			)
@@ -221,7 +221,7 @@ func TestRunPropagatesOutputFailure(t *testing.T) {
 		OutputFormat:      output.FormatJSON,
 		OutputDestination: path,
 	}, &ProfilerMeta{
-		Impl:              collector,
+		Impl:              Samples(collector),
 		AggregationConfig: testAggregationConfig(),
 	})
 	var pathErr *os.PathError
@@ -413,7 +413,7 @@ func TestRunCompletion(t *testing.T) {
 			}
 
 			err := Run(ctx, cfg, &ProfilerMeta{
-				Impl:              collector,
+				Impl:              Samples(collector),
 				AggregationMode:   mode,
 				AggregationConfig: testAggregationConfig(),
 			})
@@ -471,7 +471,7 @@ func TestRunRejectsInvalidFormatterBeforeCollection(t *testing.T) {
 		OutputDestination: "",
 	}
 	err := Run(ctx, cfg, &ProfilerMeta{
-		Impl:              failingProfiler{startErr: startErr},
+		Impl:              Samples(failingProfiler{startErr: startErr}),
 		AggregationConfig: testAggregationConfig(),
 	})
 	if err == nil || !strings.Contains(err.Error(), "--output-path must not be empty") {
@@ -496,7 +496,7 @@ func TestRunClosesRemoteOutputOnCollectionFailure(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			failure := errors.New("collection failed")
-			var collector Profiler = &loopProfiler{
+			var collector Collector[*pipeline.SampleBatch] = &loopProfiler{
 				read: func(context.Context, func(*pipeline.SampleBatch) error) error { return failure },
 			}
 			if phase == "start" {
@@ -514,7 +514,7 @@ func TestRunClosesRemoteOutputOnCollectionFailure(t *testing.T) {
 			}
 			cfg.ID = "task-1"
 			err = Run(ctx, cfg, &ProfilerMeta{
-				Impl:              collector,
+				Impl:              Samples(collector),
 				AggregationConfig: testAggregationConfig(),
 			})
 			if !errors.Is(err, failure) {
@@ -567,7 +567,7 @@ func TestRunNormalStopPreservesCollectorErrors(t *testing.T) {
 				t.Context(),
 				cfg,
 				&ProfilerMeta{
-					Impl:              collector,
+					Impl:              Samples(collector),
 					AggregationMode:   pipeline.AggregationModeOneShot,
 					AggregationConfig: testAggregationConfig(),
 				},
@@ -662,7 +662,7 @@ func TestRunAggregationFailureStopsCollectionWithoutCommit(t *testing.T) {
 		},
 	}
 	err := Run(ctx, cfg, &ProfilerMeta{
-		Impl:              collector,
+		Impl:              Samples(collector),
 		AggregationConfig: testAggregationConfig(),
 	})
 	if err == nil || !strings.Contains(err.Error(), "aggregate sample 0") || !errors.Is(err, stopFailure) {
@@ -689,7 +689,7 @@ func TestRunFinalFormatFailurePreventsPublication(t *testing.T) {
 		OutputFormat:      output.FormatSVG,
 		OutputDestination: path,
 	}, &ProfilerMeta{
-		Impl:              collector,
+		Impl:              Samples(collector),
 		AggregationMode:   pipeline.AggregationModeOneShot,
 		AggregationConfig: testAggregationConfig(),
 	})
@@ -701,6 +701,53 @@ func TestRunFinalFormatFailurePreventsPublication(t *testing.T) {
 	}
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("failed task published output: %v", err)
+	}
+}
+
+type onCPUCollector struct {
+	frequency int
+	tailOnly  bool
+}
+
+func (*onCPUCollector) Start(context.Context) error { return nil }
+func (*onCPUCollector) Stop() error                 { return nil }
+
+func (c *onCPUCollector) ReadDataLoop(_ context.Context, enqueue func(*pipeline.OnCPUBatch) error) error {
+	if c.tailOnly {
+		return nil
+	}
+	return enqueue(&pipeline.OnCPUBatch{FrequencyHz: c.frequency, Hits: []pipeline.OnCPUHit{{Count: 1, Comm: "worker", PID: 42, TID: 17}}})
+}
+
+func (c *onCPUCollector) Finalize(_ context.Context, enqueue func(*pipeline.OnCPUBatch) error) error {
+	return enqueue(&pipeline.OnCPUBatch{FrequencyHz: c.frequency, Hits: []pipeline.OnCPUHit{{Count: 1, Comm: "worker", PID: 42, TID: 18}}})
+}
+
+func TestRunOnCPUIndependentTasks(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		frequency int
+		tailOnly  bool
+		wantNS    int64
+	}{
+		{"regular and tail", 50, false, 40_000_000},
+		{"tail only", 100, true, 10_000_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, received := newRunOutput(t)
+			meta := &ProfilerMeta{
+				Impl:              OnCPU(&onCPUCollector{frequency: tc.frequency, tailOnly: tc.tailOnly}),
+				AggregationMode:   pipeline.AggregationModeOneShot,
+				AggregationConfig: testAggregationConfig(),
+			}
+			if err := Run(t.Context(), cfg, meta); err != nil {
+				t.Fatal(err)
+			}
+			if received.commits.Load() != 1 || received.records.Load() != tc.wantNS {
+				t.Fatalf("commits=%d weight=%d, want one commit and %d ns", received.commits.Load(), received.records.Load(), tc.wantNS)
+			}
+		})
 	}
 }
 
@@ -738,7 +785,7 @@ func TestRunRequestedStopPublishesFinalSamples(t *testing.T) {
 			return enqueue(&pipeline.SampleBatch{Samples: []aggregation.Sample{{Value: 7}}})
 		},
 	}
-	err := Run(ctx, cfg, &ProfilerMeta{Impl: collector, AggregationMode: pipeline.AggregationModeOneShot, AggregationConfig: testAggregationConfig()})
+	err := Run(ctx, cfg, &ProfilerMeta{Impl: Samples(collector), AggregationMode: pipeline.AggregationModeOneShot, AggregationConfig: testAggregationConfig()})
 	if err != nil || received.commits.Load() != 1 || received.records.Load() != 7 {
 		t.Fatalf("error=%v commits=%d samples=%d", err, received.commits.Load(), received.records.Load())
 	}
@@ -778,7 +825,7 @@ func TestRunFailureDuringNormalFinalizationForbidsCommit(t *testing.T) {
 			}
 		},
 	}
-	err := Run(t.Context(), cfg, &ProfilerMeta{Impl: collector, AggregationConfig: testAggregationConfig()})
+	err := Run(t.Context(), cfg, &ProfilerMeta{Impl: Samples(collector), AggregationConfig: testAggregationConfig()})
 	if err == nil || !strings.Contains(err.Error(), "overflow") || received.commits.Load() != 0 {
 		t.Fatalf("error=%v commits=%d", err, received.commits.Load())
 	}
@@ -821,7 +868,7 @@ func TestRunRejectsCallerDeadline(t *testing.T) {
 				OutputFormat:      output.FormatJSON,
 				OutputDestination: destination,
 			}, &ProfilerMeta{
-				Impl:              collector,
+				Impl:              Samples(collector),
 				AggregationConfig: testAggregationConfig(),
 			})
 			if err == nil || err.Error() != "profiling context must not have a deadline; use RunConfig.Duration" {
@@ -854,7 +901,7 @@ func TestRunSkipsStartupAfterCancellation(t *testing.T) {
 		OutputFormat:      output.FormatJSON,
 		OutputDestination: path + string(os.PathSeparator),
 	}, &ProfilerMeta{
-		Impl:              collector,
+		Impl:              Samples(collector),
 		AggregationConfig: testAggregationConfig(),
 	})
 	if !errors.Is(err, errTerminationRequested) {
@@ -896,7 +943,7 @@ func TestRunDurationStartsAfterInitialization(t *testing.T) {
 
 		return ctx.Err()
 	}
-	err := Run(t.Context(), cfg, &ProfilerMeta{Impl: collector, AggregationConfig: testAggregationConfig()})
+	err := Run(t.Context(), cfg, &ProfilerMeta{Impl: Samples(collector), AggregationConfig: testAggregationConfig()})
 	if err != nil || received.commits.Load() != 1 {
 		t.Fatalf("error=%v commits=%d", err, received.commits.Load())
 	}
@@ -918,7 +965,7 @@ func TestRunNaturalCompletionStopsDurationTimerBeforeCleanup(t *testing.T) {
 		default:
 		}
 	}}
-	err := Run(t.Context(), cfg, &ProfilerMeta{Impl: collector, AggregationConfig: testAggregationConfig()})
+	err := Run(t.Context(), cfg, &ProfilerMeta{Impl: Samples(collector), AggregationConfig: testAggregationConfig()})
 	if err != nil || received.commits.Load() != 1 {
 		t.Fatalf("error=%v commits=%d", err, received.commits.Load())
 	}
@@ -1012,7 +1059,7 @@ func TestRunRemotePhysicalUsagePublishesRetainedTotals(t *testing.T) {
 		OutputDestination:   path,
 		AggregationInterval: time.Millisecond,
 	}, &ProfilerMeta{
-		Impl:              collector,
+		Impl:              Samples(collector),
 		AggregationMode:   pipeline.AggregationModeStreaming,
 		AggregationConfig: pipeline.AggregationConfig{ProfileType: profiling.ProfileTypePhysicalUsage},
 	})
@@ -1053,7 +1100,7 @@ func TestRunStopDuringFinalDelivery(t *testing.T) {
 				},
 			}
 			err := Run(ctx, cfg, &ProfilerMeta{
-				Impl:              collector,
+				Impl:              Samples(collector),
 				AggregationMode:   pipeline.AggregationModeOneShot,
 				AggregationConfig: testAggregationConfig(),
 			})
@@ -1119,7 +1166,7 @@ func TestRunFinalizationTimeout(t *testing.T) {
 				t.Context(),
 				cfg,
 				&ProfilerMeta{
-					Impl:              collector,
+					Impl:              Samples(collector),
 					AggregationConfig: testAggregationConfig(),
 				},
 				5*time.Millisecond,
@@ -1205,7 +1252,7 @@ func TestRunFinalizationTimeoutUnblocksEnqueue(t *testing.T) {
 			AggregationInterval: time.Millisecond,
 		},
 		&ProfilerMeta{
-			Impl:              collector,
+			Impl:              Samples(collector),
 			AggregationConfig: testAggregationConfig(),
 		},
 		500*time.Millisecond,
@@ -1273,7 +1320,7 @@ func TestRunTaskContextInterruptsReading(t *testing.T) {
 				ctx,
 				cfg,
 				&ProfilerMeta{
-					Impl:              collector,
+					Impl:              Samples(collector),
 					AggregationConfig: testAggregationConfig(),
 				},
 				5*time.Millisecond,
@@ -1300,7 +1347,7 @@ func TestRunFinalLossPreventsPhysicalUsagePublication(t *testing.T) {
 		},
 	}
 	err := Run(t.Context(), cfg, &ProfilerMeta{
-		Impl:              collector,
+		Impl:              Samples(collector),
 		AggregationMode:   pipeline.AggregationModeOneShot,
 		AggregationConfig: pipeline.AggregationConfig{ProfileType: profiling.ProfileTypePhysicalUsage},
 	})
@@ -1351,7 +1398,7 @@ func TestRunViewerOutlivesFinalizationBudget(t *testing.T) {
 		},
 	}
 	err := executeProfiling(ctx, RunConfig{ID: "tui"}, &ProfilerMeta{
-		Impl: collector, AggregationConfig: testAggregationConfig(),
+		Impl: Samples(collector), AggregationConfig: testAggregationConfig(),
 	}, budget, f)
 	if err != nil || !viewed {
 		t.Fatalf("viewed=%t error=%v", viewed, err)
