@@ -15,6 +15,7 @@
 package provider
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -25,6 +26,47 @@ import (
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 )
+
+// Bind the event decoder and both delivery paths before the first ring swap.
+// The A/B reader only owns synchronization and loss accounting.
+type ringOutput struct {
+	newEvent      func() any
+	enqueueEvents func(*nativeSampleProcessor, []any) error
+	enqueueLoss   func(uint64) error
+}
+
+func onCPUEvents(frequencyHz int, enqueue func(*pipeline.OnCPUBatch) error) ringOutput {
+	return ringOutput{
+		newEvent: func() any { return &abi.ProfilerOnCPUEvent{} },
+		enqueueEvents: func(p *nativeSampleProcessor, events []any) error {
+			return p.enqueueOnCPU(events, frequencyHz, enqueue)
+		},
+		enqueueLoss: func(n uint64) error {
+			return enqueue(&pipeline.OnCPUBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: n}})
+		},
+	}
+}
+
+func memoryEvents(enqueue func(*pipeline.SampleBatch) error, convert func(int64) (int64, error)) ringOutput {
+	return ringOutput{
+		newEvent: func() any { return &abi.ProfilerEventBase{} },
+		enqueueEvents: func(p *nativeSampleProcessor, events []any) error {
+			return p.enqueueSamples(events, convert, enqueue)
+		},
+		enqueueLoss: func(n uint64) error {
+			return enqueue(&pipeline.SampleBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: n}})
+		},
+	}
+}
+
+func finalDelivery[B pipeline.Batch](ctx context.Context, enqueue func(B) error) func(B) error {
+	return func(batch B) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return enqueue(batch)
+	}
+}
 
 type userStackCacheKey struct {
 	PID     uint32
@@ -89,7 +131,7 @@ func (p *nativeSampleProcessor) enqueueSamples(
 func (p *nativeSampleProcessor) enqueueOnCPU(
 	events []any,
 	frequencyHz int,
-	enqueue func(*pipeline.SampleBatch) error,
+	enqueue func(*pipeline.OnCPUBatch) error,
 ) error {
 	var hits []pipeline.OnCPUHit
 	textBytes := 0
@@ -118,7 +160,7 @@ func (p *nativeSampleProcessor) enqueueOnCPU(
 			return err
 		}
 		if len(hits) == pipeline.MaxBatchSamples || size > pipeline.MaxBatchTextBytes-textBytes {
-			if err := enqueue(&pipeline.SampleBatch{OnCPU: &pipeline.OnCPUBatch{FrequencyHz: frequencyHz, Hits: hits}}); err != nil {
+			if err := enqueue(&pipeline.OnCPUBatch{FrequencyHz: frequencyHz, Hits: hits}); err != nil {
 				return err
 			}
 			hits = nil
@@ -133,7 +175,7 @@ func (p *nativeSampleProcessor) enqueueOnCPU(
 	if len(hits) == 0 {
 		return nil
 	}
-	return enqueue(&pipeline.SampleBatch{OnCPU: &pipeline.OnCPUBatch{FrequencyHz: frequencyHz, Hits: hits}})
+	return enqueue(&pipeline.OnCPUBatch{FrequencyHz: frequencyHz, Hits: hits})
 }
 
 func (p *nativeSampleProcessor) appendMemorySample(

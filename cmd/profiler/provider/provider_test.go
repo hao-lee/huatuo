@@ -20,8 +20,22 @@ import (
 	"time"
 
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
+	"github.com/ccfos/huatuo/internal/profiling/profile"
 	"github.com/ccfos/huatuo/pkg/profiling"
 )
+
+func requireCollector[C profile.Collector[B], B pipeline.Batch](t *testing.T, task *profile.ProfilerMeta) C {
+	t.Helper()
+	collection, ok := task.Impl.(*profile.Collection[B])
+	if !ok {
+		t.Fatalf("task type %T, want %T", task.Impl, collection)
+	}
+	collector, ok := collection.Collector.(C)
+	if !ok {
+		t.Fatalf("collector type %T, want %T", collection.Collector, collector)
+	}
+	return collector
+}
 
 func TestNewSelectsAggregationPolicy(t *testing.T) {
 	for _, tc := range []struct {
@@ -104,8 +118,10 @@ func TestNewSelectsAggregationPolicy(t *testing.T) {
 			}
 
 			nativeHits := tc.implementation == profiling.ImplementationNative && tc.mode == profiling.ModeOnCPU
-			if task.AggregationConfig.NativeOnCPU != nativeHits {
-				t.Fatalf("native OnCPU input = %t, want %t", task.AggregationConfig.NativeOnCPU, nativeHits)
+			if nativeHits {
+				requireCollector[*onCPUProfiler](t, task)
+			} else if _, ok := task.Impl.(*profile.Collection[*pipeline.SampleBatch]); !ok {
+				t.Fatalf("expected weighted stack input, got %T", task.Impl)
 			}
 
 			if task.AggregationMode != tc.aggregation {
@@ -141,15 +157,8 @@ func TestNewOwnsConfigurationAndCollectorState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a, ok := first.Impl.(*cpuNativeProfiler)
-	if !ok {
-		t.Fatalf("collector type=%T", first.Impl)
-	}
-
-	b, ok := second.Impl.(*cpuNativeProfiler)
-	if !ok {
-		t.Fatalf("collector type=%T", second.Impl)
-	}
+	a := requireCollector[*onCPUProfiler](t, first)
+	b := requireCollector[*onCPUProfiler](t, second)
 
 	if a == b || a.config.PID() != 123 || b.config.PID() != 456 || a.config.CPUIDs[0] != 0 {
 		t.Fatalf("tasks share collector or configuration: first=%+v second=%+v", a.config, b.config)

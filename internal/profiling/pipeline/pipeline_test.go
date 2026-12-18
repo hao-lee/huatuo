@@ -365,7 +365,7 @@ func TestPipelineOwnsAggregationTime(t *testing.T) {
 			p := NewPipeline(cfg)
 			for range 2 {
 				start := time.Now()
-				if err := p.consumeBatch(t.Context(), queuedBatch{
+				if err := p.consumeBatch(t.Context(), queuedBatch[*SampleBatch]{
 					batch:      testBatch(1),
 					enqueuedAt: start,
 				}); err != nil {
@@ -526,7 +526,7 @@ func TestPipelineSnapshotTransfersDroppedSamples(t *testing.T) {
 	p := NewPipeline(pipelineConfig(f))
 	for _, dropped := range []uint64{3, 5} {
 		start := time.Now()
-		if err := p.consumeBatch(t.Context(), queuedBatch{
+		if err := p.consumeBatch(t.Context(), queuedBatch[*SampleBatch]{
 			batch: &SampleBatch{
 				DroppedSamples: map[string]uint64{types.DropReasonCollection: dropped},
 			},
@@ -565,7 +565,7 @@ func TestPipelineSnapshotRetainsPhysicalUsage(t *testing.T) {
 			deltas := []int64{8192, 0, -4096, -4096, -4096, 4096}
 			totals := []int64{8192, 8192, 4096, 0, 0, 0}
 			for i, delta := range deltas {
-				if err := p.consumeBatch(t.Context(), queuedBatch{
+				if err := p.consumeBatch(t.Context(), queuedBatch[*SampleBatch]{
 					batch:      testBatch(delta),
 					enqueuedAt: end,
 				}); err != nil {
@@ -632,45 +632,41 @@ func TestPipelineSnapshotEmitsInitialZeroAndRejectsLoss(t *testing.T) {
 
 func TestNativeOnCPUBatchValidation(t *testing.T) {
 	cfg := pipelineConfig(&captureOutput{})
-	cfg.NativeOnCPU = true
-	if err := cfg.Validate(); err == nil {
+	if _, err := NewOnCPUPipeline(cfg); err == nil {
 		t.Fatal("accepted OnCPU input for an IRQ profile")
 	}
 	cfg.ProfileType = profiling.ProfileTypeCpuSample
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	p := NewPipeline(cfg)
+	p, err := NewOnCPUPipeline(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	hit := OnCPUHit{PID: 12345, CPU: 0, Comm: "worker", Count: 1}
 	cpu := &OnCPUBatch{FrequencyHz: 99, Hits: []OnCPUHit{hit}}
-	for name, batch := range map[string]*SampleBatch{
-		"mixed":             {OnCPU: cpu, Samples: testBatch(1).Samples},
-		"wrong input":       testBatch(1),
-		"empty hits":        {OnCPU: &OnCPUBatch{FrequencyHz: 99}},
-		"zero frequency":    {OnCPU: &OnCPUBatch{Hits: cpu.Hits}},
-		"invalid frequency": {OnCPU: &OnCPUBatch{FrequencyHz: 1_000_000_001, Hits: cpu.Hits}},
-		"too many hits":     {OnCPU: &OnCPUBatch{FrequencyHz: 99, Hits: make([]OnCPUHit, MaxBatchSamples+1)}},
-		"too many frames":   {OnCPU: &OnCPUBatch{FrequencyHz: 99, Hits: []OnCPUHit{{UserFrames: make([]types.ProfileFrame, MaxSampleFrames+1)}}}},
-		"too much text":     {OnCPU: &OnCPUBatch{FrequencyHz: 99, Hits: []OnCPUHit{{Comm: strings.Repeat("x", MaxBatchTextBytes/2)}, {Comm: strings.Repeat("y", MaxBatchTextBytes/2)}}}},
+	for name, batch := range map[string]*OnCPUBatch{
+		"nil":               nil,
+		"invalid drop":      {DroppedSamples: map[string]uint64{"unknown": 2}},
+		"zero frequency":    {Hits: cpu.Hits},
+		"invalid frequency": {FrequencyHz: 1_000_000_001, Hits: cpu.Hits},
+		"too many hits":     {FrequencyHz: 99, Hits: make([]OnCPUHit, MaxBatchSamples+1)},
+		"too many frames":   {FrequencyHz: 99, Hits: []OnCPUHit{{UserFrames: make([]types.ProfileFrame, MaxSampleFrames+1)}}},
+		"too much text":     {FrequencyHz: 99, Hits: []OnCPUHit{{Comm: strings.Repeat("x", MaxBatchTextBytes/2)}, {Comm: strings.Repeat("y", MaxBatchTextBytes/2)}}},
 	} {
 		if err := p.Enqueue(t.Context(), batch); err == nil {
 			t.Fatalf("accepted %s", name)
 		}
 	}
-	cfg.NativeOnCPU = false
-	folded := NewPipeline(cfg)
-	if err := folded.Enqueue(t.Context(), &SampleBatch{OnCPU: cpu}); err == nil {
-		t.Fatal("accepted hits for a folded CPU profile")
-	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := p.Enqueue(ctx, &SampleBatch{OnCPU: cpu}); !errors.Is(err, context.Canceled) || len(p.queue) != 0 {
+	if err := p.Enqueue(ctx, cpu); !errors.Is(err, context.Canceled) || len(p.queue) != 0 {
 		t.Fatalf("enqueue after cancellation: err=%v queued=%d", err, len(p.queue))
 	}
-	if err := p.Enqueue(t.Context(), &SampleBatch{}); err != nil {
+	if err := p.Enqueue(t.Context(), &OnCPUBatch{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.Enqueue(t.Context(), &SampleBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: 2}}); err != nil {
+	if err := p.Enqueue(t.Context(), &OnCPUBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: 2}}); err != nil {
 		t.Fatal(err)
 	}
 	p.Close()
@@ -714,10 +710,13 @@ func TestOnCPUWeightOverflow(t *testing.T) {
 	} {
 		out := &captureOutput{}
 		cfg := pipelineConfig(out)
-		cfg.NativeOnCPU = true
+
 		cfg.ProfileType = profiling.ProfileTypeCpuSample
-		p := NewPipeline(cfg)
-		if err := p.Enqueue(t.Context(), &SampleBatch{OnCPU: &OnCPUBatch{FrequencyHz: 500_000_000, Hits: hits}}); err != nil {
+		p, err := NewOnCPUPipeline(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Enqueue(t.Context(), &OnCPUBatch{FrequencyHz: 500_000_000, Hits: hits}); err != nil {
 			t.Fatal(err)
 		}
 		p.Close()
