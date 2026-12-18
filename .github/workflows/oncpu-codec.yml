@@ -26,3 +26,26 @@ jobs:
         with:
           name: trace-bindings
           path: internal/profiling/perfetto/internal/tracepb/trace.gen.go
+  codec:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate Huatuo test prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+      - name: OnCPU unit and compatibility tests
+        run: |
+          go test -count=1 -v -run 'OnCPU|TestNative.*Window' ./cmd/profiler/provider ./internal/profiling/perfetto/...
+          go test -count=1 ./internal/profiling/{pipeline,profile,window,query}
+      - name: OnCPU benchmark
+        run: |
+          go test -count=3 -run '^$' -bench '^BenchmarkNativeOnCPU(Handoff|Perfetto)$' -benchmem -benchtime=500ms ./cmd/profiler/provider
