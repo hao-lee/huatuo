@@ -16,7 +16,6 @@ package pipeline
 
 import (
 	"fmt"
-	"strconv"
 
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 	"github.com/ccfos/huatuo/pkg/types"
@@ -25,40 +24,8 @@ import (
 // SampleBatch transfers all backing storage only when Enqueue succeeds.
 // Providers must not reuse delivered batches or retry automatically.
 type SampleBatch struct {
-	OnCPU          *OnCPUBatch
 	Samples        []aggregation.Sample
 	DroppedSamples map[string]uint64
-}
-
-// OnCPUBatch holds native hits before they are projected onto the window's
-// grouping labels. Folded CPU profiles have weights but no individual hits.
-type OnCPUBatch struct {
-	FrequencyHz int
-	Hits        []OnCPUHit
-}
-
-type OnCPUHit struct {
-	KernelObservedNS uint64
-	CPU              uint32
-	PID              uint32
-	TID              uint32
-	Comm             string
-	UserFrames       []types.ProfileFrame
-	KernelFrames     []types.ProfileFrame
-	Count            int64
-}
-
-// TextSize budgets the original window labels even though they are now
-// constructed after dequeue. Decimal lengths include CPU zero.
-func (h *OnCPUHit) TextSize() (int, error) {
-	var digits [10]byte
-	size := len(types.ProfileLabelComm) + len(types.ProfileLabelPID) + len(types.ProfileLabelCPU)
-	size += len(strconv.AppendUint(digits[:0], uint64(h.PID), 10))
-	size += len(strconv.AppendUint(digits[:0], uint64(h.CPU), 10))
-	if len(h.Comm) > MaxBatchTextBytes-size {
-		return 0, fmt.Errorf("profiling sample text exceeds %d bytes", MaxBatchTextBytes)
-	}
-	return frameTextSize(h.UserFrames, h.KernelFrames, size+len(h.Comm))
 }
 
 // BatchBuilder bounds provider deliveries by both sample count and text size.
@@ -98,43 +65,38 @@ func (b *BatchBuilder) Flush(enqueue func(*SampleBatch) error) error {
 	return enqueue(&batch)
 }
 
-func (p *Pipeline) validateBatch(batch *SampleBatch) error {
-	if batch == nil {
+// Batch limits the shared queue to the information needed for admission
+// and window accounting. Aggregation is selected once for the task.
+type Batch interface {
+	validate() error
+	counts() (samples int, dropped uint64)
+}
+
+func (b *SampleBatch) counts() (int, uint64) {
+	return len(b.Samples), b.DroppedSamples[types.DropReasonCollection]
+}
+
+func (b *SampleBatch) validate() error {
+	if b == nil {
 		return fmt.Errorf("profiling sample batch is required")
 	}
+	return validateSamples(b.Samples, b.DroppedSamples, SampleTextSize)
+}
 
-	count := len(batch.Samples)
-	if cpu := batch.OnCPU; cpu != nil {
-		if !p.nativeOnCPU || count != 0 || len(cpu.Hits) == 0 {
-			return fmt.Errorf("native OnCPU input requires a non-empty batch of hits only")
-		}
-		if cpu.FrequencyHz <= 0 || cpu.FrequencyHz > 1_000_000_000 {
-			return fmt.Errorf("invalid CPU sample frequency %d", cpu.FrequencyHz)
-		}
-		count = len(cpu.Hits)
-	} else if p.nativeOnCPU && count != 0 {
-		return fmt.Errorf("native OnCPU input requires hits instead of aggregated samples")
-	}
-
-	if count > MaxBatchSamples {
+func validateSamples[T any](samples []T, dropped map[string]uint64, textSize func(*T) (int, error)) error {
+	if len(samples) > MaxBatchSamples {
 		return fmt.Errorf("profiling batch exceeds %d samples", MaxBatchSamples)
 	}
 
-	for reason := range batch.DroppedSamples {
+	for reason := range dropped {
 		if reason != types.DropReasonCollection {
 			return fmt.Errorf("provider cannot submit drop reason %q", reason)
 		}
 	}
 
 	size := 0
-	for i := range count {
-		var n int
-		var err error
-		if batch.OnCPU != nil {
-			n, err = batch.OnCPU.Hits[i].TextSize()
-		} else {
-			n, err = SampleTextSize(&batch.Samples[i])
-		}
+	for i := range samples {
+		n, err := textSize(&samples[i])
 		if err != nil {
 			return fmt.Errorf("profiling sample %d: %w", i, err)
 		}

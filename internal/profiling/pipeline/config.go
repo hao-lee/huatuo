@@ -20,7 +20,6 @@ import (
 
 	output "github.com/ccfos/huatuo/internal/profiling/formatter"
 	"github.com/ccfos/huatuo/internal/profiling/window"
-	"github.com/ccfos/huatuo/pkg/profiling"
 )
 
 type AggregationMode uint8
@@ -39,8 +38,6 @@ const (
 )
 
 type AggregationConfig struct {
-	// Native and folded CPU providers share a profile type but supply different inputs.
-	NativeOnCPU bool
 	ContainerID string
 	ProfileType string
 }
@@ -57,10 +54,6 @@ type PipelineConfig struct {
 func (c *PipelineConfig) Validate() error {
 	if _, err := window.Metadata(c.ProfileType); err != nil {
 		return err
-	}
-
-	if c.NativeOnCPU && c.ProfileType != profiling.ProfileTypeCpuSample {
-		return fmt.Errorf("native OnCPU hits require the CPU sample profile type")
 	}
 
 	if c.AggregationMode != AggregationModeStreaming && c.AggregationMode != AggregationModeOneShot {

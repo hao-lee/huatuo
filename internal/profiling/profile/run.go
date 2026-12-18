@@ -82,6 +82,26 @@ func executeProfiling(
 ) (returnErr error) {
 	defer func() { returnErr = errors.Join(returnErr, formatter.Close()) }()
 
+	pipelineConfig := pipeline.PipelineConfig{
+		AggregationConfig:   p.AggregationConfig,
+		AggregationMode:     p.AggregationMode,
+		AggregationInterval: cfg.AggregationInterval,
+		TracerID:            cfg.ID,
+		Formatter:           formatter,
+	}
+	if err := pipelineConfig.Validate(); err != nil {
+		return err
+	}
+
+	return p.Impl.run(ctx, cfg, &pipelineConfig, finalizationTimeout)
+}
+
+func (task *Collection[B]) run(ctx context.Context, cfg RunConfig, config *pipeline.PipelineConfig, finalizationTimeout time.Duration) error {
+	pipe, err := task.newPipeline(config)
+	if err != nil {
+		return err
+	}
+
 	// Collection stop must not cancel aggregation or publication.
 	processCtx, cancelProcess := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer cancelProcess(nil)
@@ -138,18 +158,6 @@ func executeProfiling(
 		defer stopPropagation()
 	}
 
-	pipelineConfig := pipeline.PipelineConfig{
-		AggregationConfig:   p.AggregationConfig,
-		AggregationMode:     p.AggregationMode,
-		AggregationInterval: cfg.AggregationInterval,
-		TracerID:            cfg.ID,
-		Formatter:           formatter,
-	}
-	if err := pipelineConfig.Validate(); err != nil {
-		return err
-	}
-
-	pipe := pipeline.NewPipeline(&pipelineConfig)
 	if ctx.Err() != nil {
 		stopCollectionOrCancelRun()
 	}
@@ -157,7 +165,7 @@ func executeProfiling(
 		return err
 	}
 
-	if err := p.Impl.Start(processCtx); err != nil {
+	if err := task.Start(processCtx); err != nil {
 		return fmt.Errorf("start profiler: %w", err)
 	}
 
@@ -181,10 +189,10 @@ func executeProfiling(
 
 	// Integration workloads wait for this exact readiness barrier.
 	log.Info("data reading loop started")
-	enqueue := func(batch *pipeline.SampleBatch) error {
+	enqueue := func(batch B) error {
 		return pipe.Enqueue(processCtx, batch)
 	}
-	loopErr := p.Impl.ReadDataLoop(collectionCtx, enqueue)
+	loopErr := task.ReadDataLoop(collectionCtx, enqueue)
 	if timer != nil {
 		timer.Stop()
 	}
@@ -205,12 +213,12 @@ func executeProfiling(
 	var finalErr error
 	if processCtx.Err() == nil {
 		beginFinalization(nil)
-		finalErr = p.Impl.Finalize(processCtx, enqueue)
+		finalErr = task.Finalize(processCtx, enqueue)
 		if finalErr != nil {
 			cancelProcess(finalErr)
 		}
 	}
-	stopErr := p.Impl.Stop()
+	stopErr := task.Stop()
 	if stopErr != nil {
 		cancelProcess(stopErr)
 	}
@@ -233,7 +241,7 @@ func executeProfiling(
 		return err
 	}
 
-	return completeOutput(processCtx, formatter, endFinalization)
+	return completeOutput(processCtx, config.Formatter, endFinalization)
 }
 
 // completeOutput keeps cancellation active through output preparation and stops

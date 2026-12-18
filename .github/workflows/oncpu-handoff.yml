@@ -29,9 +29,9 @@ jobs:
           BASELINE: 455262d8fa1f4cda315c4f95c8d0d9a4c5a8b846
         run: |
           set -eu
-          for revision in "$BASELINE" HEAD; do
+          for revision in "$BASELINE" b6bf05c055e83360de7e14374226938eda7c08be HEAD; do
             echo "Benchmarking $revision"
-            git restore --source="$revision" --worktree cmd/profiler/provider internal/profiling/pipeline
+            git restore --source="$revision" --worktree cmd/profiler/provider internal/profiling/pipeline internal/profiling/profile cmd/irqtracing
             go test -count=5 -run '^TestNativeOnCPUWindow$' -bench '^BenchmarkNativeOnCPUHandoff$' -benchmem ./cmd/profiler/provider
           done
       - name: Run affected unit tests
@@ -41,8 +41,12 @@ jobs:
         run: |
           go install mvdan.cc/gofumpt@v0.8.0
           go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
-          gofumpt -d cmd/profiler/provider/ internal/profiling/pipeline/
-          golangci-lint run --config .golangci.yaml ./cmd/profiler/provider ./internal/profiling/pipeline
+          gofumpt -d cmd/profiler/provider/ internal/profiling/pipeline/ internal/profiling/profile/ cmd/irqtracing/
+          golangci-lint run --config .golangci.yaml ./cmd/profiler/provider ./internal/profiling/pipeline ./internal/profiling/profile ./cmd/irqtracing
       - name: Race check queue and native event handoff
         run: |
-          go test -race -timeout=5m -count=1 -run 'Test(NativeOnCPU|NativeFinalization|OnCPU|Pipeline|RejectUnexpectedNativeEvents)' ./cmd/profiler/provider ./internal/profiling/pipeline
+          go test -race -timeout=5m -count=1 -run 'Test(NativeOnCPU|NativeFinalization|OnCPU|Pipeline|RunOnCPU|RunRequestedStop|RunFinalizationTimeout|ReadOffCPU|RejectUnexpectedNativeEvents)' ./cmd/profiler/provider ./internal/profiling/pipeline ./internal/profiling/profile ./cmd/irqtracing
+  qemu:
+    uses: ./.github/workflows/os-distro-qemu-test-reusable.yml
+    with:
+      os: ubuntu24.04

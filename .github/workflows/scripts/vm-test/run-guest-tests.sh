@@ -434,7 +434,7 @@ run_guest_tests() {
 
 	make build test-build PORTABLE_GENERATION=0
 	go build -o _output/tools/pprof-tool ./build/pprof-tool
-	for test in test_profiler_native_cpu.sh test_profiler_native_cpu_list.sh test_profiler_native_cpu_thread_group.sh test_apiserver_profiling.sh; do
+	for test in test_profiler_native_cpu.sh test_profiler_native_cpu_list.sh test_profiler_native_cpu_thread_group.sh test_profiler_native_cpu_offcpu.sh test_profiler_native_memory_virtual_alloc.sh test_apiserver_profiling.sh; do
 		bash integration/run.sh "$test"
 	done
 
