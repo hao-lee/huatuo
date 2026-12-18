@@ -27,12 +27,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ccfos/huatuo/internal/profiling/perfetto"
-	"github.com/ccfos/huatuo/internal/profiling/perfetto/oncpu"
-
 	"github.com/cilium/ebpf"
 
 	"github.com/ccfos/huatuo/internal/profiling/formatter"
+	"github.com/ccfos/huatuo/internal/profiling/perfetto"
+	"github.com/ccfos/huatuo/internal/profiling/perfetto/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	"github.com/ccfos/huatuo/internal/profiling/profile"
 	"github.com/ccfos/huatuo/internal/profiling/window"
@@ -1408,14 +1407,15 @@ func TestNativeOnCPUHitBatches(t *testing.T) {
 	}
 }
 
-func onCPURecording(t testing.TB, events []any, dst io.Writer) {
+func onCPURecording(t testing.TB, events []any, frequencyHz int, dropped uint64, dst io.Writer) {
 	t.Helper()
-	encoder, err := oncpu.NewEncoder(dst, 99)
+	encoder, err := oncpu.NewEncoder(dst, frequencyHz)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := nativeOnCPUWindow(t, events, 99, 3, encoder)
-	if len(w.Aggregated.Samples) != 1 || w.Aggregated.Samples[0].Value != int64(len(events))*10_101_010 || w.DroppedSamples[types.DropReasonCollection] != 3 {
+	w := nativeOnCPUWindow(t, events, frequencyHz, dropped, encoder)
+	period := int64(time.Second) / int64(frequencyHz)
+	if len(w.Aggregated.Samples) != 1 || w.Aggregated.Samples[0].Value != int64(len(events))*period || w.DroppedSamples[types.DropReasonCollection] != dropped {
 		t.Fatalf("encoding changed OnCPU window: %+v", w)
 	}
 	info := perfetto.Metadata{TaskID: "test", HostID: "host", BootID: "boot", EndNS: 3_000_000_000}
@@ -1428,12 +1428,12 @@ func TestNativeOnCPUPerfettoSelection(t *testing.T) {
 	for _, tids := range [][2]uint32{{17, 18}, {18, 17}} {
 		events := []any{onCPUEvent(120, tids[1]), onCPUEvent(100, tids[0])}
 		var buf bytes.Buffer
-		onCPURecording(t, events, &buf)
+		onCPURecording(t, events, 50, 3, &buf)
 		r, err := perfetto.DecodeOnCPU(buf.Bytes())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(r.Hits) != 2 || r.FrequencyHz != 99 || r.DroppedSamples != 3 {
+		if len(r.Hits) != 2 || r.FrequencyHz != 50 || r.DroppedSamples != 3 {
 			t.Fatalf("unexpected recording %+v", r)
 		}
 		for i, tid := range tids {
@@ -1451,7 +1451,7 @@ func TestNativeOnCPUPerfettoSelection(t *testing.T) {
 				}
 				weight += h.WeightNS
 			}
-			if weight != 10_101_010 {
+			if weight != 20_000_000 {
 				t.Fatalf("selection at %d: weight %d", start, weight)
 			}
 		}
@@ -1548,6 +1548,10 @@ func TestNativeOnCPUPerfettoLossOnly(t *testing.T) {
 	}
 }
 
+type shortTraceWriter struct{}
+
+func (shortTraceWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
 func TestNativeOnCPUPerfettoErrors(t *testing.T) {
 	if _, err := oncpu.NewEncoder(io.Discard, 0); err == nil {
 		t.Fatal("accepted zero frequency")
@@ -1567,13 +1571,20 @@ func TestNativeOnCPUPerfettoErrors(t *testing.T) {
 			t.Fatalf("accepted invalid batch or committed after failure: %+v", batch)
 		}
 	}
-	var buf bytes.Buffer
-	w := io.MultiWriter(&buf, io.Discard)
-	e, err := oncpu.NewEncoder(w, 99)
+	batch := &pipeline.OnCPUBatch{FrequencyHz: 99, Hits: []pipeline.OnCPUHit{{KernelObservedNS: 10, Count: 1}}}
+	short, err := oncpu.NewEncoder(shortTraceWriter{}, 99)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.WriteBatch(&pipeline.OnCPUBatch{FrequencyHz: 99, Hits: []pipeline.OnCPUHit{{KernelObservedNS: 10, Count: 1}}}); err != nil {
+	if !errors.Is(short.WriteBatch(batch), io.ErrShortWrite) || !errors.Is(short.Finish(nil), io.ErrShortWrite) {
+		t.Fatal("lost short write failure")
+	}
+	var buf bytes.Buffer
+	e, err := oncpu.NewEncoder(&buf, 99)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.WriteBatch(batch); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := perfetto.DecodeOnCPU(buf.Bytes()); err == nil {
@@ -1590,13 +1601,13 @@ func BenchmarkNativeOnCPUPerfetto(b *testing.B) {
 		events[i] = onCPUEvent(uint64(i)*10, 17+uint32(i%2))
 	}
 	var buf bytes.Buffer
-	onCPURecording(b, events, &buf)
+	onCPURecording(b, events, 99, 0, &buf)
 	b.Run("aggregateAndEncode", func(b *testing.B) {
 		b.ReportAllocs()
-		b.ReportMetric(float64(buf.Len()), "bytes/trace")
 		for b.Loop() {
-			onCPURecording(b, events, io.Discard)
+			onCPURecording(b, events, 99, 0, io.Discard)
 		}
+		b.ReportMetric(float64(buf.Len()), "bytes/trace")
 	})
 	b.Run("decode", func(b *testing.B) {
 		b.ReportAllocs()

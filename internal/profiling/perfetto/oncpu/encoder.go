@@ -82,15 +82,22 @@ func (e *Encoder) writeBatch(batch *pipeline.OnCPUBatch) error {
 		frames: make(map[frameKey]uint64), stacks: make(map[string]uint64),
 		threads: make(map[threadID]uint64), cpus: make(map[uint32]uint64),
 	}
-	trace := &pb.Trace{Packet: make([]*pb.TracePacket, 1, len(batch.Hits)+1)}
-	trace.Packet[0] = &pb.TracePacket{
-		TrustedPacketSequenceId: 1, SequenceFlags: pb.ResetState,
-		TracePacketDefaults: pb.OnCPUDefaults(), InternedData: &d.data,
-	}
+	// Trace is a repeated packet field. Reuse the same message for every
+	// hit, accumulating its wire bytes while the batch dictionary grows.
+	p := &pb.TracePacket{TrustedPacketSequenceId: 1, SequenceFlags: pb.NeedsState, TimestampClockId: pb.TraceFile}
+	trace := &pb.Trace{Packet: []*pb.TracePacket{p}}
+	sample := &pb.StackSample{FollowerWeights: make([]uint64, 1)}
+	payload := &pb.TracePacket_StackSample{StackSample: sample}
+	marshal := proto.MarshalOptions{}
+	// Most packets carry only a timestamp, three IDs and two weights.
+	e.buf = slices.Grow(e.buf[:0], len(batch.Hits)*32)
 	names := make(map[threadID]string)
 	period := int64(time.Second) / int64(e.frequencyHz)
 	for i := range batch.Hits {
 		h := &batch.Hits[i]
+		if len(h.UserFrames) > pipeline.MaxSampleFrames || len(h.KernelFrames) > pipeline.MaxSampleFrames {
+			return fmt.Errorf("OnCPU stack at hit %d exceeds %d frames", i, pipeline.MaxSampleFrames)
+		}
 		if h.Count <= 0 || h.PID > math.MaxInt32 || h.TID > math.MaxInt32 || !utf8.ValidString(h.Comm) {
 			return fmt.Errorf("invalid OnCPU identity, name or count at hit %d", i)
 		}
@@ -102,38 +109,44 @@ func (e *Encoder) writeBatch(batch *pipeline.OnCPUBatch) error {
 		if err != nil {
 			return fmt.Errorf("encode OnCPU hit %d: %w", i, err)
 		}
+		p.Timestamp = &h.KernelObservedNS
 		task := threadID{h.PID, h.TID}
 		if name, known := names[task]; !known || h.Comm != name {
 			names[task] = h.Comm
-			p := packet(h.KernelObservedNS)
 			p.Data = &pb.TracePacket_ProcessTree{ProcessTree: &pb.ProcessTree{
 				Threads: []*pb.Thread{{Tgid: int32(h.PID), Tid: int32(h.TID), Name: &h.Comm}},
 			}}
-			trace.Packet = append(trace.Packet, p)
+			e.buf, err = marshal.MarshalAppend(e.buf, trace)
+			if err != nil {
+				return fmt.Errorf("encode OnCPU thread: %w", err)
+			}
 		}
-		p := packet(h.KernelObservedNS)
-		p.Data = &pb.TracePacket_StackSample{StackSample: &pb.StackSample{
-			TaskContextIid: d.thread(task), ExecutionContextIid: d.cpu(h.CPU), CallstackIid: stack,
-			PrimaryWeight: uint64(weight), FollowerWeights: []uint64{uint64(h.Count)},
-		}}
-		trace.Packet = append(trace.Packet, p)
+		p.Data = payload
+		sample.TaskContextIid = d.thread(task)
+		sample.ExecutionContextIid = d.cpu(h.CPU)
+		sample.CallstackIid = stack
+		sample.PrimaryWeight = uint64(weight)
+		sample.FollowerWeights[0] = uint64(h.Count)
+		e.buf, err = marshal.MarshalAppend(e.buf, trace)
+		if err != nil {
+			return fmt.Errorf("encode OnCPU hit %d: %w", i, err)
+		}
 		e.firstNS = min(e.firstNS, h.KernelObservedNS)
 		e.lastNS = max(e.lastNS, h.KernelObservedNS)
 	}
 	e.hits += uint64(len(batch.Hits))
-	var err error
-	e.buf, err = (proto.MarshalOptions{}).MarshalAppend(e.buf[:0], trace)
+	trace.Packet[0] = &pb.TracePacket{
+		TrustedPacketSequenceId: 1, SequenceFlags: pb.ResetState,
+		TracePacketDefaults: pb.OnCPUDefaults(), InternedData: &d.data,
+	}
+	prefix, err := proto.Marshal(trace)
 	if err != nil {
-		return fmt.Errorf("marshal OnCPU batch: %w", err)
+		return fmt.Errorf("encode OnCPU dictionary: %w", err)
+	}
+	if err := e.write(prefix); err != nil {
+		return err
 	}
 	return e.write(e.buf)
-}
-
-func packet(ns uint64) *pb.TracePacket {
-	return &pb.TracePacket{
-		Timestamp: &ns, TimestampClockId: pb.TraceFile,
-		TrustedPacketSequenceId: 1, SequenceFlags: pb.NeedsState,
-	}
 }
 
 // Finish writes the actual capture bounds, not the first and last hit times.
@@ -231,18 +244,14 @@ func (d *dictionary) stack(h *pipeline.OnCPUHit) (uint64, error) {
 			d.key = protowire.AppendVarint(d.key, id)
 		}
 	}
+	if id := d.stacks[string(d.key)]; id != 0 {
+		return id, nil
+	}
 	if len(d.ids) == 0 {
-		const markerKey = ""
-		if id := d.stacks[markerKey]; id != 0 {
-			return id, nil
-		}
 		id := uint64(len(d.data.Frames) + 1)
 		d.data.FunctionNames = append(d.data.FunctionNames, &pb.InternedString{Iid: id, Str: []byte(pb.MissingStack)})
 		d.data.Frames = append(d.data.Frames, &pb.Frame{Iid: id, FunctionNameId: id})
 		d.ids = append(d.ids, id)
-	}
-	if id := d.stacks[string(d.key)]; id != 0 {
-		return id, nil
 	}
 	id := uint64(len(d.stacks) + 1)
 	d.stacks[string(d.key)] = id

@@ -45,7 +45,7 @@ jobs:
       - name: OnCPU unit and compatibility tests
         run: |
           go test -count=1 -v -run 'OnCPU|TestNative.*Window' ./cmd/profiler/provider ./internal/profiling/perfetto/...
-          go test -count=1 ./internal/profiling/{pipeline,profile,window,query}
+          go test -count=1 ./internal/profiling/{pipeline,profile,window,query} ./cmd/profiler/provider
       - name: OnCPU benchmark
         run: |
           go test -count=3 -run '^$' -bench '^BenchmarkNativeOnCPU(Handoff|Perfetto)$' -benchmem -benchtime=500ms ./cmd/profiler/provider
@@ -68,3 +68,7 @@ jobs:
           path: .github/workflows/scripts/oncpu-codec/*.pftrace
       - name: Check OnCPU tests for races
         run: go test -race -count=1 -run 'TestNativeOnCPU' ./cmd/profiler/provider
+      - name: Check the codec packages with repository lint rules
+        run: |
+          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
+          golangci-lint run --config .golangci.yaml ./internal/profiling/perfetto/... ./cmd/profiler/provider
