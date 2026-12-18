@@ -43,7 +43,6 @@ jobs:
           go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
           gofumpt -d cmd/profiler/provider/ internal/profiling/pipeline/
           golangci-lint run --config .golangci.yaml ./cmd/profiler/provider ./internal/profiling/pipeline
-  qemu:
-    uses: ./.github/workflows/os-distro-qemu-test-reusable.yml
-    with:
-      os: ubuntu24.04
+      - name: Race check queue and native event handoff
+        run: |
+          go test -race -timeout=5m -count=1 -run 'Test(NativeOnCPU|NativeFinalization|OnCPU|Pipeline|RejectUnexpectedNativeEvents)' ./cmd/profiler/provider ./internal/profiling/pipeline

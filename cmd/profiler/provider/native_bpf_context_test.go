@@ -1210,58 +1210,129 @@ func BenchmarkNativeOnCPUHandoff(b *testing.B) {
 func TestNativeOnCPUHitAttribution(t *testing.T) {
 	for _, tids := range [][2]uint32{{17, 18}, {18, 17}} {
 		for _, reverse := range []bool{false, true} {
+			events := []any{onCPUEvent(100, tids[0]), onCPUEvent(120, tids[1])}
+			if reverse {
+				slices.Reverse(events)
+			}
 			for _, split := range []bool{false, true} {
-				events := []any{onCPUEvent(100, tids[0]), onCPUEvent(120, tids[1])}
-				if reverse {
-					slices.Reverse(events)
-				}
-				obj := &finalizationBPFStub{frozenRingBPFStub: frozenRingBPFStub{values: map[uint32]uint64{
-					bpfmap.SampleCountAIdx: 2,
-				}}}
-				a := &frozenRingReaderStub{batches: []bpf.PerfEventBatch{{Events: events}}}
-				b := &frozenRingReaderStub{}
-				if split {
-					a.batches[0].Events = events[:1]
-					b.batches = []bpf.PerfEventBatch{{Events: events[1:]}}
-					obj.values[bpfmap.SampleCountAIdx] = 1
-					obj.values[bpfmap.SampleCountBIdx] = 1
-				}
-				rings := &ringBufferContext{
-					mode: profiling.ModeOnCPU, onCPUFrequencyHz: 50,
-					bpf: obj, readerA: a, readerB: b, transferStateMapID: 1,
-					stackMapAID: 2, stackMapBID: 3,
-				}
-				cpu := &cpuNativeProfiler{bpf: obj, ringCtx: rings, config: Config{Freq: 50}}
-				var hits []pipeline.OnCPUHit
-				enqueue := func(batch *pipeline.SampleBatch) error {
-					if batch.OnCPU == nil || batch.OnCPU.FrequencyHz != 50 || len(batch.Samples) != 0 {
-						t.Fatalf("unexpected OnCPU batch: %+v", batch)
-					}
-					hits = append(hits, batch.OnCPU.Hits...)
-					return nil
-				}
-				if err := rings.swapAndDrainRingBuffer(func() any { return &abi.ProfilerOnCPUEvent{} }, enqueue, nil); err != nil {
-					t.Fatal(err)
-				}
-				if len(hits) != len(a.batches[0].Events) {
-					t.Fatalf("regular delivery has %d hits", len(hits))
-				}
-				if err := cpu.Finalize(t.Context(), enqueue); err != nil {
-					t.Fatal(err)
-				}
-				if len(hits) != 2 {
-					t.Fatalf("expected both hits, got %+v", hits)
-				}
-				for i := range events {
-					event := events[i].(*abi.ProfilerOnCPUEvent)
-					h := &hits[i]
-					if h.KernelObservedNS != event.KernelObservedNS || h.TID != uint32(event.Base.PIDTGID) ||
-						h.CPU != 0 || h.PID != 42 || h.Comm != "worker" || h.Count != 1 {
-						t.Fatalf("hit %d = %+v, expected event %+v", i, h, event)
-					}
-				}
+				hits := drainOnCPUHits(t, events, split)
+				checkOnCPUSelection(t, hits, 100, tids[0])
+				checkOnCPUSelection(t, hits, 120, tids[1])
 			}
 		}
+	}
+}
+
+func checkOnCPUSelection(t *testing.T, hits []pipeline.OnCPUHit, startMS uint64, expectedTID uint32) {
+	t.Helper()
+	start := startMS * uint64(time.Millisecond)
+	end := start + uint64(20*time.Millisecond)
+	selected := 0
+	for i := range hits {
+		hit := &hits[i]
+		if hit.KernelObservedNS < start || hit.KernelObservedNS >= end {
+			continue
+		}
+		selected++
+		if hit.KernelObservedNS != start || hit.TID != expectedTID || hit.CPU != 0 ||
+			hit.PID != 42 || hit.Comm != "worker" || hit.Count != 1 {
+			t.Fatalf("expected thread %d at %d ns, got %+v", expectedTID, start, hit)
+		}
+	}
+	if selected != 1 {
+		t.Fatalf("[%d,%d): expected one hit, got %d", start, end, selected)
+	}
+}
+
+func drainOnCPUHits(t *testing.T, events []any, split bool) []pipeline.OnCPUHit {
+	t.Helper()
+	regular := events
+	var tail []any
+	if split {
+		regular, tail = events[:1], events[1:]
+	}
+	obj := &finalizationBPFStub{frozenRingBPFStub: frozenRingBPFStub{values: map[uint32]uint64{
+		bpfmap.SampleCountAIdx: uint64(len(regular)),
+		bpfmap.SampleCountBIdx: uint64(len(tail)),
+	}}}
+	rings := &ringBufferContext{
+		mode:               profiling.ModeOnCPU,
+		onCPUFrequencyHz:   50,
+		bpf:                obj,
+		readerA:            &frozenRingReaderStub{batches: []bpf.PerfEventBatch{{Events: regular}}},
+		readerB:            &frozenRingReaderStub{batches: []bpf.PerfEventBatch{{Events: tail}}},
+		transferStateMapID: 1,
+		stackMapAID:        2,
+		stackMapBID:        3,
+	}
+	cpu := &cpuNativeProfiler{bpf: obj, ringCtx: rings, config: Config{Freq: 50}}
+	var hits []pipeline.OnCPUHit
+	enqueue := func(batch *pipeline.SampleBatch) error {
+		if batch.OnCPU == nil || batch.OnCPU.FrequencyHz != 50 || len(batch.Samples) != 0 {
+			t.Fatalf("unexpected OnCPU batch: %+v", batch)
+		}
+		hits = append(hits, batch.OnCPU.Hits...)
+		return nil
+	}
+	if err := rings.swapAndDrainRingBuffer(func() any { return &abi.ProfilerOnCPUEvent{} }, enqueue, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != len(regular) {
+		t.Fatalf("regular delivery has %d hits, want %d", len(hits), len(regular))
+	}
+	if err := cpu.Finalize(t.Context(), enqueue); err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != len(events) {
+		t.Fatalf("after finalization: %d hits, want %d", len(hits), len(events))
+	}
+	return hits
+}
+
+func TestOnCPUStackIDScopedToFrozenRing(t *testing.T) {
+	// The same stack ID has one frame in A and two in B.
+	obj := &stackResolutionBPF{
+		frozenRingBPFStub: frozenRingBPFStub{values: map[uint32]uint64{bpfmap.SampleCountAIdx: 1, bpfmap.SampleCountBIdx: 1}},
+		readStack: func(mapID uint32, key []byte) ([]byte, error) {
+			if binary.LittleEndian.Uint32(key) != 7 {
+				t.Fatalf("unexpected stack ID %v", key)
+			}
+			raw := make([]byte, bpfmap.StackTraceLen*8)
+			binary.LittleEndian.PutUint64(raw, 0x1000)
+			if mapID == 3 {
+				binary.LittleEndian.PutUint64(raw[8:], 0x2000)
+			}
+			return raw, nil
+		},
+	}
+	reader := func(ms uint64) *frozenRingReaderStub {
+		e := onCPUEvent(ms, 17)
+		e.Base.Userstack = -1
+		return &frozenRingReaderStub{batches: []bpf.PerfEventBatch{{Events: []any{e}}}}
+	}
+	rings := &ringBufferContext{
+		mode:               profiling.ModeOnCPU,
+		onCPUFrequencyHz:   50,
+		bpf:                obj,
+		readerA:            reader(100),
+		readerB:            reader(120),
+		transferStateMapID: 1,
+		stackMapAID:        2,
+		stackMapBID:        3,
+	}
+	var hits []pipeline.OnCPUHit
+	enqueue := func(batch *pipeline.SampleBatch) error {
+		hits = append(hits, batch.OnCPU.Hits...)
+		return nil
+	}
+	for range 2 {
+		if err := rings.swapAndDrainRingBuffer(func() any { return &abi.ProfilerOnCPUEvent{} }, enqueue, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(hits) != 2 || hits[0].KernelObservedNS != 100_000_000 || len(hits[0].KernelFrames) != 1 ||
+		hits[1].KernelObservedNS != 120_000_000 || len(hits[1].KernelFrames) != 2 {
+		t.Fatalf("wrong stack after ring swap: %+v", hits)
 	}
 }
 
