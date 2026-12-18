@@ -25,8 +25,10 @@ import (
 
 	"github.com/cilium/ebpf"
 
+	"github.com/ccfos/huatuo/internal/profiling/formatter"
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	"github.com/ccfos/huatuo/internal/profiling/profile"
+	"github.com/ccfos/huatuo/internal/profiling/window"
 
 	"github.com/ccfos/huatuo/internal/bpf"
 	"github.com/ccfos/huatuo/internal/bpf/abi"
@@ -1076,6 +1078,119 @@ func TestExtractNativeEvent(t *testing.T) {
 	for _, record := range []any{nil, 42, (*abi.ProfilerEventBase)(nil), (*abi.ProfilerOnCPUEvent)(nil)} {
 		if _, _, err := extractNativeEvent(record); err == nil {
 			t.Fatalf("accepted invalid event %T", record)
+		}
+	}
+}
+
+type nativeWindowOutput struct {
+	window *types.AggregationWindow
+}
+
+func (*nativeWindowOutput) Name() formatter.OutputFormat   { return formatter.FormatJSON }
+func (*nativeWindowOutput) Complete(context.Context) error { return nil }
+func (*nativeWindowOutput) Close() error                   { return nil }
+
+func (out *nativeWindowOutput) Add(_ context.Context, w *types.AggregationWindow) error {
+	if out.window != nil {
+		return errors.New("unexpected second OnCPU window")
+	}
+	out.window = w
+	return nil
+}
+
+func onCPUEvent(ms uint64, tid uint32) *abi.ProfilerOnCPUEvent {
+	event := &abi.ProfilerOnCPUEvent{
+		Base: abi.ProfilerEventBase{
+			PIDTGID:   uint64(42)<<32 | uint64(tid),
+			Userstack: 7,
+			Kernstack: 7,
+			Value:     1,
+		},
+		KernelObservedNS: ms * uint64(time.Millisecond),
+		CPU:              0,
+	}
+	copy(event.Base.Comm[:], "worker")
+	return event
+}
+
+// Use a warm symbol cache to measure both sides of the queue without BPF I/O.
+func nativeOnCPUWindow(t testing.TB, events []any, freq int) *types.AggregationWindow {
+	t.Helper()
+	cfg := Config{Type: profiling.TypeCPU, Mode: profiling.ModeOnCPU, Freq: freq}
+	task, err := New(profiling.ImplementationNative, &cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &nativeWindowOutput{}
+	pipe := pipeline.NewPipeline(&pipeline.PipelineConfig{
+		AggregationConfig: task.AggregationConfig,
+		AggregationMode:   pipeline.AggregationModeOneShot,
+		TracerID:          "oncpu",
+		Formatter:         out,
+	})
+	processor := nativeSampleProcessor{
+		mode: cfg.Mode,
+		userCache: map[userStackCacheKey][]types.ProfileFrame{
+			{PID: 42, StackID: 7}: {{Name: "main"}, {Name: "read"}},
+		},
+		kernelCache: map[int32][]types.ProfileFrame{7: {{Name: "sys_read"}}},
+	}
+	ctx := t.Context()
+	enqueue := func(batch *pipeline.SampleBatch) error { return pipe.Enqueue(ctx, batch) }
+	cpu := task.Impl.(*cpuNativeProfiler)
+	if err := processor.enqueueSamples(events, cpu.convertCPUValue, enqueue); err != nil {
+		t.Fatal(err)
+	}
+	if err := enqueue(&pipeline.SampleBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	pipe.Close()
+	if err := pipe.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if out.window == nil {
+		t.Fatal("missing OnCPU window")
+	}
+	return out.window
+}
+
+func TestNativeOnCPUWindow(t *testing.T) {
+	for _, tids := range [][2]uint32{{17, 18}, {18, 17}} {
+		events := []any{onCPUEvent(100, tids[0]), onCPUEvent(120, tids[1])}
+		w := nativeOnCPUWindow(t, events, 50)
+		if w.ProfileType != profiling.ProfileTypeCpuSample || w.DroppedSamples[types.DropReasonCollection] != 3 {
+			t.Fatalf("profile type=%q dropped=%v", w.ProfileType, w.DroppedSamples)
+		}
+		got := &w.Aggregated
+		if len(got.Samples) != 1 || got.Samples[0].Value != 40_000_000 {
+			t.Fatalf("samples=%v, want one 40 ms sample", got.Samples)
+		}
+		s := got.Samples[0]
+		expectedLabels := []types.ProfileLabel{
+			types.ProfileStringLabel(types.ProfileLabelComm, "worker"),
+			types.ProfileCPULabel(0),
+			types.ProfilePIDLabel(42),
+		}
+		if s.LabelSet == 0 || !slices.Equal(got.LabelSets[s.LabelSet-1], expectedLabels) {
+			t.Fatalf("sample=%v labels=%v", s, got.LabelSets)
+		}
+		frames, kernelStart := window.AppendFrames(nil, got, &s)
+		if kernelStart != 2 || !slices.Equal(frames, []types.ProfileFrame{{Name: "main"}, {Name: "read"}, {Name: "sys_read"}}) {
+			t.Fatalf("frames=%v kernel start=%d", frames, kernelStart)
+		}
+	}
+}
+
+func BenchmarkNativeOnCPUHandoff(b *testing.B) {
+	events := make([]any, pipeline.MaxBatchSamples)
+	for i := range events {
+		events[i] = onCPUEvent(uint64(i)*10, 17+uint32(i%2))
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		w := nativeOnCPUWindow(b, events, 99)
+		if len(w.Aggregated.Samples) != 1 || w.Aggregated.Samples[0].Value != int64(len(events))*10_101_010 {
+			b.Fatalf("incorrect aggregation: %v", w.Aggregated.Samples)
 		}
 	}
 }
