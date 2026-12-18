@@ -26,7 +26,6 @@ import (
 	"github.com/ccfos/huatuo/internal/bpf/abi"
 	"github.com/ccfos/huatuo/internal/cgroups/subsystem"
 	"github.com/ccfos/huatuo/internal/log"
-	"github.com/ccfos/huatuo/internal/profiling/window"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 
@@ -60,7 +59,7 @@ func (p *cpuNativeProfiler) Finalize(ctx context.Context, enqueue func(*pipeline
 		ctx,
 		func() any { return &abi.ProfilerOnCPUEvent{} },
 		enqueue,
-		p.convertCPUValue,
+		nil,
 	)
 }
 
@@ -170,6 +169,7 @@ func (p *cpuNativeProfiler) Start(ctx context.Context) error {
 	if offCPU {
 		attachErr = b.AttachWithOptions(nativeOffCPUAttachOptions())
 	} else {
+		ringCtx.onCPUFrequencyHz = cfg.Freq
 		attachErr = attachNativeOnCPU(b.AttachWithOptions, cfg)
 	}
 
@@ -275,7 +275,7 @@ func (p *cpuNativeProfiler) readOnCPUDataLoop(
 		case <-ticker.C:
 		}
 
-		err := ringCtx.swapAndDrainRingBuffer(func() any { return &abi.ProfilerOnCPUEvent{} }, enqueue, p.convertCPUValue)
+		err := ringCtx.swapAndDrainRingBuffer(func() any { return &abi.ProfilerOnCPUEvent{} }, enqueue, nil)
 		if err != nil {
 			if errors.Is(err, types.ErrExitByCancelCtx) {
 				return nil
@@ -284,12 +284,4 @@ func (p *cpuNativeProfiler) readOnCPUDataLoop(
 			return fmt.Errorf("drain native samples: %w", err)
 		}
 	}
-}
-
-func (p *cpuNativeProfiler) convertCPUValue(value int64) (int64, error) {
-	if p.config.Freq <= 0 || p.config.Freq > 1000000000 {
-		return 0, fmt.Errorf("invalid CPU sample frequency %d", p.config.Freq)
-	}
-
-	return window.ScaleValue(value, 1000000000/int64(p.config.Freq))
 }
