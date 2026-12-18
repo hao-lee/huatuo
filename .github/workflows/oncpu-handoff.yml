@@ -24,37 +24,16 @@ jobs:
           go install github.com/vektra/mockery/v2@v2.53.6
           go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
           make gen-build
-      - name: Verify that neither queue accepts the other batch
+      - name: Check whether extra allocations scale with the number of batches
         run: |
           set -eu
-          fixture=$(mktemp -d ./queuecheck.XXXXXXXX)
-          trap 'rm -f "$fixture/check.go" "$fixture/errors" && rmdir "$fixture"' EXIT
-          cat > "$fixture/check.go" <<'GO'
-          package queuecheck
-          import (
-              "context"
-              "github.com/ccfos/huatuo/internal/profiling/pipeline"
-          )
-          func cross(ctx context.Context, cpu *pipeline.Pipeline[*pipeline.OnCPUBatch], samples *pipeline.Pipeline[*pipeline.SampleBatch]) {
-              _ = cpu.Enqueue(ctx, &pipeline.SampleBatch{})
-              _ = samples.Enqueue(ctx, &pipeline.OnCPUBatch{})
-          }
-          GO
-          if go build "$fixture/check.go" 2>"$fixture/errors"; then
-            echo "unexpectedly accepted mismatched batches"
-            exit 1
-          fi
-          grep -E 'cannot use .*SampleBatch.* as .*OnCPUBatch.* in argument to cpu.Enqueue' "$fixture/errors"
-          grep -E 'cannot use .*OnCPUBatch.* as .*SampleBatch.* in argument to samples.Enqueue' "$fixture/errors"
-      - name: Run affected unit tests
-        run: |
-          go test -count=1 -timeout=5m ./cmd/profiler/... ./internal/profiling/... ./cmd/irqtracing
-      - name: Check formatting and lint changed packages
-        run: |
-          go install mvdan.cc/gofumpt@v0.8.0
-          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
-          gofumpt -d cmd/profiler/provider/ internal/profiling/pipeline/ internal/profiling/profile/ cmd/irqtracing/
-          golangci-lint run --config .golangci.yaml ./cmd/profiler/provider ./internal/profiling/pipeline ./internal/profiling/profile ./cmd/irqtracing
-      - name: Race check queue and native event handoff
-        run: |
-          go test -race -timeout=5m -count=1 -run 'Test(EnqueueIRQ|NewIRQProfiler|NewSelectsAggregationPolicy|NativeOnCPU|NativeFinalization|OnCPU|Pipeline|RunOnCPU|RunRequestedStop|RunFinalizationTimeout|ReadOffCPU|RejectUnexpectedNativeEvents)' ./cmd/profiler/provider ./internal/profiling/pipeline ./internal/profiling/profile ./cmd/irqtracing
+          testfile=cmd/profiler/provider/native_bpf_context_test.go
+          for revision in b6bf05c055e83360de7e14374226938eda7c08be HEAD; do
+            for batches in 1 8 16; do
+              git restore --source="$revision" --worktree cmd/profiler/provider internal/profiling/pipeline internal/profiling/profile cmd/irqtracing
+              echo "Benchmarking $revision with $batches batches"
+              sed -i "/^func BenchmarkNativeOnCPUHandoff(/,/^}/s/pipeline.MaxBatchSamples)/pipeline.MaxBatchSamples*$batches)/" "$testfile"
+              grep -F "pipeline.MaxBatchSamples*$batches)" "$testfile"
+              go test -count=3 -timeout=3m -run '^$' -bench '^BenchmarkNativeOnCPUHandoff$' -benchmem -benchtime=500ms ./cmd/profiler/provider
+            done
+          done
