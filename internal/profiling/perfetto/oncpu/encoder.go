@@ -223,17 +223,17 @@ func (d *dictionary) stack(h *pipeline.OnCPUHit) (uint64, error) {
 			kind = pb.KernelFrame
 		}
 		for i := range frames {
-			f := &frames[i]
-			k := frameKey{frame: *f, kind: kind}
-			id := d.frames[k]
+			key := frameKey{frame: frames[i], kind: kind}
+			id := d.frames[key]
 			if id == 0 {
+				f := &key.frame
 				if f.Line < 0 || f.Line > math.MaxUint32 {
 					return 0, fmt.Errorf("frame line %d is outside Perfetto range", f.Line)
 				}
 				id = uint64(len(d.data.Frames) + 1)
-				d.frames[k] = id
+				d.frames[key] = id
 				d.data.FunctionNames = append(d.data.FunctionNames, &pb.InternedString{Iid: id, Str: []byte(f.Name)})
-				frame := &pb.Frame{Iid: id, FunctionNameId: id, Kind: kind, LineNumber: uint32(f.Line)}
+				frame := &pb.Frame{Iid: id, FunctionNameId: id, Kind: key.kind, LineNumber: uint32(f.Line)}
 				if f.File != "" {
 					frame.SourcePathIid = uint64(len(d.data.SourcePaths) + 1)
 					d.data.SourcePaths = append(d.data.SourcePaths, &pb.InternedString{Iid: frame.SourcePathIid, Str: []byte(f.File)})

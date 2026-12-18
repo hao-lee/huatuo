@@ -1485,6 +1485,7 @@ func TestNativeOnCPUPerfettoBatches(t *testing.T) {
 	batch.Hits = []pipeline.OnCPUHit{h, h, h, h}
 	batch.Hits[1].Comm = "send"
 	batch.Hits[1].Count = 1
+	batch.Hits[1].KernelFrames = []types.ProfileFrame{frame}
 	batch.Hits[2].UserFrames = nil
 	batch.Hits[3].UserFrames = []types.ProfileFrame{{Name: "[stack unavailable]"}}
 	if err := e.WriteBatch(batch); err != nil {
