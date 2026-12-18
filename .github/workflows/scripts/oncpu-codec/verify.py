@@ -4,11 +4,11 @@ from pathlib import Path
 from perfetto.protos.perfetto.trace import perfetto_trace_pb2 as p
 sql = """
 WITH RECURSIVE paths(id, path) AS (
-    SELECT c.id, f.type || ':' || f.name
+    SELECT c.id, COALESCE(f.type, 'unknown') || ':' || f.name
     FROM stack_profile_callsite c JOIN stack_profile_frame f ON f.id=c.frame_id
     WHERE c.parent_id IS NULL
     UNION ALL
-    SELECT c.id, parent.path || ' > ' || f.type || ':' || f.name
+    SELECT c.id, parent.path || ' > ' || COALESCE(f.type, 'unknown') || ':' || f.name
     FROM paths parent JOIN stack_profile_callsite c ON c.parent_id=parent.id
     JOIN stack_profile_frame f ON f.id=c.frame_id
 )
@@ -40,7 +40,7 @@ for name in ('phases','syscalls','missing'):
   return list(csv.reader(io.StringIO(result)))[1:]
  got=query(sql)
  if name=='missing':
-  assert len(got)==1 and '[stack unavailable]' in got[0][4] and got[0][5:7]==['10101010','1'],got
+  assert len(got)==1 and got[0][4]=='unknown:[stack unavailable]' and got[0][5:7]==['10101010','1'],got
  else:
   obj=json.loads(Path(name+'.json').read_bytes())
   def frame(idx):
