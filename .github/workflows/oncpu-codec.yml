@@ -1,0 +1,28 @@
+name: OnCPU codec checks
+on:
+  push:
+    branches: [profiler-oncpu-codec-ci]
+permissions:
+  contents: read
+jobs:
+  bindings:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+      - name: Generate wire bindings
+        working-directory: internal/profiling/perfetto/internal/tracepb
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y protobuf-compiler
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.10
+          protoc --go_out=. --go_opt=paths=source_relative trace.proto
+          if test -e trace.gen.go; then cmp trace.pb.go trace.gen.go; fi
+          mv trace.pb.go trace.gen.go
+          go test .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: trace-bindings
+          path: internal/profiling/perfetto/internal/tracepb/trace.gen.go
