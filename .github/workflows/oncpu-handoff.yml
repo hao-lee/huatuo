@@ -1,0 +1,39 @@
+name: OnCPU handoff checks
+on:
+  push:
+    branches: [profiler-oncpu-handoff-ci]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate sources
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+      - name: Compare end-to-end batch costs
+        env:
+          BASELINE: 6d01ed2deeaba6d5d80dafebba9aeba32208912d
+        run: |
+          set -eu
+          for revision in "$BASELINE" HEAD; do
+            echo "Benchmarking $revision"
+            git restore --source="$revision" --worktree cmd/profiler/provider internal/profiling/pipeline
+            go test -count=5 -run '^TestNativeOnCPUWindow$' -bench '^BenchmarkNativeOnCPUHandoff$' -benchmem ./cmd/profiler/provider
+          done
+      - name: Run affected unit tests
+        run: |
+          go test -count=1 -timeout=5m ./cmd/profiler/... ./internal/profiling/... ./cmd/irqtracing
