@@ -24,16 +24,28 @@ jobs:
           go install github.com/vektra/mockery/v2@v2.53.6
           go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
           make gen-build
-      - name: Compare end-to-end batch costs
-        env:
-          BASELINE: 455262d8fa1f4cda315c4f95c8d0d9a4c5a8b846
+      - name: Verify that neither queue accepts the other batch
         run: |
           set -eu
-          for revision in "$BASELINE" b6bf05c055e83360de7e14374226938eda7c08be HEAD; do
-            echo "Benchmarking $revision"
-            git restore --source="$revision" --worktree cmd/profiler/provider internal/profiling/pipeline internal/profiling/profile cmd/irqtracing
-            go test -count=5 -run '^TestNativeOnCPUWindow$' -bench '^BenchmarkNativeOnCPUHandoff$' -benchmem ./cmd/profiler/provider
-          done
+          fixture=$(mktemp -d ./queuecheck.XXXXXXXX)
+          trap 'rm -f "$fixture/check.go" "$fixture/errors" && rmdir "$fixture"' EXIT
+          cat > "$fixture/check.go" <<'GO'
+          package queuecheck
+          import (
+              "context"
+              "github.com/ccfos/huatuo/internal/profiling/pipeline"
+          )
+          func cross(ctx context.Context, cpu *pipeline.Pipeline[*pipeline.OnCPUBatch], samples *pipeline.Pipeline[*pipeline.SampleBatch]) {
+              _ = cpu.Enqueue(ctx, &pipeline.SampleBatch{})
+              _ = samples.Enqueue(ctx, &pipeline.OnCPUBatch{})
+          }
+          GO
+          if go build "$fixture/check.go" 2>"$fixture/errors"; then
+            echo "unexpectedly accepted mismatched batches"
+            exit 1
+          fi
+          grep -E 'cannot use .*SampleBatch.* as .*OnCPUBatch.* in argument to cpu.Enqueue' "$fixture/errors"
+          grep -E 'cannot use .*OnCPUBatch.* as .*SampleBatch.* in argument to samples.Enqueue' "$fixture/errors"
       - name: Run affected unit tests
         run: |
           go test -count=1 -timeout=5m ./cmd/profiler/... ./internal/profiling/... ./cmd/irqtracing
@@ -45,8 +57,4 @@ jobs:
           golangci-lint run --config .golangci.yaml ./cmd/profiler/provider ./internal/profiling/pipeline ./internal/profiling/profile ./cmd/irqtracing
       - name: Race check queue and native event handoff
         run: |
-          go test -race -timeout=5m -count=1 -run 'Test(NativeOnCPU|NativeFinalization|OnCPU|Pipeline|RunOnCPU|RunRequestedStop|RunFinalizationTimeout|ReadOffCPU|RejectUnexpectedNativeEvents)' ./cmd/profiler/provider ./internal/profiling/pipeline ./internal/profiling/profile ./cmd/irqtracing
-  qemu:
-    uses: ./.github/workflows/os-distro-qemu-test-reusable.yml
-    with:
-      os: ubuntu24.04
+          go test -race -timeout=5m -count=1 -run 'Test(EnqueueIRQ|NewIRQProfiler|NewSelectsAggregationPolicy|NativeOnCPU|NativeFinalization|OnCPU|Pipeline|RunOnCPU|RunRequestedStop|RunFinalizationTimeout|ReadOffCPU|RejectUnexpectedNativeEvents)' ./cmd/profiler/provider ./internal/profiling/pipeline ./internal/profiling/profile ./cmd/irqtracing

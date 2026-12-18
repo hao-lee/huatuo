@@ -1187,6 +1187,29 @@ func TestNativeOnCPUWindow(t *testing.T) {
 	}
 }
 
+func TestNativeOnCPUWindowGroupsByCPU(t *testing.T) {
+	first, second, third := onCPUEvent(100, 17), onCPUEvent(120, 18), onCPUEvent(140, 17)
+	second.CPU, third.CPU = 7, 7
+	w := nativeOnCPUWindow(t, []any{first, second, third}, 50, 0)
+	got := &w.Aggregated
+	if len(got.Samples) != 2 {
+		t.Fatalf("expected a row per CPU, got %v", got.Samples)
+	}
+	want := map[string]int64{"0": 20_000_000, "7": 40_000_000}
+	for i := range got.Samples {
+		sample := &got.Samples[i]
+		labels := window.Labels(got, sample)
+		if len(labels) != 3 || labels[1].Name != types.ProfileLabelCPU {
+			t.Fatalf("missing CPU label: %v", labels)
+		}
+		cpu := labels[1].StringValue
+		if weight, ok := want[cpu]; !ok || sample.Value != weight {
+			t.Fatalf("unexpected CPU %q weight %d, remaining expectations %v", cpu, sample.Value, want)
+		}
+		delete(want, cpu)
+	}
+}
+
 func BenchmarkNativeOnCPUHandoff(b *testing.B) {
 	events := make([]any, pipeline.MaxBatchSamples)
 	for i := range events {
