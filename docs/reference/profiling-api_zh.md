@@ -314,6 +314,37 @@ curl -sS \
 - 明细上限为 64 MiB 和 100 万次命中，超过任一上限返回 413。
   每个服务实例同时最多加载并校验两份明细，繁忙时返回 503，读取和解码共用 30 秒超时。
 
+### 按实际命中时间查询火焰图
+
+`GET /v1/profiling/:request_id/results/recording/flamegraph` 使用上述任务权限和
+明细读取上限。成功时返回 `application/proto` 编码的 Pyroscope
+`querier.v1.SelectMergeStacktracesResponse`。此入口只查该任务已发布的明细，
+不查询汇总，也不会改变管理员火焰图接口。调用方无需先下载录制文件。
+
+| 参数 | 约定 |
+| --- | --- |
+| `time_basis` | 必填。`elapsed_ns` 表示从本次采集起点经过的单调时间，单位为纳秒。`unix_ms` 表示 Unix 时间，单位为毫秒 |
+| `start`、`end` | 必填。使用上面选择的同一种单位，要求 `0 <= start < end`。包含起点，不含终点 |
+| `max_nodes` | 可选。沿用 Pyroscope 的节点裁剪规则，省略或传 0 时不裁剪 |
+
+例如，查询从采集开始算起的第 120 到 140 毫秒。
+
+```http
+GET /v1/profiling/{request_id}/results/recording/flamegraph?time_basis=elapsed_ns&start=120000000&end=140000000
+```
+
+恰好位于第 140 毫秒的命中只计入下一段。部分重叠时只计算已采集的命中。
+权重为采样估计的 CPU 纳秒数。即使把选区缩小到 1 纳秒，命中仍保留完整权重，
+不能据此推断函数持续时间。无可解析栈帧的命中显示为 `[stack unavailable]`。
+覆盖内无命中返回总权重为零的图，整份记录的丢样数不能分摊给选区。
+
+- 选区与采集范围完全不相交时返回 `400 selection_outside_recording`。
+- Unix 时间查询要求首尾有时钟快照，且全部读数允许一个共同的时钟偏移。
+  缺少依据、时钟回拨、偏移不一致或边界归属不确定时返回
+  `409 recording_clock_uncertain`，仍可用 `elapsed_ns`。
+- 服务端每次读取并校验整份记录，读取、解码和选区计算共用 30 秒超时和并发名额。
+  缩小选区不能绕过明细读取上限。
+
 ## 停止任务
 
 停止是异步意图，`pending`、`running` 或已经处于 `stopping` 的 Job 均可接收：

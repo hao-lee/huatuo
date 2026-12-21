@@ -347,7 +347,7 @@ FineGrainedRecordingIndex = %q
 	}
 }
 
-func encode(t *testing.T, taskID string, count int) []byte {
+func encode(t *testing.T, taskID string, count int, clocks ...perfetto.ClockSnapshot) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	enc, err := oncpu.NewEncoder(&buf, 100)
@@ -376,7 +376,10 @@ func encode(t *testing.T, taskID string, count int) []byte {
 			t.Fatal(err)
 		}
 	}
-	if err := enc.Finish(&perfetto.Metadata{TaskID: taskID, HostID: "node", BootID: "boot", StartNS: 0, EndNS: uint64(120+10*count) * 1_000_000}); err != nil {
+	if err := enc.Finish(&perfetto.Metadata{
+		TaskID: taskID, HostID: "node", BootID: "boot",
+		EndNS: uint64(120+10*count) * 1_000_000, Clocks: clocks,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
