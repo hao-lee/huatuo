@@ -212,7 +212,12 @@ func ValidateSeriesStep(stepSeconds float64) error {
 
 // SelectOnCPUSeries sums sampled CPU nanoseconds in occupied display buckets.
 // A drag always selects the underlying hits again, independently of this step.
-func SelectOnCPUSeries(ctx context.Context, recording *perfetto.Recording, selection OnCPUSelection, stepSeconds float64) (*querierv1.SelectSeriesResponse, error) {
+func SelectOnCPUSeries(
+	ctx context.Context,
+	recording *perfetto.Recording,
+	selection OnCPUSelection,
+	stepSeconds float64,
+) (*querierv1.SelectSeriesResponse, error) {
 	if selection.TimeBasis != "unix_ms" {
 		return nil, fmt.Errorf("%w: require Unix milliseconds for series", ErrInvalidQuery)
 	}

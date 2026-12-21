@@ -94,7 +94,13 @@ func (s *Service) RecordingFlameGraph(
 }
 
 // RecordingSeries selects the same hits as the flame graph for Grafana's time axis.
-func (s *Service) RecordingSeries(ctx context.Context, principal auth.Principal, requestID string, selection profilequery.OnCPUSelection, step float64) (*querierv1.SelectSeriesResponse, error) {
+func (s *Service) RecordingSeries(
+	ctx context.Context,
+	principal auth.Principal,
+	requestID string,
+	selection profilequery.OnCPUSelection,
+	step float64,
+) (*querierv1.SelectSeriesResponse, error) {
 	if err := selection.Validate(); err != nil {
 		return nil, err
 	}
@@ -170,7 +176,8 @@ func (s *Service) withPublishedRecording(
 		return normalizeResultStoreError(ctx, currentJob.ID, errors.New("recording task ID mismatch"))
 	}
 	err = consume(readCtx, data, recording)
-	if err == nil || errors.Is(err, profilequery.ErrOutsideRecording) || errors.Is(err, profilequery.ErrClockUncertain) || errors.Is(err, profilequery.ErrInvalidQuery) {
+	if err == nil || errors.Is(err, profilequery.ErrOutsideRecording) ||
+		errors.Is(err, profilequery.ErrClockUncertain) || errors.Is(err, profilequery.ErrInvalidQuery) {
 		return err
 	}
 	return normalizeResultStoreError(ctx, requestID, err)

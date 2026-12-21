@@ -3203,7 +3203,8 @@ func TestSelectOnCPUSeries(t *testing.T) {
 		t.Fatal(err)
 	}
 	points := result.Series[0].Points
-	if len(points) != 2 || points[0].Timestamp != selection.Start || points[0].Value != 3e6 || points[1].Timestamp != selection.Start+10 || points[1].Value != 1e6 {
+	if len(points) != 2 || points[0].Timestamp != selection.Start || points[0].Value != 3e6 ||
+		points[1].Timestamp != selection.Start+10 || points[1].Value != 1e6 {
 		t.Fatalf("unexpected buckets: %v", points)
 	}
 	graph, err := SelectOnCPU(t.Context(), recording, selection)

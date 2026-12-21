@@ -509,6 +509,6 @@ Example request fields; encode as Protobuf before sending:
 
 Responses contain a `names` list, such as `{"names":["1234","5678"]}`. Sample-label results are sorted and deduplicated; unknown sample labels return an empty list. Without `matchers`, `LabelNames` returns the document-label list; with conditions, it returns that list plus observed sample labels. More than 1000 sample-label names or values for one sample label returns an error. Document-label queries return at most 100 values and reject sample filters. `scope` always returns `host` and `container`; unknown labels beginning with `__` are rejected.
 
-`result_url` includes the stored windows' Region and actual profile type. Results without windows do not provide a dashboard link.
+`result_url` includes the stored windows' Region and actual profile type. Results without windows omit this summary link. The independent recording link uses the job identity and time range.
 
 For Grafana label-filter controls, see [View the Flame Graph](/docs/best-practice/continuous-profiling_en.md#5-view-the-flame-graph).

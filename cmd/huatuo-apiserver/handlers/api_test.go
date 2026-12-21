@@ -288,7 +288,11 @@ func TestRecordingJobID(t *testing.T) {
 	if got, err := recordingJobID(profiling.ProfileTypeCpuSample, exact); err != nil || got != id {
 		t.Fatalf("job ID = %q, %v", got, err)
 	}
-	for _, sel := range []string{"", "{}", "{id=\"job-1\"}", strings.ToUpper(exact), strings.Replace(exact, "=", "=~", 1), strings.Replace(exact, "}", ",cpu=\"1\"}", 1)} {
+	for _, sel := range []string{
+		"", "{}", "{id=\"job-1\"}", strings.ToUpper(exact),
+		strings.Replace(exact, "=", "=~", 1),
+		strings.Replace(exact, "}", ",cpu=\"1\"}", 1),
+	} {
 		if _, err := recordingJobID(profiling.ProfileTypeCpuSample, sel); err == nil {
 			t.Errorf("accepted selector %q", sel)
 		}

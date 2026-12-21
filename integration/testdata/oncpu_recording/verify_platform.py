@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 # Copyright 2026 The HuaTuo Authors.
 # SPDX-License-Identifier: Apache-2.0
-"""Real platform and Grafana acceptance test. Run only in an isolated CI VM."""
+"""Real platform and Grafana acceptance test. Run only in an isolated CI VM.
+
+Run as root at the repository root with the built Agent, apiserver and profiler
+in _output/bin, BPF objects in _output/bpf, Docker, local Chrome, Playwright and
+protobuf. Requires an isolated Elasticsearch on 127.0.0.1:19200 and free ports
+12740, 19704 and 13000. Optionally set HUATUO_BROWSER_EVIDENCE for screenshots.
+"""
 
 import json
 import os
@@ -257,6 +263,7 @@ def verify_browser(page, item, foreign):
         return start, end, total, points[0]
 
     start, end, total, stamps = inspect(lambda: page.goto(item['recording_url']), 'full')
+
     def drag(left, right):
         plot = page.locator('.u-over').first.bounding_box()
         y = plot['y'] + plot['height'] / 2
@@ -296,7 +303,7 @@ def run(work):
     configure(work)
     with process(BINS / 'huatuo-apiserver', '--config-dir', work):
         wait_ready(API, 'owner')
-        print("apiserver ready", flush=True)
+        print('apiserver ready', flush=True)
         with process(BINS / 'huatuo-bamai', '--config-dir', work, '--disable-kubelet', '--region', 'test',
                      '--tools-bin-dir', BINS, '--bpf-dir', BINS.parent / 'bpf', cwd=BINS.parent), process('yes'):
             wait_ready('http://127.0.0.1:19704/readyz', status=204)

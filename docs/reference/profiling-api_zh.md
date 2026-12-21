@@ -502,6 +502,6 @@ blocked/runqueue 各阶段均保留该值，即使唤醒或恢复运行时已迁
 样本标签名称或单标签取值超过 1000 个时报错；文档标签值最多返回 100 个，
 不接受样本过滤条件。`scope` 固定返回 `host`、`container`；未知的 `__` 前缀标签会被拒绝。
 
-`result_url` 包含从已存储窗口取得的 Region 和实际指标；没有窗口的结果不返回该链接。
+`result_url` 包含从已存储窗口取得的 Region 和实际指标；没有窗口的结果不返回该汇总链接。独立的录制入口使用任务 ID 和时间范围。
 
 Grafana 标签过滤的操作说明见[查看火焰图](/docs/best-practice/continuous-profiling_zh.md#5-查看火焰图)。

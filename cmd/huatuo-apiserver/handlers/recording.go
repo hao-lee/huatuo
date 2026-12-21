@@ -34,7 +34,8 @@ import (
 // A recording query must name one job. Never silently drop other filters.
 func recordingJobID(profileType, selector string) (string, error) {
 	matchers, err := parser.ParseMetricSelector(selector)
-	if profileType != profiling.ProfileTypeCpuSample || err != nil || len(matchers) != 1 || matchers[0].Name != "id" || matchers[0].Type != labels.MatchEqual {
+	if profileType != profiling.ProfileTypeCpuSample || err != nil || len(matchers) != 1 ||
+		matchers[0].Name != "id" || matchers[0].Type != labels.MatchEqual {
 		return "", response.ErrInvalidRequest.WithMessage("require native CPU samples and one exact id matcher")
 	}
 	value := matchers[0].Value
@@ -46,7 +47,10 @@ func recordingJobID(profileType, selector string) (string, error) {
 }
 
 // SelectRecordingStacktraces handles the built-in Grafana Pyroscope profile query.
-func (h *APIHandler) SelectRecordingStacktraces(ctx context.Context, request serverapi.SelectRecordingStacktracesRequestObject) (serverapi.SelectRecordingStacktracesResponseObject, error) {
+func (h *APIHandler) SelectRecordingStacktraces(
+	ctx context.Context,
+	request serverapi.SelectRecordingStacktracesRequestObject,
+) (serverapi.SelectRecordingStacktracesResponseObject, error) {
 	var req querierv1.SelectMergeStacktracesRequest
 	if err := readProtobufRequest(request.Body, &req); err != nil {
 		return nil, err
@@ -66,11 +70,16 @@ func (h *APIHandler) SelectRecordingStacktraces(ctx context.Context, request ser
 	if err != nil {
 		return nil, fmt.Errorf("encode recording flame graph: %w", err)
 	}
-	return serverapi.SelectRecordingStacktraces200ApplicationProtoResponse{ProtobufResponseApplicationProtoResponse: protobufResponse(data)}, nil
+	return serverapi.SelectRecordingStacktraces200ApplicationProtoResponse{
+		ProtobufResponseApplicationProtoResponse: protobufResponse(data),
+	}, nil
 }
 
 // SelectRecordingSeries supplies the time series used to select a shorter interval.
-func (h *APIHandler) SelectRecordingSeries(ctx context.Context, request serverapi.SelectRecordingSeriesRequestObject) (serverapi.SelectRecordingSeriesResponseObject, error) {
+func (h *APIHandler) SelectRecordingSeries(
+	ctx context.Context,
+	request serverapi.SelectRecordingSeriesRequestObject,
+) (serverapi.SelectRecordingSeriesResponseObject, error) {
 	var req querierv1.SelectSeriesRequest
 	if err := readProtobufRequest(request.Body, &req); err != nil {
 		return nil, err
@@ -93,5 +102,7 @@ func (h *APIHandler) SelectRecordingSeries(ctx context.Context, request serverap
 	if err != nil {
 		return nil, fmt.Errorf("encode recording series: %w", err)
 	}
-	return serverapi.SelectRecordingSeries200ApplicationProtoResponse{ProtobufResponseApplicationProtoResponse: protobufResponse(data)}, nil
+	return serverapi.SelectRecordingSeries200ApplicationProtoResponse{
+		ProtobufResponseApplicationProtoResponse: protobufResponse(data),
+	}, nil
 }
