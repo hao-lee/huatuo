@@ -347,18 +347,52 @@ func (h *APIHandler) GetRawProfiles(
 	if err != nil {
 		return nil, serverAPIError(err)
 	}
-	items, err := rawProfiles(page.Items, maxRawProfileResponseBytes)
+	result, err := rawProfileResponse(page)
 	if err != nil {
 		return nil, serverAPIError(err)
 	}
-	return serverapi.GetRawProfiles200JSONResponse(serverapi.RawProfilePageResponse{
+	return serverapi.GetRawProfiles200JSONResponse(result), nil
+}
+
+// GetPublishedSummary returns one independently published summary page.
+func (h *APIHandler) GetPublishedSummary(ctx context.Context, request serverapi.GetPublishedSummaryRequestObject) (serverapi.GetPublishedSummaryResponseObject, error) {
+	limit, offset := profilinghandler.NormalizeRawProfilePage(request.Params.Limit, request.Params.Offset)
+	page, err := h.profiling.PublishedSummary(ctx, requestPrincipal(ctx), request.RequestID, limit, offset)
+	if err != nil {
+		return nil, serverAPIError(err)
+	}
+	result, err := rawProfileResponse(page)
+	if err != nil {
+		return nil, serverAPIError(err)
+	}
+	return serverapi.GetPublishedSummary200JSONResponse(result), nil
+}
+
+// GetPublishedRecording writes the original trace only after full validation.
+func (h *APIHandler) GetPublishedRecording(ctx context.Context, request serverapi.GetPublishedRecordingRequestObject) (serverapi.GetPublishedRecordingResponseObject, error) {
+	data, err := h.profiling.PublishedRecording(ctx, requestPrincipal(ctx), request.RequestID)
+	if err != nil {
+		return nil, serverAPIError(err)
+	}
+	return serverapi.GetPublishedRecording200ApplicationOctetStreamResponse{
+		Body:          bytes.NewReader(data),
+		ContentLength: int64(len(data)),
+	}, nil
+}
+
+func rawProfileResponse(page *profilinghandler.RawProfilePage) (serverapi.RawProfilePageResponse, error) {
+	items, err := rawProfiles(page.Items, maxRawProfileResponseBytes)
+	if err != nil {
+		return serverapi.RawProfilePageResponse{}, err
+	}
+	return serverapi.RawProfilePageResponse{
 		Data: serverapi.RawProfilePage{
 			Items:   items,
 			Limit:   page.Limit,
 			Offset:  page.Offset,
 			HasMore: page.HasMore,
 		},
-	}), nil
+	}, nil
 }
 
 // CreateTracingJob creates one independent Tracing Job.
@@ -716,6 +750,8 @@ func serverAPIError(err error) error {
 			serverapi.ErrorCodeResultUnavailable,
 			"Job state does not provide a complete Profiling result",
 		)
+	case errors.Is(err, profilinghandler.ErrRecordingTooLarge):
+		return response.NewAPIError(serverapi.ErrorCodeResultTooLarge, "Profiling recording exceeds the read limit")
 	case errors.Is(err, errRawProfileResponseTooLarge):
 		return response.NewAPIError(
 			serverapi.ErrorCodeResultTooLarge,

@@ -110,7 +110,7 @@ func TestValidateCreateInput(t *testing.T) {
 }
 
 func TestCreateRejectsInvalidDurationAtServiceBoundary(t *testing.T) {
-	service, err := NewService(&job.Manager{}, nil, Config{})
+	service, err := NewService(&job.Manager{}, nil, nil, Config{})
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -133,6 +133,7 @@ func TestCreateRejectsInvalidDurationAtServiceBoundary(t *testing.T) {
 func TestResultURLRequiresPublishedCompleteResult(t *testing.T) {
 	service, err := NewService(
 		&job.Manager{},
+		nil,
 		nil,
 		Config{DashboardBaseURL: "https://grafana.example/d"},
 	)
@@ -304,7 +305,7 @@ func TestNormalizePage(t *testing.T) {
 }
 
 func TestNewServiceRequiresJobManager(t *testing.T) {
-	_, err := NewService(nil, nil, Config{})
+	_, err := NewService(nil, nil, nil, Config{})
 	if err == nil || !strings.Contains(err.Error(), "job manager is required") {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -422,7 +423,7 @@ func TestResultURLHidesStorageFailures(t *testing.T) {
 						t.Error(err)
 					}
 				})
-				service, err := NewService(&job.Manager{}, store, Config{DashboardBaseURL: "https://profiles.example/d"})
+				service, err := NewService(&job.Manager{}, store, nil, Config{DashboardBaseURL: "https://profiles.example/d"})
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -69,6 +69,12 @@ type ServerInterface interface {
 	// (GET /v1/profiling/{request_id}/raw)
 	GetRawProfiles(c *gin.Context, requestID RequestID, params GetRawProfilesParams)
 
+	// (GET /v1/profiling/{request_id}/results/recording)
+	GetPublishedRecording(c *gin.Context, requestID RequestID)
+
+	// (GET /v1/profiling/{request_id}/results/summary)
+	GetPublishedSummary(c *gin.Context, requestID RequestID, params GetPublishedSummaryParams)
+
 	// (POST /v1/profiling/{request_id}/stop)
 	StopProfilingJob(c *gin.Context, requestID RequestID)
 
@@ -352,6 +358,79 @@ func (siw *ServerInterfaceWrapper) GetRawProfiles(c *gin.Context) {
 	siw.Handler.GetRawProfiles(c, requestID, params)
 }
 
+// GetPublishedRecording operation middleware
+func (siw *ServerInterfaceWrapper) GetPublishedRecording(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "request_id" -------------
+	var requestID RequestID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "request_id", c.Param("request_id"), &requestID, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter request_id: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	c.Set(string(BearerAuthScopes), []string{})
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.GetPublishedRecording(c, requestID)
+}
+
+// GetPublishedSummary operation middleware
+func (siw *ServerInterfaceWrapper) GetPublishedSummary(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "request_id" -------------
+	var requestID RequestID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "request_id", c.Param("request_id"), &requestID, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter request_id: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	c.Set(string(BearerAuthScopes), []string{})
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetPublishedSummaryParams
+
+	// ------------- Optional query parameter "limit" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "limit", c.Request.URL.Query(), &params.Limit, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter limit: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "offset" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "offset", c.Request.URL.Query(), &params.Offset, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter offset: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.GetPublishedSummary(c, requestID, params)
+}
+
 // StopProfilingJob operation middleware
 func (siw *ServerInterfaceWrapper) StopProfilingJob(c *gin.Context) {
 
@@ -539,6 +618,8 @@ func RegisterHandlersWithOptions(router gin.IRouter, si ServerInterface, options
 	router.POST(options.BaseURL+"/v1/profiling/flamegraph/querier.v1.QuerierService/SelectMergeStacktraces", wrapper.SelectMergeStacktraces)
 	router.GET(options.BaseURL+"/v1/profiling/:request_id", wrapper.GetProfilingJob)
 	router.GET(options.BaseURL+"/v1/profiling/:request_id/raw", wrapper.GetRawProfiles)
+	router.GET(options.BaseURL+"/v1/profiling/:request_id/results/recording", wrapper.GetPublishedRecording)
+	router.GET(options.BaseURL+"/v1/profiling/:request_id/results/summary", wrapper.GetPublishedSummary)
 	router.POST(options.BaseURL+"/v1/profiling/:request_id/stop", wrapper.StopProfilingJob)
 	router.GET(options.BaseURL+"/v1/tracing", wrapper.ListTracingJobs)
 	router.POST(options.BaseURL+"/v1/tracing", wrapper.CreateTracingJob)
@@ -1668,6 +1749,283 @@ func (response GetRawProfiles503JSONResponse) VisitGetRawProfilesResponse(w http
 	return err
 }
 
+type GetPublishedRecordingRequestObject struct {
+	RequestID RequestID `json:"request_id"`
+}
+
+type GetPublishedRecordingResponseObject interface {
+	VisitGetPublishedRecordingResponse(w http.ResponseWriter) error
+}
+
+type GetPublishedRecording200ApplicationOctetStreamResponse struct {
+	Body          io.Reader
+	ContentLength int64
+}
+
+func (response GetPublishedRecording200ApplicationOctetStreamResponse) VisitGetPublishedRecordingResponse(w http.ResponseWriter) error {
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	if response.ContentLength != 0 {
+		w.Header().Set("Content-Length", fmt.Sprint(response.ContentLength))
+	}
+	w.WriteHeader(200)
+
+	if closer, ok := response.Body.(io.ReadCloser); ok {
+		defer closer.Close()
+	}
+	_, err := io.Copy(w, response.Body)
+	return err
+}
+
+type GetPublishedRecording400JSONResponse struct{ BadRequestJSONResponse }
+
+func (response GetPublishedRecording400JSONResponse) VisitGetPublishedRecordingResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedRecording401JSONResponse struct{ UnauthenticatedJSONResponse }
+
+func (response GetPublishedRecording401JSONResponse) VisitGetPublishedRecordingResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("WWW-Authenticate", fmt.Sprint(response.Headers.WWWAuthenticate))
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedRecording403JSONResponse struct{ PermissionDeniedJSONResponse }
+
+func (response GetPublishedRecording403JSONResponse) VisitGetPublishedRecordingResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedRecording404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response GetPublishedRecording404JSONResponse) VisitGetPublishedRecordingResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedRecording409JSONResponse struct{ ConflictJSONResponse }
+
+func (response GetPublishedRecording409JSONResponse) VisitGetPublishedRecordingResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedRecording413JSONResponse struct{ RequestTooLargeJSONResponse }
+
+func (response GetPublishedRecording413JSONResponse) VisitGetPublishedRecordingResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(413)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedRecording500JSONResponse struct{ InternalErrorJSONResponse }
+
+func (response GetPublishedRecording500JSONResponse) VisitGetPublishedRecordingResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedRecording503JSONResponse struct{ ServiceUnavailableJSONResponse }
+
+func (response GetPublishedRecording503JSONResponse) VisitGetPublishedRecordingResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedSummaryRequestObject struct {
+	RequestID RequestID `json:"request_id"`
+	Params    GetPublishedSummaryParams
+}
+
+type GetPublishedSummaryResponseObject interface {
+	VisitGetPublishedSummaryResponse(w http.ResponseWriter) error
+}
+
+type GetPublishedSummary200JSONResponse RawProfilePageResponse
+
+func (response GetPublishedSummary200JSONResponse) VisitGetPublishedSummaryResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedSummary400JSONResponse struct{ BadRequestJSONResponse }
+
+func (response GetPublishedSummary400JSONResponse) VisitGetPublishedSummaryResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedSummary401JSONResponse struct{ UnauthenticatedJSONResponse }
+
+func (response GetPublishedSummary401JSONResponse) VisitGetPublishedSummaryResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("WWW-Authenticate", fmt.Sprint(response.Headers.WWWAuthenticate))
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedSummary403JSONResponse struct{ PermissionDeniedJSONResponse }
+
+func (response GetPublishedSummary403JSONResponse) VisitGetPublishedSummaryResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedSummary404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response GetPublishedSummary404JSONResponse) VisitGetPublishedSummaryResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedSummary409JSONResponse struct{ ConflictJSONResponse }
+
+func (response GetPublishedSummary409JSONResponse) VisitGetPublishedSummaryResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedSummary413JSONResponse struct{ RequestTooLargeJSONResponse }
+
+func (response GetPublishedSummary413JSONResponse) VisitGetPublishedSummaryResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(413)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedSummary500JSONResponse struct{ InternalErrorJSONResponse }
+
+func (response GetPublishedSummary500JSONResponse) VisitGetPublishedSummaryResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetPublishedSummary503JSONResponse struct{ ServiceUnavailableJSONResponse }
+
+func (response GetPublishedSummary503JSONResponse) VisitGetPublishedSummaryResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type StopProfilingJobRequestObject struct {
 	RequestID RequestID `json:"request_id"`
 }
@@ -2260,6 +2618,12 @@ type StrictServerInterface interface {
 	// (GET /v1/profiling/{request_id}/raw)
 	GetRawProfiles(ctx context.Context, request GetRawProfilesRequestObject) (GetRawProfilesResponseObject, error)
 
+	// (GET /v1/profiling/{request_id}/results/recording)
+	GetPublishedRecording(ctx context.Context, request GetPublishedRecordingRequestObject) (GetPublishedRecordingResponseObject, error)
+
+	// (GET /v1/profiling/{request_id}/results/summary)
+	GetPublishedSummary(ctx context.Context, request GetPublishedSummaryRequestObject) (GetPublishedSummaryResponseObject, error)
+
 	// (POST /v1/profiling/{request_id}/stop)
 	StopProfilingJob(ctx context.Context, request StopProfilingJobRequestObject) (StopProfilingJobResponseObject, error)
 
@@ -2641,6 +3005,59 @@ func (sh *strictHandler) GetRawProfiles(ctx *gin.Context, requestID RequestID, p
 		sh.options.HandlerErrorFunc(ctx, err)
 	} else if validResponse, ok := response.(GetRawProfilesResponseObject); ok {
 		if err := validResponse.VisitGetRawProfilesResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetPublishedRecording operation middleware
+func (sh *strictHandler) GetPublishedRecording(ctx *gin.Context, requestID RequestID) {
+	var request GetPublishedRecordingRequestObject
+
+	request.RequestID = requestID
+
+	handler := func(ctx *gin.Context, request interface{}) (interface{}, error) {
+		return sh.ssi.GetPublishedRecording(ctx, request.(GetPublishedRecordingRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetPublishedRecording")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(GetPublishedRecordingResponseObject); ok {
+		if err := validResponse.VisitGetPublishedRecordingResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetPublishedSummary operation middleware
+func (sh *strictHandler) GetPublishedSummary(ctx *gin.Context, requestID RequestID, params GetPublishedSummaryParams) {
+	var request GetPublishedSummaryRequestObject
+
+	request.RequestID = requestID
+	request.Params = params
+
+	handler := func(ctx *gin.Context, request interface{}) (interface{}, error) {
+		return sh.ssi.GetPublishedSummary(ctx, request.(GetPublishedSummaryRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetPublishedSummary")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(GetPublishedSummaryResponseObject); ok {
+		if err := validResponse.VisitGetPublishedSummaryResponse(ctx.Writer); err != nil {
 			sh.options.ResponseErrorHandlerFunc(ctx, err)
 		}
 	} else if response != nil {
