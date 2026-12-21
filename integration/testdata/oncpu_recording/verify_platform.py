@@ -55,14 +55,14 @@ def api(path, *args, token='owner', **kwargs):
     return http(API + path, *args, token=token, **kwargs)
 
 
-def wait_ready(url, token=None):
+def wait_ready(url, token=None, status=200):
     for _ in range(80):
         try:
-            http(url, token=token)
+            http(url, token=token, status=status)
             return
         except (OSError, AssertionError):
             time.sleep(.25)
-    http(url, token=token)
+    http(url, token=token, status=status)
 
 
 @contextmanager
@@ -233,7 +233,7 @@ def verify_browser(page, item):
         return lambda r: ('/api/ds/query' in r.url and
                           r.request.post_data_json['queries'][0].get('queryType') == kind)
 
-    def inspect(action):
+    def inspect(action, view):
         with page.expect_response(query('profile')) as fg, page.expect_response(query('metrics')) as ts:
             action()
         params = fg.value.request.post_data_json
@@ -252,9 +252,11 @@ def verify_browser(page, item):
         page.get_by_text('OnCPU / ' + job_id, exact=True).first.wait_for()
         page.wait_for_timeout(700)
         print('Grafana', start, end, 'buckets', len(points[0]), 'CPU ns', total, flush=True)
+        if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
+            page.screenshot(path=Path(directory) / (view + '.png'))
         return start, end, total, points[0]
 
-    start, end, total, stamps = inspect(lambda: page.goto(item['recording_url']))
+    start, end, total, stamps = inspect(lambda: page.goto(item['recording_url']), 'full')
     plot = page.locator('.u-over').first.bounding_box()
 
     def drag():
@@ -267,7 +269,7 @@ def verify_browser(page, item):
         page.mouse.move(x(right), y, steps=10)
         page.mouse.up()
 
-    lo, hi, selected, _ = inspect(drag)
+    lo, hi, selected, _ = inspect(drag, 'selected')
     assert start < lo < hi < end and 0 < selected < total
     assert parse_qs(urlparse(page.url).query)['var-task_id'] == [job_id]
 
@@ -276,9 +278,12 @@ def run(work):
     configure(work)
     with process(BINS / 'huatuo-apiserver', '--config-dir', work):
         wait_ready(API, 'owner')
+        print("apiserver ready", flush=True)
         with process(BINS / 'huatuo-bamai', '--config-dir', work, '--disable-kubelet', '--region', 'test',
                      '--tools-bin-dir', BINS, '--bpf-dir', BINS.parent / 'bpf'), process('yes'):
-            wait_ready('http://127.0.0.1:19704/healthz', 'node')
+            wait_ready('http://127.0.0.1:19704/readyz', status=204)
+            api('', 'POST', dict(hostname='127.0.0.1', duration_seconds=5, scope='host',
+                                 type='cpu', language='c', mode='offcpu', with_recording=True), status=400)
             legacy = job(False)
             api('/' + legacy['request_id'] + '/raw')
             api('/' + legacy['request_id'] + '/results/recording', status=404)
