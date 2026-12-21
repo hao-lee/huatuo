@@ -199,6 +199,20 @@ func (*unimplementedStrictServer) GetProfilingJob(
 	return nil, errNotImplemented
 }
 
+func (*unimplementedStrictServer) GetPublishedSummary(
+	context.Context,
+	GetPublishedSummaryRequestObject,
+) (GetPublishedSummaryResponseObject, error) {
+	return nil, errNotImplemented
+}
+
+func (*unimplementedStrictServer) GetPublishedRecording(
+	context.Context,
+	GetPublishedRecordingRequestObject,
+) (GetPublishedRecordingResponseObject, error) {
+	return nil, errNotImplemented
+}
+
 func (*unimplementedStrictServer) GetRawProfiles(
 	context.Context,
 	GetRawProfilesRequestObject,

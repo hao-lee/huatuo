@@ -135,6 +135,8 @@ func TestServerAPIErrorMapsStableResultErrors(t *testing.T) {
 		{err: profilinghandler.ErrResultNotReady, wantCode: serverapi.ErrorCodeResultNotReady},
 		{err: profilinghandler.ErrResultNotFound, wantCode: serverapi.ErrorCodeResultNotFound},
 		{err: profilinghandler.ErrResultUnavailable, wantCode: serverapi.ErrorCodeResultUnavailable},
+		{err: profilinghandler.ErrRecordingTooLarge, wantCode: serverapi.ErrorCodeResultTooLarge},
+		{err: profilinghandler.ErrResultStoreUnavailable, wantCode: apiv1.ErrorCodeServiceUnavailable},
 		{err: errRawProfileResponseTooLarge, wantCode: serverapi.ErrorCodeResultTooLarge},
 		{err: job.ErrQuotaExceeded, wantCode: serverapi.ErrorCodeQuotaExceeded},
 		{err: job.ErrNotFound, wantCode: serverapi.ErrorCodeJobNotFound},

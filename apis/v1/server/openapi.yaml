@@ -192,6 +192,74 @@ paths:
           $ref: '#/components/responses/InternalError'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/profiling/{request_id}/results/summary:
+    parameters:
+      - $ref: '#/components/parameters/RequestID'
+    get:
+      operationId: getPublishedSummary
+      description: Read published windows for a dual-output native OnCPU job independently of its recording and terminal state.
+      tags: [profiling]
+      security:
+        - BearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/RawProfileLimit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Published summary windows.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RawProfilePageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/RequestTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/profiling/{request_id}/results/recording:
+    parameters:
+      - $ref: '#/components/parameters/RequestID'
+    get:
+      operationId: getPublishedRecording
+      description: Read the verified Perfetto trace for a dual-output native OnCPU job independently of its summary and terminal state.
+      tags: [profiling]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Native OnCPU Perfetto recording.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/RequestTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/profiling/flamegraph/metadata:
     get:
       operationId: getFlameGraphMetadata

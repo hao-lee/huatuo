@@ -470,6 +470,13 @@ type GetRawProfilesParams struct {
 	Offset *Offset          `form:"offset,omitempty" json:"offset,omitempty"`
 }
 
+// GetPublishedSummaryParams defines parameters for GetPublishedSummary.
+type GetPublishedSummaryParams struct {
+	// Limit Maximum raw profiles in this page. Must be positive; omission uses the default.
+	Limit  *RawProfileLimit `form:"limit,omitempty" json:"limit,omitempty"`
+	Offset *Offset          `form:"offset,omitempty" json:"offset,omitempty"`
+}
+
 // ListTracingJobsParams defines parameters for ListTracingJobs.
 type ListTracingJobsParams struct {
 	// Limit Maximum items in this page. Must be positive; omission uses the default.

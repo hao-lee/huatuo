@@ -23,6 +23,7 @@ import (
 
 // Spec contains stable profiling service parameters.
 type Spec struct {
+	WithRecording   bool     `json:"with_recording,omitempty"`
 	HostCPUList     string   `json:"host_cpu_list,omitempty"`
 	Type            Type     `json:"type"`
 	Language        Language `json:"language,omitempty"`
@@ -64,6 +65,9 @@ func (s *Spec) Validate() error {
 			s.Type,
 			s.Language,
 		)
+	}
+	if s.WithRecording && (s.Type != TypeCPU || s.Mode != ModeOnCPU || capability.implementation != ImplementationNative) {
+		return fmt.Errorf("with_recording requires native on-CPU profiling")
 	}
 	if s.BinaryMatchPath != "" && !capability.SupportsBinaryMatch {
 		return fmt.Errorf(

@@ -96,6 +96,8 @@ type RawProfilePage struct {
 type Service struct {
 	jobs             *job.Manager
 	profileStore     *profilingstore.Store
+	recordings       *profilingstore.RecordingStore
+	recordingReads   chan struct{}
 	dashboardBaseURL string
 }
 
@@ -103,6 +105,7 @@ type Service struct {
 func NewService(
 	jobs *job.Manager,
 	profileStore *profilingstore.Store,
+	recordings *profilingstore.RecordingStore,
 	config Config,
 ) (*Service, error) {
 	if jobs == nil {
@@ -112,6 +115,8 @@ func NewService(
 	return &Service{
 		jobs:             jobs,
 		profileStore:     profileStore,
+		recordings:       recordings,
+		recordingReads:   make(chan struct{}, maxRecordingReads),
 		dashboardBaseURL: config.DashboardBaseURL,
 	}, nil
 }
@@ -191,12 +196,8 @@ func (s *Service) RawProfiles(
 	limit int,
 	offset int,
 ) (*RawProfilePage, error) {
-	if limit <= 0 || limit > maxRawProfilePageSize || offset < 0 {
-		return nil, fmt.Errorf(
-			"%w: raw profile limit must be between 1 and %d and offset must be non-negative",
-			job.ErrInvalidQuery,
-			maxRawProfilePageSize,
-		)
+	if err := validateRawPage(limit, offset); err != nil {
+		return nil, err
 	}
 	currentJob, err := s.Get(ctx, principal, requestID)
 	if err != nil {
@@ -222,16 +223,52 @@ func (s *Service) RawProfiles(
 	if s.profileStore == nil {
 		return nil, ErrResultUnavailable
 	}
+	return s.readSummaryPage(ctx, currentJob, limit, offset)
+}
+
+func validateRawPage(limit, offset int) error {
+	if limit <= 0 || limit > maxRawProfilePageSize || offset < 0 {
+		return fmt.Errorf(
+			"%w: raw profile limit must be between 1 and %d and offset must be non-negative",
+			job.ErrInvalidQuery,
+			maxRawProfilePageSize,
+		)
+	}
+	return nil
+}
+
+// PublishedSummary checks only the summary publication of a dual-output Job.
+func (s *Service) PublishedSummary(
+	ctx context.Context,
+	principal auth.Principal,
+	requestID string,
+	limit, offset int,
+) (*RawProfilePage, error) {
+	if err := validateRawPage(limit, offset); err != nil {
+		return nil, err
+	}
+	currentJob, err := s.dualOutputJob(ctx, principal, requestID)
+	if err != nil {
+		return nil, err
+	}
+	if s.profileStore == nil {
+		return nil, ErrResultStoreUnavailable
+	}
+	return s.readSummaryPage(ctx, currentJob, limit, offset)
+}
+
+func (s *Service) readSummaryPage(
+	ctx context.Context,
+	currentJob *job.Job,
+	limit, offset int,
+) (*RawProfilePage, error) {
+	requestID := currentJob.ID
 	published, err := s.isPublished(ctx, requestID)
 	if err != nil {
 		return nil, err
 	}
 	if !published {
-		return nil, fmt.Errorf(
-			"%w: profiling result %q has no publication marker",
-			ErrResultNotFound,
-			requestID,
-		)
+		return nil, missingPublication(currentJob)
 	}
 
 	documents, err := s.profileStore.ListByTracerID(ctx, requestID, limit+1, offset)
