@@ -10,7 +10,7 @@ This reference covers profiling task requests, responses, and states. For a firs
 
 huatuo-apiserver creates, supervises, and stops profiling tasks through `/v1/profiling`. Each HTTP creation request is an independent execution. Profiling tasks are persisted as Jobs in huatuo-apiserver; the node keeps only in-memory operations and profiling tool processes.
 
-Task control does not depend on Elasticsearch. Raw-result queries and dashboard links require it. huatuo-bamai and huatuo-apiserver must use the same index.
+Task control does not depend on Elasticsearch. Raw-result queries and dashboard links require it. Configure matching index names on huatuo-bamai and huatuo-apiserver for each result type.
 
 ## Request Conventions
 
@@ -27,7 +27,7 @@ Every request must supply the configured Bearer token in `Authorization`:
 Authorization: Bearer REPLACE_WITH_RANDOM_HEX
 ```
 
-Non-admin users need permissions for `/v1/profiling` and `/v1/profiling/**`. Permissions may include an HTTP method prefix, such as `GET /v1/profiling/**`. Successful responses contain only `data`:
+Non-admin users need permissions for `/v1/profiling` and `/v1/profiling/**`. Permissions may include an HTTP method prefix, such as `GET /v1/profiling/**`. Successful JSON responses contain only `data`:
 
 ```json
 {
@@ -273,6 +273,31 @@ A durably published empty result succeeds with an empty `items` array. Explicit 
 
 Each flame graph request can query at most 100000 windows, 1000000 samples, and 10000000 labels, counted before sample filtering. If a limit is exceeded, narrow the time range or add document filters. Query failures return no partial results. Raw Profile page limits do not cap flame graph aggregation.
 
+### Independent dual-output reads
+
+These endpoints require a persisted native OnCPU Job that explicitly requested
+both outputs. The public task creation API does not yet request dual output.
+An uploaded file or UUID alone cannot grant access. The caller must have GET
+permission and own the Job, or be an administrator.
+
+| GET path | Successful response |
+| --- | --- |
+| `/v1/profiling/:request_id/results/summary` | Published windows from the main index with the same pagination and JSON format as `/raw` |
+| `/v1/profiling/:request_id/results/recording` | Original Perfetto bytes from the separate recording index as `application/octet-stream` |
+
+Each endpoint checks its own publication. Valid published results remain
+readable while the Job runs and after a stop, failure or unknown outcome.
+Stopping may shorten the actual capture. The existing `/raw` and `result_url`
+rules remain unchanged.
+
+- Missing publications return 409 for active Jobs and 404 for terminal Jobs.
+  Single-output Jobs and removed Jobs return 404.
+- Recording reads verify the blocks, length, SHA-256, encoding and embedded Job ID.
+  Validation failure, unavailable storage or a read timeout returns 503 without partial data.
+- Recordings exceeding 64 MiB or 1,000,000 hits return 413. Each service instance
+  allows two concurrent loads with validation and returns 503 when busy.
+  Reading and decoding share a 30-second timeout.
+
 ## Stop a Task
 
 Stopping is an asynchronous intent accepted for tasks in `pending`, `running`, or `stopping`:
@@ -284,7 +309,7 @@ curl -sS \
   "${API_BASE}/v1/profiling/${JOB_ID}/stop"
 ```
 
-Success returns `200 OK` with the current task snapshot. Terminal tasks return `409 Conflict`. Because results may be incomplete, `stopped` tasks do not support result queries.
+Success returns `200 OK` with the current task snapshot. Terminal tasks return `409 Conflict`. The `/raw` endpoint remains unavailable for `stopped` tasks. Published dual outputs remain accessible through their independent endpoints.
 
 ## Unified flame graph queries
 

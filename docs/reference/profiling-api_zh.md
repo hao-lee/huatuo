@@ -13,7 +13,7 @@ huatuo-apiserver 通过 `/v1/profiling` 创建、监督和停止 Profiling Job�
 Operation 和采集工具进程。
 
 Job 控制不依赖 Elasticsearch；查询原始结果和生成 Dashboard 链接时才要求配置
-Elasticsearch。Node 和 Apiserver 必须使用同一索引。
+Elasticsearch。Node 和 Apiserver 对每类结果都需配置相同的索引名。
 
 ## 请求约定
 
@@ -31,7 +31,7 @@ Authorization: Bearer REPLACE_WITH_RANDOM_HEX
 ```
 
 非管理员用户需要配置 `/v1/profiling` 和 `/v1/profiling/**` 权限。权限可带
-HTTP 方法前缀，例如 `GET /v1/profiling/**`。成功响应仅包含 `data`：
+HTTP 方法前缀，例如 `GET /v1/profiling/**`。JSON 成功响应仅包含 `data`：
 
 ```json
 {
@@ -293,6 +293,27 @@ curl -sS \
 10000000 个标签，按样本过滤前计数。超限需缩小时间范围或增加文档过滤条件；查询或
 合并失败不返回部分结果。原始 Profile 的分页上限不限制火焰图聚合数量。
 
+### 独立读取双输出结果
+
+以下两个入口仅适用于持久化 Job 明确请求双输出的原生 OnCPU 任务。
+当前公开的任务创建接口尚未下发双输出请求。手工上传的文件或任务 UUID
+无法代替 Job。访问需要相应的 GET 权限和任务所有权，管理员也可读取。
+
+| GET 路径 | 成功响应 |
+| --- | --- |
+| `/v1/profiling/:request_id/results/summary` | 主索引中已发布的汇总窗口，沿用 `/raw` 的分页参数和 JSON 格式 |
+| `/v1/profiling/:request_id/results/recording` | 独立索引中完整的 Perfetto 原文字节，类型为 `application/octet-stream` |
+
+每项仅查询自己的发布记录。任务仍在运行、已经停止、失败或结果未知时，
+均可读取已发布且校验通过的结果。停止可能缩短实际采集范围。
+原有 `/raw` 和 `result_url` 规则不变。
+
+- 缺少本项发布记录时，活动任务返回 409，终态任务返回 404。单输出任务和已清理的 Job 返回 404。
+- 读取明细时校验分块、长度、SHA-256、编码和内嵌任务 ID。
+  校验失败、存储不可用或读取超时返回 503，响应不包含部分明细。
+- 明细上限为 64 MiB 和 100 万次命中，超过任一上限返回 413。
+  每个服务实例同时最多加载并校验两份明细，繁忙时返回 503，读取和解码共用 30 秒超时。
+
 ## 停止任务
 
 停止是异步意图，`pending`、`running` 或已经处于 `stopping` 的 Job 均可接收：
@@ -304,8 +325,7 @@ curl -sS \
   "${API_BASE}/v1/profiling/${JOB_ID}/stop"
 ```
 
-成功返回 `200 OK` 和当前 Job 快照。终态 Job 返回 `409 Conflict`。由于结果可能
-不完整，`stopped` Job 不提供结果查询。
+成功返回 `200 OK` 和当前 Job 快照。终态 Job 返回 `409 Conflict`。`stopped` Job 的 `/raw` 仍不可用。双输出任务已发布的结果仍可通过各自的读取接口访问。
 
 ## 统一火焰图查询
 

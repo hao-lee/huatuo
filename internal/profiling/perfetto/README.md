@@ -97,6 +97,13 @@ and run it from the repository root with `HUATUO_TEST_AGENT` set to the
 absolute Agent binary path and `HUATUO_TEST_ES` set to the node URL.
 The test creates and removes its own indices on a node without authentication.
 
+The [result access test](../../../integration/testdata/oncpu_recording/access_test.go)
+seeds SQLite Jobs with controlled Node outcomes, sends synthetic results through
+the real Agent, then reads them via the authenticated Apiserver HTTP routes
+after the Agent exits. It blocks reads on each index separately and checks
+missing, malformed and mismatched recordings. See the
+[API reference](../../../docs/reference/profiling-api_en.md#independent-dual-output-reads)
+for access rules. The public creation API does not yet request dual output.
 
 Set `HUATUO_TEST_PROFILER` to the absolute profiler binary path to include
 live BPF captures. Install the corresponding BPF objects and provide the
