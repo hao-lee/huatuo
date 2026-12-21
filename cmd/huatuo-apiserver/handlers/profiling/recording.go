@@ -77,18 +77,22 @@ func (s *Service) RecordingFlameGraph(
 	requestID string,
 	selection profilequery.OnCPUSelection,
 ) (*querierv1.SelectMergeStacktracesResponse, error) {
+	if err := selection.Validate(); err != nil {
+		return nil, err
+	}
 	var result *querierv1.SelectMergeStacktracesResponse
-	err := s.withPublishedRecording(ctx, principal, requestID, func(readCtx context.Context, _ []byte, recording *perfetto.Recording) error {
+	selectHits := func(readCtx context.Context, _ []byte, recording *perfetto.Recording) error {
 		graph, err := profilequery.SelectOnCPU(readCtx, recording, selection)
-		if err != nil {
-			if errors.Is(err, profilequery.ErrInvalidQuery) || errors.Is(err, profilequery.ErrOutsideRecording) || errors.Is(err, profilequery.ErrClockUncertain) {
-				return err
-			}
+		switch {
+		case errors.Is(err, profilequery.ErrOutsideRecording), errors.Is(err, profilequery.ErrClockUncertain):
+			return err
+		case err != nil:
 			return normalizeResultStoreError(ctx, requestID, err)
 		}
 		result = graph
 		return nil
-	})
+	}
+	err := s.withPublishedRecording(ctx, principal, requestID, selectHits)
 	return result, err
 }
 

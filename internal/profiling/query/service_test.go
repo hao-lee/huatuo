@@ -3034,10 +3034,14 @@ func TestSelectOnCPUBoundaries(t *testing.T) {
 		})
 	}
 	for _, tc := range []struct{ from, to, hits int64 }{
-		{120_000_000, 140_000_000, 3}, {140_000_000, 160_000_000, 2},
-		{120_000_000, 160_000_000, 5}, {120_000_000, 161_000_000, 6},
-		{131_000_000, 131_000_001, 1}, {131_000_001, 139_999_999, 0},
-		{160_000_000, 160_000_001, 1}, {start, 161_000_000, 7},
+		{120_000_000, 140_000_000, 3},
+		{140_000_000, 160_000_000, 2},
+		{120_000_000, 160_000_000, 5},
+		{120_000_000, 161_000_000, 6},
+		{131_000_000, 131_000_001, 1},
+		{131_000_001, 139_999_999, 0},
+		{160_000_000, 160_000_001, 1},
+		{start, 161_000_000, 7},
 	} {
 		sel := OnCPUSelection{TimeBasis: "elapsed_ns", Start: tc.from - start, End: tc.to - start}
 		result, err := SelectOnCPU(t.Context(), r, sel)
@@ -3120,11 +3124,26 @@ func TestSelectOnCPUClock(t *testing.T) {
 			t.Fatalf("uncertain boundary %v: %v, %v", bounds, got, err)
 		}
 	}
+	// An exact intermediate reading resolves the same boundary without
+	// duplicating the hit. An incompatible one invalidates the alignment.
+	anchor := perfetto.ClockSnapshot{MonotonicNS: start + 10_000_000, RealtimeBeforeNS: wall + 10_000_000, RealtimeAfterNS: wall + 10_000_000}
+	r.Clocks = []perfetto.ClockSnapshot{a, anchor, b}
+	for _, tc := range []struct{ from, to, weight int64 }{
+		{10, 20, 0},
+		{20, 21, 10_000_000},
+	} {
+		q := OnCPUSelection{TimeBasis: "unix_ms", Start: wallMS + tc.from, End: wallMS + tc.to}
+		if got, err := SelectOnCPU(t.Context(), r, q); err != nil || got.Flamegraph.Total != tc.weight {
+			t.Fatalf("exact boundary %+v: %v, %v", tc, got, err)
+		}
+	}
+	anchor.RealtimeBeforeNS += 1000
+	anchor.RealtimeAfterNS += 1000
 	jump, backward := b, b
 	jump.RealtimeBeforeNS += 1_000_000
 	jump.RealtimeAfterNS += 1_000_000
 	backward.RealtimeAfterNS = backward.RealtimeBeforeNS - 1
-	for _, clocks := range [][]perfetto.ClockSnapshot{nil, {a}, {a, jump}, {a, backward}} {
+	for _, clocks := range [][]perfetto.ClockSnapshot{nil, {a}, {a, jump}, {a, backward}, {a, anchor, b}} {
 		r.Clocks = clocks
 		if got, err := SelectOnCPU(t.Context(), r, sel); !errors.Is(err, ErrClockUncertain) || got != nil {
 			t.Fatalf("unusable clocks %v: %v, %v", clocks, got, err)
@@ -3139,9 +3158,12 @@ func TestSelectOnCPUClock(t *testing.T) {
 func TestSelectOnCPUInvalidRanges(t *testing.T) {
 	r := &perfetto.Recording{Metadata: perfetto.Metadata{StartNS: 40, EndNS: 60}, FrequencyHz: 100}
 	for _, q := range []OnCPUSelection{
-		{TimeBasis: "elapsed_ns", Start: -1, End: 2}, {TimeBasis: "elapsed_ns", Start: 2, End: 2},
-		{TimeBasis: "elapsed_ns", Start: 2, End: 1}, {TimeBasis: "elapsed_ns", End: 1, MaxNodes: -1},
-		{TimeBasis: "unix_ms", End: math.MaxInt64}, {TimeBasis: "unknown", End: 1},
+		{TimeBasis: "elapsed_ns", Start: -1, End: 2},
+		{TimeBasis: "elapsed_ns", Start: 2, End: 2},
+		{TimeBasis: "elapsed_ns", Start: 2, End: 1},
+		{TimeBasis: "elapsed_ns", End: 1, MaxNodes: -1},
+		{TimeBasis: "unix_ms", End: math.MaxInt64},
+		{TimeBasis: "unknown", End: 1},
 	} {
 		if got, err := SelectOnCPU(t.Context(), r, q); !errors.Is(err, ErrInvalidQuery) || got != nil {
 			t.Fatalf("invalid selection %+v: %v, %v", q, got, err)

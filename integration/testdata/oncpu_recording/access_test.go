@@ -23,15 +23,22 @@ import (
 	"net"
 	"net/http"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	querierv1 "github.com/grafana/pyroscope/api/gen/proto/go/querier/v1"
+	"google.golang.org/protobuf/proto"
+
+	apiv1 "github.com/ccfos/huatuo/apis/v1"
 	nodeapi "github.com/ccfos/huatuo/apis/v1/node"
 	serverapi "github.com/ccfos/huatuo/apis/v1/server"
 	"github.com/ccfos/huatuo/client"
 	"github.com/ccfos/huatuo/cmd/huatuo-apiserver/handlers"
 	"github.com/ccfos/huatuo/internal/httpserver"
 	"github.com/ccfos/huatuo/internal/job"
+	"github.com/ccfos/huatuo/internal/profiling/perfetto"
 	"github.com/ccfos/huatuo/internal/toolstream"
 	"github.com/ccfos/huatuo/pkg/observation"
 	"github.com/ccfos/huatuo/pkg/profiling"
@@ -157,6 +164,11 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 	const (
 		summary   = "/results/summary"
 		recording = "/results/recording"
+		flame     = recording + "/flamegraph?"
+		elapsed   = flame + "time_basis=elapsed_ns"
+		first     = elapsed + "&start=120000000&end=140000000"
+		second    = elapsed + "&start=140000000&end=160000000"
+		wall      = flame + "time_basis=unix_ms&start=1735732800119&end=1735732800139"
 	)
 	get := func(t *testing.T, user, id, path string, status int) []byte {
 		t.Helper()
@@ -183,6 +195,10 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 			if resp.Header.Get("Content-Type") != "application/octet-stream" || resp.ContentLength != int64(len(body)) {
 				t.Fatalf("recording headers: %v", resp.Header)
 			}
+		} else if strings.HasPrefix(path, flame) && status == http.StatusOK {
+			if resp.Header.Get("Content-Type") != "application/proto" {
+				t.Fatalf("flame graph headers: %v", resp.Header)
+			}
 		} else if !json.Valid(body) {
 			t.Fatalf("%s: expected JSON, got %.256s", path, body)
 		}
@@ -191,7 +207,7 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 
 	both := create("running", true)
 	waitForJob(t, jobs, both, job.StatusRunning, "")
-	for _, path := range []string{summary, recording} {
+	for _, path := range []string{summary, recording, first} {
 		get(t, "owner", both, path, http.StatusConflict)
 	}
 	onlyRecording := create("failed", true)
@@ -199,7 +215,11 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 	legacy := create("legacy", false)
 	wrongTask := create("completed", true)
 	invalid := create("completed", true)
-	data := encode(t, both, 4)
+	const epoch = 1_735_732_800_000_000_000
+	data := encode(t, both, 4,
+		perfetto.ClockSnapshot{MonotonicNS: 0, RealtimeBeforeNS: epoch - 5, RealtimeAfterNS: epoch + 5},
+		perfetto.ClockSnapshot{MonotonicNS: 160_000_000, RealtimeBeforeNS: epoch + 159_999_995, RealtimeAfterNS: epoch + 160_000_005},
+	)
 	t.Run("publish", func(t *testing.T) {
 		startAgent(t, agent, cfg, index)
 		for _, id := range []string{both, onlySummary, legacy} {
@@ -221,7 +241,7 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 		return
 	}
 	// Agent has exited. The active Job and stopped Job see the same publications.
-	for _, path := range []string{summary, recording} {
+	for _, path := range []string{summary, recording, first} {
 		get(t, "", both, path, http.StatusUnauthorized)
 		get(t, "other", both, path, http.StatusForbidden)
 		get(t, "restricted", "missing-job", path, http.StatusForbidden)
@@ -251,6 +271,23 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 		t.Fatal("summary differs from the existing raw page")
 	}
 	get(t, "owner", onlySummary, recording, http.StatusNotFound)
+	// The only interrupt occurs at 130 ms. Both adjacent ranges weigh 20 ms.
+	for _, id := range []string{both, onlyRecording} {
+		checkSelection(t, get(t, "owner", id, first, http.StatusOK), 20_000_000, true)
+		checkSelection(t, get(t, "owner", id, second, http.StatusOK), 20_000_000, false)
+	}
+	checkSelection(t, get(t, "owner", both, wall, http.StatusOK), 20_000_000, true)
+	checkSelection(t, get(t, "owner", both, elapsed+"&start=130000000&end=130000001", http.StatusOK), 10_000_000, true)
+	checkSelection(t, get(t, "owner", both, elapsed+"&start=131000000&end=132000000", http.StatusOK), 0, false)
+	checkSelectionError(t, get(t, "owner", both, elapsed+"&start=161000000&end=162000000", http.StatusBadRequest), serverapi.ErrorCodeSelectionOutsideRecording)
+	checkSelectionError(t, get(t, "owner", onlyRecording, wall, http.StatusConflict), serverapi.ErrorCodeRecordingClockUncertain)
+	uncertain := flame + "time_basis=unix_ms&start=1735732800120&end=1735732800140"
+	checkSelectionError(t, get(t, "owner", both, uncertain, http.StatusConflict), serverapi.ErrorCodeRecordingClockUncertain)
+	get(t, "owner", both, elapsed+"&start=15&end=15", http.StatusBadRequest)
+	get(t, "owner", both, flame+"start=1&end=2", http.StatusBadRequest)
+	get(t, "owner", onlySummary, first, http.StatusNotFound)
+	get(t, "owner", legacy, first, http.StatusNotFound)
+	get(t, "owner", wrongTask, first, http.StatusServiceUnavailable)
 	get(t, "owner", legacy, "/raw", http.StatusOK)
 	get(t, "owner", legacy, summary, http.StatusNotFound)
 	get(t, "owner", legacy, recording, http.StatusNotFound)
@@ -269,10 +306,16 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 			defer es(t, http.MethodPut, settings, `{"index.blocks.read":false}`)
 			get(t, "owner", both, tc.available, http.StatusOK)
 			get(t, "owner", both, tc.unavailable, http.StatusServiceUnavailable)
+			if tc.blocked == cfg.Index {
+				checkSelection(t, get(t, "owner", both, first, http.StatusOK), 20_000_000, true)
+			} else {
+				get(t, "owner", both, first, http.StatusServiceUnavailable)
+			}
 		})
 	}
 	es(t, http.MethodDelete, cfg.Addresses[0]+"/"+index+"/_doc/"+both+":native.oncpu:1:block:0", "")
 	get(t, "owner", both, recording, http.StatusServiceUnavailable)
+	get(t, "owner", both, first, http.StatusServiceUnavailable)
 	get(t, "owner", both, summary, http.StatusOK)
 	// Simulate retention removing the Job while ES still holds its recording.
 	db, err := sql.Open("sqlite", dsn)
@@ -284,4 +327,29 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 		t.Fatal(err)
 	}
 	get(t, "admin", onlyRecording, recording, http.StatusNotFound)
+	get(t, "admin", onlyRecording, first, http.StatusNotFound)
+}
+
+func checkSelection(t *testing.T, body []byte, weight int64, interrupt bool) {
+	t.Helper()
+	var result querierv1.SelectMergeStacktracesResponse
+	if err := proto.Unmarshal(body, &result); err != nil {
+		t.Fatal(err)
+	}
+	graph := result.Flamegraph
+	if graph == nil || graph.Total != weight || slices.Contains(graph.Names, "apic_timer_interrupt_[k]") != interrupt {
+		t.Fatalf("expected total %d, interrupt %t, got %v", weight, interrupt, graph)
+	}
+	if weight != 0 && (!slices.Contains(graph.Names, "[comm=worker,pid=10]") || !slices.Contains(graph.Names, "work")) {
+		t.Fatalf("missing group or user frame: %v", graph)
+	}
+	t.Logf("selected weight_ns=%d interrupt=%t", graph.Total, interrupt)
+}
+
+func checkSelectionError(t *testing.T, body []byte, want apiv1.ErrorCode) {
+	t.Helper()
+	var result apiv1.ErrorResponse
+	if err := json.Unmarshal(body, &result); err != nil || result.Error.Code != want {
+		t.Fatalf("expected %s, got %s (%v)", want, body, err)
+	}
 }

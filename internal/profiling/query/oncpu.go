@@ -44,23 +44,44 @@ type OnCPUSelection struct {
 	MaxNodes   int64
 }
 
+// Validate checks the request before the service fetches any recording blocks.
+func (s OnCPUSelection) Validate() error {
+	if s.Start < 0 || s.End <= s.Start || s.MaxNodes < 0 {
+		return fmt.Errorf("%w: require 0 <= start < end and non-negative max_nodes", ErrInvalidQuery)
+	}
+	switch s.TimeBasis {
+	case "elapsed_ns":
+		return nil
+	case "unix_ms":
+		if s.End > math.MaxInt64/int64(time.Millisecond) {
+			return fmt.Errorf("%w: Unix milliseconds exceed nanosecond range", ErrInvalidQuery)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown recording time basis", ErrInvalidQuery)
+	}
+}
+
 // SelectOnCPU builds a Pyroscope flame graph from a verified native recording.
 // All hit times are relative to the same boot, even across out-of-order batches.
-func SelectOnCPU(ctx context.Context, recording *perfetto.Recording, selection OnCPUSelection) (*querierv1.SelectMergeStacktracesResponse, error) {
+func SelectOnCPU(
+	ctx context.Context,
+	recording *perfetto.Recording,
+	selection OnCPUSelection,
+) (*querierv1.SelectMergeStacktracesResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if recording == nil || selection.Start < 0 || selection.End <= selection.Start || selection.MaxNodes < 0 {
-		return nil, fmt.Errorf("%w: invalid recording selection", ErrInvalidQuery)
+	if err := selection.Validate(); err != nil {
+		return nil, err
+	}
+	if recording == nil {
+		return nil, fmt.Errorf("%w: recording is required", ErrInvalidQuery)
 	}
 	start, end := selection.Start, selection.End
-	lower, upper := -int64(recording.StartNS), -int64(recording.StartNS)
-	switch selection.TimeBasis {
-	case "elapsed_ns":
-	case "unix_ms":
-		if end > math.MaxInt64/int64(time.Millisecond) {
-			return nil, fmt.Errorf("%w: Unix milliseconds exceed nanosecond range", ErrInvalidQuery)
-		}
+	lower := -int64(recording.StartNS)
+	upper := lower
+	if selection.TimeBasis == "unix_ms" {
 		start *= int64(time.Millisecond)
 		end *= int64(time.Millisecond)
 		var err error
@@ -68,8 +89,6 @@ func SelectOnCPU(ctx context.Context, recording *perfetto.Recording, selection O
 		if err != nil {
 			return nil, err
 		}
-	default:
-		return nil, fmt.Errorf("%w: unknown recording time basis", ErrInvalidQuery)
 	}
 
 	// Capture end is inclusive. Check both extremes of the possible offset
@@ -128,8 +147,8 @@ func SelectOnCPU(ctx context.Context, recording *perfetto.Recording, selection O
 		return nil, err
 	}
 	grouping := flameGraphGroupingForType(profiling.ProfileTypeCpuSample)
-	graph := buildFlameGraph(profile, 0, selection.MaxNodes, grouping)
-	if err := ctx.Err(); err != nil {
+	graph, err := buildFlameGraph(ctx, profile, 0, selection.MaxNodes, grouping)
+	if err != nil {
 		return nil, err
 	}
 	return &querierv1.SelectMergeStacktracesResponse{Flamegraph: graph}, nil

@@ -298,6 +298,42 @@ rules remain unchanged.
   allows two concurrent loads with validation and returns 503 when busy.
   Reading and decoding share a 30-second timeout.
 
+### Query a flame graph by hit time
+
+`GET /v1/profiling/:request_id/results/recording/flamegraph` applies the Job
+permissions and recording limits above. A successful response contains a
+Pyroscope `querier.v1.SelectMergeStacktracesResponse` as `application/proto`.
+The server uses only the published recording. No download or summary is
+required. The administrator flame graph routes keep their existing behavior.
+
+| Parameter | Meaning |
+| --- | --- |
+| `time_basis` | Required. `elapsed_ns` measures monotonic nanoseconds from the capture start. `unix_ms` uses milliseconds since the Unix epoch. |
+| `start`, `end` | Required in the selected unit. The interval includes start and excludes end. Require `0 <= start < end`. |
+| `max_nodes` | Optional Pyroscope node trimming target. Omit or pass zero to disable trimming. |
+
+This request selects hits from 120 to 140 ms after the capture started.
+
+```http
+GET /v1/profiling/{request_id}/results/recording/flamegraph?time_basis=elapsed_ns&start=120000000&end=140000000
+```
+
+A hit at precisely 140 ms belongs to the next interval. Partial overlap
+includes only recorded hits. Weights represent estimated CPU nanoseconds.
+A one-nanosecond selection still includes the full weight of a matching hit.
+This does not measure function duration. Unresolved stacks contribute under
+`[stack unavailable]`. A covered interval without hits returns a zero-total
+graph. Capture-wide losses cannot be assigned to individual intervals.
+
+- A disjoint range returns `400 selection_outside_recording`.
+- Unix time requires clock snapshots spanning the capture and a common
+  offset consistent with all readings. Missing evidence, time reversal,
+  incompatible offsets or ambiguous boundaries return
+  `409 recording_clock_uncertain`. The `elapsed_ns` basis remains available.
+- Each query reads and verifies the complete recording. Reading, decoding
+  and selection share the 30-second timeout and concurrency slots.
+  A narrower range cannot bypass recording limits.
+
 ## Stop a Task
 
 Stopping is an asynchronous intent accepted for tasks in `pending`, `running`, or `stopping`:
