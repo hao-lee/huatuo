@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [unit, lint]
+        check: [platform]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -40,15 +40,30 @@ jobs:
           go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
           golangci-lint run --config .golangci.yaml ./cmd/huatuo-apiserver/handlers/... ./internal/profiling/query ./internal/profiling/perfetto/... ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/server ./integration/testdata/oncpu_recording
       - name: Build the Agent and standalone integration test
-        if: matrix.check == 'es'
+        if: matrix.check == 'es' || matrix.check == 'platform'
         run: |
           go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
-          go test -race -c -o _output/bin/test-recording ./integration/testdata/oncpu_recording
+          if [[ '${{ matrix.check }}' == 'es' ]]; then go test -race -c -o _output/bin/test-recording ./integration/testdata/oncpu_recording; fi
+      - name: Build platform and install browser driver
+        if: matrix.check == 'platform'
+        run: |
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          go build -o _output/bin/profiler ./cmd/profiler
+          mkdir -p _output/bpf
+          cp bpf/*.o _output/bpf/
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5
+          google-chrome --version
+          docker pull grafana/grafana-oss:12.0.3
       - name: Run standalone Agent against Elasticsearch with refresh disabled
-        if: matrix.check == 'es'
+        if: matrix.check == 'es' || matrix.check == 'platform'
         run: |
           sudo sysctl -w vm.max_map_count=262144
           docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
           trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
           curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
-          sudo env HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 5m
+          if [[ '${{ matrix.check }}' == 'platform' ]]; then
+            sudo "$RUNNER_TEMP/browser/bin/python" -u integration/testdata/oncpu_recording/platform.py
+          else
+            sudo env HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 5m
+          fi

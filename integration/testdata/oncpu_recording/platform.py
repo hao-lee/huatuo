@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+# Copyright 2026 The HuaTuo Authors.
+# SPDX-License-Identifier: Apache-2.0
+"""Real platform and Grafana acceptance test. Run only in an isolated CI VM."""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
+
+from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+from playwright.sync_api import sync_playwright
+
+API = 'http://127.0.0.1:12740/v1/profiling'
+ES = 'http://127.0.0.1:19200/'
+MAIN = 'profiles-' + str(uuid.uuid4())
+RECORDINGS = 'recordings-' + str(uuid.uuid4())
+GRAFANA = 'http://127.0.0.1:13000'
+BOARDS = Path('build/docker/grafana')
+BINS = Path('_output/bin').resolve()
+RPC = '/recordings/querier.v1.QuerierService/'
+PROFILE = 'process_cpu:cpu:nanoseconds:cpu:nanoseconds'
+
+
+def http(url, method='GET', body=None, token=None, status=200):
+    headers = {}
+    if token:
+        headers['Authorization'] = 'Bearer ' + token
+    if isinstance(body, bytes):
+        headers['Content-Type'] = 'application/proto'
+    elif body is not None:
+        headers['Content-Type'] = 'application/json'
+        body = json.dumps(body).encode()
+    try:
+        result = urlopen(Request(url, body, headers, method=method), timeout=35)
+    except HTTPError as error:
+        result = error
+    with result:
+        raw = result.read()
+        assert result.status == status, (method, url, result.status, status, raw[:500])
+        if 'json' in result.headers.get('Content-Type', ''):
+            return json.loads(raw)
+        return raw
+
+
+def api(path, *args, token='owner', **kwargs):
+    return http(API + path, *args, token=token, **kwargs)
+
+
+def wait_ready(url, token=None):
+    for _ in range(80):
+        try:
+            http(url, token=token)
+            return
+        except (OSError, AssertionError):
+            time.sleep(.25)
+    http(url, token=token)
+
+
+@contextmanager
+def process(*args):
+    child = subprocess.Popen(args, stdout=subprocess.DEVNULL if args[0] == 'yes' else None)
+    try:
+        yield
+    finally:
+        child.terminate()
+        child.wait(timeout=30)
+
+
+def configure(work):
+    storage = f'''Address = "{ES}"
+Username = "integration"
+Password = "integration"
+Index = "{MAIN}"
+FineGrainedRecordingIndex = "{RECORDINGS}"
+'''
+    (work / 'huatuo-bamai.conf').write_text(f'''EnabledModules = ["tracing_status"]
+[HTTPServer]
+ListenAddress = "127.0.0.1:19704"
+[HTTPServer.Auth]
+BearerToken = "node"
+[Profiling]
+AggregationIntervalSeconds = 1
+[Storage.LocalFile]
+Path = ""
+[Storage.Elasticsearch]
+{storage}''')
+    (work / 'huatuo-apiserver.conf').write_text(f'''[APIServer]
+ListenAddress = "127.0.0.1:12740"
+[Agent]
+HTTPPort = 19704
+[Agent.Auth]
+BearerToken = "node"
+[Jobs]
+StoreDSN = "{work}/jobs.db"
+[Jobs.Controller]
+StatusPollIntervalSeconds = 1
+[Grafana]
+DashboardBaseURL = "{GRAFANA}/d"
+[[Auth.Users]]
+ID = "owner"
+BearerToken = "owner"
+Permissions = ["/v1/profiling", "/v1/profiling/**"]
+[[Auth.Users]]
+ID = "other"
+BearerToken = "other"
+Permissions = ["/v1/profiling", "/v1/profiling/**"]
+[Elasticsearch]
+{storage}''')
+
+
+def job(dual=True, stop=False, outcome='completed'):
+    body = dict(hostname='127.0.0.1', duration_seconds=30 if stop else 5,
+                scope='host', type='cpu', language='c', mode='oncpu')
+    if dual:
+        body['with_recording'] = True
+    created = api('', 'POST', body, status=201)['data']
+    assert ('with_recording' in created) == dual, created
+    path = '/' + created['request_id']
+    for _ in range(80):
+        current = api(path)['data']
+        if current['status'] == 'terminal':
+            break
+        if stop and current['status'] == 'running':
+            time.sleep(2)
+            api(path + '/stop', 'POST')
+            stop = False
+        time.sleep(.5)
+    assert current['terminal']['outcome'] == outcome, current
+    assert ('recording_url' in current) == dual, current
+    listed = next(item for item in api('')['data']['items'] if item['request_id'] == created['request_id'])
+    assert listed.get('recording_url') == current.get('recording_url'), listed
+    print('platform', path, dual, outcome, flush=True)
+    return current
+
+
+@contextmanager
+def blocked(index, action):
+    url = ES + index + '/_settings'
+    http(url, 'PUT', {'index.blocks.' + action: True})
+    try:
+        yield
+    finally:
+        http(url, 'PUT', {'index.blocks.' + action: False})
+
+
+def results(item, summary=200, recording=200):
+    path = '/' + item['request_id'] + '/results/'
+    windows = api(path + 'summary', status=summary)
+    if summary == 200:
+        assert windows['data']['items'], windows
+    trace = api(path + 'recording', status=recording)
+    if recording == 200:
+        assert isinstance(trace, bytes) and trace
+    print('summary and recording', summary, recording, flush=True)
+
+
+# Wire fields used by Grafana, from the vendored querier/v1 protobuf.
+def wire():
+    schema = descriptor_pb2.FileDescriptorProto(name='recording.proto', syntax='proto3')
+    query = schema.message_type.add(name='Query')
+    for i, name in enumerate(('profile', 'selector', 'start', 'end'), 1):
+        query.field.add(name=name, number=i, type=9 if i <= 2 else 3, label=1)
+    query.field.add(name='step', number=6, type=1, label=1)
+    schema.message_type.add(name='Graph').field.add(name='total', number=3, type=3, label=1)
+    schema.message_type.add(name='Reply').field.add(name='graph', number=1, type=11, type_name='.Graph', label=1)
+    pool = descriptor_pool.DescriptorPool()
+    pool.Add(schema)
+    return [message_factory.GetMessageClass(pool.FindMessageTypeByName(name)) for name in ('Query', 'Reply')]
+
+
+Query, Reply = wire()
+
+
+def check_access(item):
+    job_id = item['request_id']
+    params = parse_qs(urlparse(item['recording_url']).query)
+    assert params['var-task_id'] == [job_id]
+    api('/' + job_id + '/results/recording', token='other', status=403)
+    for rpc in ('SelectMergeStacktraces', 'SelectSeries'):
+        req = Query(profile=PROFILE, selector='{id="' + job_id + '"}',
+                    start=int(params['from'][0]), end=int(params['to'][0]))
+        if rpc == 'SelectSeries':
+            req.step = .01
+        raw = req.SerializeToString()
+        for user, code in [(None, 401), ('other', 403), ('owner', 200)]:
+            api(RPC + rpc, 'POST', raw, token=user, status=code)
+        req.selector = '{id=~".*"}'
+        api(RPC + rpc, 'POST', req.SerializeToString(), status=400)
+    api('/flamegraph/querier.v1.QuerierService/SelectMergeStacktraces', 'POST', b'', status=403)
+    print('both RPCs checked for owner, other user, anonymous and broad selector', flush=True)
+
+
+@contextmanager
+def grafana(work):
+    prov = work / 'provisioning'
+    boards = prov / 'dashboards'
+    boards.mkdir(parents=True)
+    (prov / 'datasources').mkdir()
+    work.chmod(0o755)
+    shutil.copy(BOARDS / 'dashboards/dashboad.yaml', boards)
+    shutil.copy(BOARDS / 'recording/oncpu.json', boards)
+    shutil.copy(BOARDS / 'recording/datasource.yaml', prov / 'datasources')
+    container = subprocess.check_output([
+        'docker', 'run', '-d', '--network=host', '-v', f'{prov}:/etc/grafana/provisioning:ro',
+        '-e', 'GF_SERVER_HTTP_ADDR=127.0.0.1', '-e', 'GF_SERVER_HTTP_PORT=13000',
+        '-e', 'GF_AUTH_ANONYMOUS_ENABLED=true', '-e', 'GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer',
+        '-e', 'GF_PLUGINS_PREINSTALL_DISABLED=true', '-e', 'HUATUO_RECORDING_TOKEN=owner',
+        'grafana/grafana-oss:12.0.3'], text=True).strip()
+    try:
+        wait_ready(GRAFANA + '/api/dashboards/uid/huatuo-oncpu-recording')
+        yield
+    except Exception:
+        subprocess.run(['docker', 'logs', '--tail', '30', container], check=False)
+        raise
+    finally:
+        subprocess.run(['docker', 'rm', '-f', container], check=True)
+
+
+def verify_browser(page, item):
+    job_id = item['request_id']
+    page.set_default_timeout(20000)
+
+    def query(kind):
+        return lambda r: ('/api/ds/query' in r.url and
+                          r.request.post_data_json['queries'][0].get('queryType') == kind)
+
+    def inspect(action):
+        with page.expect_response(query('profile')) as fg, page.expect_response(query('metrics')) as ts:
+            action()
+        params = fg.value.request.post_data_json
+        start, end = int(params['from']), int(params['to'])
+        for result in (fg.value, ts.value):
+            assert result.ok, result.text()[:900]
+            request = result.request.post_data_json
+            assert (int(request['from']), int(request['to'])) == (start, end)
+            assert request['queries'][0]['labelSelector'] == '{id="' + job_id + '"}', request
+        values = fg.value.json()['results']['A']['frames'][0]['data']['values']
+        points = ts.value.json()['results']['A']['frames'][0]['data']['values']
+        path = f'/{job_id}/results/recording/flamegraph?time_basis=unix_ms&start={start}&end={end}'
+        total = Reply.FromString(api(path)).graph.total
+        assert total == values[1][0] == sum(values[2]) == sum(points[1]) > 0
+        page.locator('.u-over').first.wait_for()
+        page.get_by_text('OnCPU / ' + job_id, exact=True).first.wait_for()
+        page.wait_for_timeout(700)
+        print('Grafana', start, end, 'buckets', len(points[0]), 'CPU ns', total, flush=True)
+        return start, end, total, points[0]
+
+    start, end, total, stamps = inspect(lambda: page.goto(item['recording_url']))
+    plot = page.locator('.u-over').first.bounding_box()
+
+    def drag():
+        y = plot['y'] + plot['height'] / 2
+        left, right = stamps[len(stamps)//4], stamps[3*len(stamps)//4]
+        def x(ms):
+            return plot['x'] + plot['width'] * (ms - start) / (end - start)
+        page.mouse.move(x(left), y)
+        page.mouse.down()
+        page.mouse.move(x(right), y, steps=10)
+        page.mouse.up()
+
+    lo, hi, selected, _ = inspect(drag)
+    assert start < lo < hi < end and 0 < selected < total
+    assert parse_qs(urlparse(page.url).query)['var-task_id'] == [job_id]
+
+
+def run(work):
+    configure(work)
+    with process(BINS / 'huatuo-apiserver', '--config-dir', work):
+        wait_ready(API, 'owner')
+        with process(BINS / 'huatuo-bamai', '--config-dir', work, '--disable-kubelet', '--region', 'test',
+                     '--tools-bin-dir', BINS, '--bpf-dir', BINS.parent / 'bpf'), process('yes'):
+            wait_ready('http://127.0.0.1:19704/healthz', 'node')
+            legacy = job(False)
+            api('/' + legacy['request_id'] + '/raw')
+            api('/' + legacy['request_id'] + '/results/recording', status=404)
+            both = job()
+            results(both)
+            with blocked(MAIN, 'write'):
+                only_trace = job(outcome='failed')
+            results(only_trace, summary=404)
+            with blocked(RECORDINGS, 'write'):
+                results(job(outcome='failed'), recording=404)
+            stopped = job(stop=True, outcome='stopped')
+            results(stopped)
+        print('Agent offline', flush=True)
+        with blocked(MAIN, 'read'):
+            assert api('/' + both['request_id'])['data']['recording_url'] == both['recording_url']
+            check_access(only_trace)
+            with grafana(work), sync_playwright() as pw:
+                browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), args=['--no-sandbox'])
+                try:
+                    verify_browser(browser.new_page(viewport={'width': 1500, 'height': 1050}), only_trace)
+                finally:
+                    browser.close()
+
+
+if __name__ == '__main__':
+    mapping = json.loads(Path('docs/configuration/fine-grained-recordings.json').read_text())
+    http(ES + RECORDINGS, 'PUT', mapping)
+    try:
+        http(ES + MAIN, 'PUT', {'settings': {'number_of_replicas': 0}})
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                run(Path(directory))
+        finally:
+            http(ES + MAIN, 'DELETE')
+    finally:
+        http(ES + RECORDINGS, 'DELETE')
