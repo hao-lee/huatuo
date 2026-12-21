@@ -164,10 +164,11 @@ func (c *Config) ProfilingStoreConfig() *profilingstore.Config {
 	}
 
 	return &profilingstore.Config{
-		Addresses: strutil.SplitCommaList(storage.Address),
-		Username:  storage.Username,
-		Password:  storage.Password,
-		Index:     storage.Index,
+		Addresses:                 strutil.SplitCommaList(storage.Address),
+		Username:                  storage.Username,
+		Password:                  storage.Password,
+		Index:                     storage.Index,
+		FineGrainedRecordingIndex: storage.FineGrainedRecordingIndex,
 	}
 }
 

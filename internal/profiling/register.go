@@ -19,6 +19,7 @@ import (
 	"errors"
 
 	"github.com/ccfos/huatuo/internal/document"
+	"github.com/ccfos/huatuo/internal/log"
 	"github.com/ccfos/huatuo/internal/toolstream"
 	"github.com/ccfos/huatuo/pkg/observation"
 	"github.com/ccfos/huatuo/pkg/profiling"
@@ -49,5 +50,20 @@ func Register(
 
 	toolstream.Register(server, profiling.StoreServiceName, writer.HandleStream)
 
-	return store.Close, nil
+	if cfg.FineGrainedRecordingIndex == "" {
+		return store.Close, nil
+	}
+	recordings, err := profilingstore.NewRecordingStore(ctx, cfg)
+	if err != nil {
+		// An optional recording sink must not take down existing JSON services.
+		log.WithError(err).Error("profiling recording service disabled")
+		return store.Close, nil
+	}
+	toolstream.RegisterBytes(server, profiling.RecordingServiceName, func() toolstream.ByteHandler {
+		receiver := &recordingReceiver{store: recordings}
+		return receiver.handle
+	})
+	return func(ctx context.Context) error {
+		return errors.Join(recordings.Close(ctx), store.Close(ctx))
+	}, nil
 }

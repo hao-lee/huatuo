@@ -24,10 +24,11 @@ import (
 // ElasticsearchConfig keeps storage opt-in explicit so incomplete credentials
 // cannot silently disable persistence.
 type ElasticsearchConfig struct {
-	Address  string
-	Username string
-	Password string
-	Index    string `default:"huatuo_bamai"`
+	Address                   string
+	Username                  string
+	Password                  string
+	Index                     string `default:"huatuo_bamai"`
+	FineGrainedRecordingIndex string
 }
 
 // Enabled reports whether all connection fields opt in to Elasticsearch.

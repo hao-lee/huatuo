@@ -30,3 +30,25 @@ jobs:
         run: |
           go test -count=1 ./pkg/profiling/store ./internal/storage/elasticsearch
           go test -count=1 ./internal/profiling ./cmd/huatuo-bamai/config
+      - name: Build the Agent and standalone integration test
+        if: always()
+        run: |
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          go test -c -o _output/bin/test-recording ./integration/testdata/oncpu_recording
+      - name: Run standalone Agent against Elasticsearch with refresh disabled
+        if: always()
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          sudo env HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 3m
+      - name: JSON callers, Agent handlers and profiling compatibility
+        if: always()
+        run: |
+          go test -count=1 ./cmd/huatuo-bamai ./cmd/iotracing ./cmd/dropwatch ./cmd/tcpshark/... ./core/events ./core/autotracing ./internal/profiling/{query,window,pipeline} ./cmd/profiler/provider
+      - name: Lint changed packages
+        if: always()
+        run: |
+          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
+          golangci-lint run --config .golangci.yaml ./internal/toolstream/... ./internal/profiling ./internal/config ./pkg/profiling/... ./cmd/huatuo-bamai/config
