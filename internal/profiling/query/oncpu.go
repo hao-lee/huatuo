@@ -1,0 +1,158 @@
+// Copyright 2026 The HuaTuo Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package query
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/ccfos/huatuo/internal/profiling/aggregation"
+	"github.com/ccfos/huatuo/internal/profiling/perfetto"
+	"github.com/ccfos/huatuo/internal/profiling/window"
+	"github.com/ccfos/huatuo/pkg/profiling"
+	"github.com/ccfos/huatuo/pkg/types"
+
+	querierv1 "github.com/grafana/pyroscope/api/gen/proto/go/querier/v1"
+)
+
+var (
+	// ErrOutsideRecording distinguishes lack of coverage from an empty selection.
+	ErrOutsideRecording = errors.New("selection is outside the recording")
+	// ErrClockUncertain means wall time cannot uniquely place the requested hits.
+	ErrClockUncertain = errors.New("recording clock is uncertain")
+)
+
+// OnCPUSelection is a half-open interval in elapsed nanoseconds or Unix milliseconds.
+type OnCPUSelection struct {
+	TimeBasis  string
+	Start, End int64
+	MaxNodes   int64
+}
+
+// SelectOnCPU builds a Pyroscope flame graph from a verified native recording.
+// All hit times are relative to the same boot, even across out-of-order batches.
+func SelectOnCPU(ctx context.Context, recording *perfetto.Recording, selection OnCPUSelection) (*querierv1.SelectMergeStacktracesResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if recording == nil || selection.Start < 0 || selection.End <= selection.Start || selection.MaxNodes < 0 {
+		return nil, fmt.Errorf("%w: invalid recording selection", ErrInvalidQuery)
+	}
+	start, end := selection.Start, selection.End
+	lower, upper := -int64(recording.StartNS), -int64(recording.StartNS)
+	switch selection.TimeBasis {
+	case "elapsed_ns":
+	case "unix_ms":
+		if end > math.MaxInt64/int64(time.Millisecond) {
+			return nil, fmt.Errorf("%w: Unix milliseconds exceed nanosecond range", ErrInvalidQuery)
+		}
+		start *= int64(time.Millisecond)
+		end *= int64(time.Millisecond)
+		var err error
+		lower, upper, err = clockOffsetRange(&recording.Metadata)
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, fmt.Errorf("%w: unknown recording time basis", ErrInvalidQuery)
+	}
+
+	// Capture end is inclusive. Check both extremes of the possible offset
+	// before deciding that even an empty selection has known coverage.
+	first, last := int64(recording.StartNS), int64(recording.EndNS)
+	if last+upper < start || first+lower >= end {
+		return nil, ErrOutsideRecording
+	}
+	if last+lower < start || first+upper >= end {
+		return nil, ErrClockUncertain
+	}
+
+	agg := aggregation.New()
+	var total int64
+	for i := range recording.Hits {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		hit := &recording.Hits[i]
+		ts := int64(hit.KernelObservedNS)
+		if ts+upper < start || ts+lower >= end {
+			continue
+		}
+		if ts+lower < start || ts+upper >= end {
+			return nil, ErrClockUncertain
+		}
+
+		// Check the whole tree, including sums across distinct stacks. The
+		// decoder already checked each positive weight against count and period.
+		var err error
+		total, err = window.AddValues(total, hit.WeightNS)
+		if err != nil {
+			return nil, err
+		}
+		sample := aggregation.Sample{
+			UserFrames: hit.UserFrames, KernelFrames: hit.KernelFrames, Value: hit.WeightNS,
+			Labels: []types.ProfileLabel{
+				types.ProfileStringLabel(types.ProfileLabelComm, hit.Comm),
+				types.ProfileCPULabel(hit.CPU),
+				types.ProfilePIDLabel(hit.PID),
+			},
+		}
+		// The pprof renderer skips empty stacks. Preserve their sampled weight
+		// using the same explicit placeholder as the Perfetto viewer.
+		if len(sample.UserFrames) == 0 && len(sample.KernelFrames) == 0 {
+			sample.UserFrames = []types.ProfileFrame{{Name: perfetto.MissingStack}}
+		}
+		if err := agg.Add(&sample); err != nil {
+			return nil, err
+		}
+	}
+	profile, err := window.BuildProfile(ctx, &types.AggregationWindow{
+		ProfileType: profiling.ProfileTypeCpuSample, Aggregated: agg.Drain(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	grouping := flameGraphGroupingForType(profiling.ProfileTypeCpuSample)
+	graph := buildFlameGraph(profile, 0, selection.MaxNodes, grouping)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &querierv1.SelectMergeStacktracesResponse{Flamegraph: graph}, nil
+}
+
+// A stable realtime-minus-monotonic offset must satisfy every bracket.
+// Requiring snapshots around the capture avoids extrapolation and keeps
+// adding either offset to a validated hit within the signed timestamp range.
+func clockOffsetRange(meta *perfetto.Metadata) (int64, int64, error) {
+	clocks := meta.Clocks
+	if len(clocks) < 2 || clocks[0].MonotonicNS > meta.StartNS || clocks[len(clocks)-1].MonotonicNS < meta.EndNS {
+		return 0, 0, ErrClockUncertain
+	}
+	lower, upper := int64(math.MinInt64), int64(math.MaxInt64)
+	for i, c := range clocks {
+		if i > 0 && c.RealtimeBeforeNS < clocks[i-1].RealtimeAfterNS {
+			return 0, 0, ErrClockUncertain
+		}
+		lower = max(lower, int64(c.RealtimeBeforeNS)-int64(c.MonotonicNS))
+		upper = min(upper, int64(c.RealtimeAfterNS)-int64(c.MonotonicNS))
+		if lower > upper {
+			return 0, 0, ErrClockUncertain
+		}
+	}
+	return lower, upper, nil
+}

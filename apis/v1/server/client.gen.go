@@ -144,6 +144,9 @@ type ClientInterface interface {
 	// GetPublishedRecording request
 	GetPublishedRecording(ctx context.Context, requestID RequestID, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GetRecordingFlameGraph request
+	GetRecordingFlameGraph(ctx context.Context, requestID RequestID, params *GetRecordingFlameGraphParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetPublishedSummary request
 	GetPublishedSummary(ctx context.Context, requestID RequestID, params *GetPublishedSummaryParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -326,6 +329,18 @@ func (c *Client) GetRawProfiles(ctx context.Context, requestID RequestID, params
 
 func (c *Client) GetPublishedRecording(ctx context.Context, requestID RequestID, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetPublishedRecordingRequest(c.Server, requestID)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) GetRecordingFlameGraph(ctx context.Context, requestID RequestID, params *GetRecordingFlameGraphParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetRecordingFlameGraphRequest(c.Server, requestID, params)
 	if err != nil {
 		return nil, err
 	}
@@ -926,6 +941,91 @@ func NewGetPublishedRecordingRequest(server string, requestID RequestID) (*http.
 	return req, nil
 }
 
+// NewGetRecordingFlameGraphRequest generates requests for GetRecordingFlameGraph
+func NewGetRecordingFlameGraphRequest(server string, requestID RequestID, params *GetRecordingFlameGraphParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "request_id", requestID, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v1/profiling/%s/results/recording/flamegraph", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", true, "time_basis", params.TimeBasis, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else {
+			for _, qp := range strings.Split(queryFrag, "&") {
+				rawQueryFragments = append(rawQueryFragments, qp)
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", true, "start", params.Start, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "integer", Format: "int64"}); err != nil {
+			return nil, err
+		} else {
+			for _, qp := range strings.Split(queryFrag, "&") {
+				rawQueryFragments = append(rawQueryFragments, qp)
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", true, "end", params.End, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "integer", Format: "int64"}); err != nil {
+			return nil, err
+		} else {
+			for _, qp := range strings.Split(queryFrag, "&") {
+				rawQueryFragments = append(rawQueryFragments, qp)
+			}
+		}
+
+		if params.MaxNodes != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "max_nodes", *params.MaxNodes, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "integer", Format: "int64"}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewGetPublishedSummaryRequest generates requests for GetPublishedSummary
 func NewGetPublishedSummaryRequest(server string, requestID RequestID, params *GetPublishedSummaryParams) (*http.Request, error) {
 	var err error
@@ -1317,6 +1417,9 @@ type ClientWithResponsesInterface interface {
 
 	// GetPublishedRecordingWithResponse request
 	GetPublishedRecordingWithResponse(ctx context.Context, requestID RequestID, reqEditors ...RequestEditorFn) (*GetPublishedRecordingResponse, error)
+
+	// GetRecordingFlameGraphWithResponse request
+	GetRecordingFlameGraphWithResponse(ctx context.Context, requestID RequestID, params *GetRecordingFlameGraphParams, reqEditors ...RequestEditorFn) (*GetRecordingFlameGraphResponse, error)
 
 	// GetPublishedSummaryWithResponse request
 	GetPublishedSummaryWithResponse(ctx context.Context, requestID RequestID, params *GetPublishedSummaryParams, reqEditors ...RequestEditorFn) (*GetPublishedSummaryResponse, error)
@@ -1790,6 +1893,43 @@ func (r GetPublishedRecordingResponse) ContentType() string {
 	return ""
 }
 
+type GetRecordingFlameGraphResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	JSON400      *BadRequest
+	JSON401      *Unauthenticated
+	JSON403      *PermissionDenied
+	JSON404      *NotFound
+	JSON409      *Conflict
+	JSON413      *RequestTooLarge
+	JSON500      *InternalError
+	JSON503      *ServiceUnavailable
+}
+
+// Status returns HTTPResponse.Status
+func (r GetRecordingFlameGraphResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetRecordingFlameGraphResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetRecordingFlameGraphResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type GetPublishedSummaryResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -2160,6 +2300,15 @@ func (c *ClientWithResponses) GetPublishedRecordingWithResponse(ctx context.Cont
 		return nil, err
 	}
 	return ParseGetPublishedRecordingResponse(rsp)
+}
+
+// GetRecordingFlameGraphWithResponse request returning *GetRecordingFlameGraphResponse
+func (c *ClientWithResponses) GetRecordingFlameGraphWithResponse(ctx context.Context, requestID RequestID, params *GetRecordingFlameGraphParams, reqEditors ...RequestEditorFn) (*GetRecordingFlameGraphResponse, error) {
+	rsp, err := c.GetRecordingFlameGraph(ctx, requestID, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetRecordingFlameGraphResponse(rsp)
 }
 
 // GetPublishedSummaryWithResponse request returning *GetPublishedSummaryResponse
@@ -2908,6 +3057,81 @@ func ParseGetPublishedRecordingResponse(rsp *http.Response) (*GetPublishedRecord
 	}
 
 	response := &GetPublishedRecordingResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthenticated
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest PermissionDenied
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 413:
+		var dest RequestTooLarge
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON413 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ServiceUnavailable
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseGetRecordingFlameGraphResponse parses an HTTP response from a GetRecordingFlameGraphWithResponse call
+func ParseGetRecordingFlameGraphResponse(rsp *http.Response) (*GetRecordingFlameGraphResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetRecordingFlameGraphResponse{
 		Body:         bodyBytes,
 		HTTPResponse: rsp,
 	}
