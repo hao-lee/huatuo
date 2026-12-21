@@ -38,6 +38,19 @@ jobs:
           yes >/dev/null &
           trap 'kill $!' EXIT
           sudo "$PWD/_output/bin/profiler" --type cpu --language c --cpu-mode oncpu --duration 2 --aggr-interval 2 --freq 99 --output-format collapsed --output-path "$RUNNER_TEMP/foo" --verbose
+      - name: Build the Agent and standalone integration test
+        if: always() && matrix.check == 'agent'
+        run: |
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          go test -c -o _output/bin/test-recording ./integration/testdata/oncpu_recording
+      - name: Run standalone Agent against Elasticsearch with refresh disabled
+        if: always() && matrix.check == 'agent'
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          sudo env HUATUO_TEST_PROFILER="$PWD/_output/bin/profiler" HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 5m
       - name: Check dependencies
         if: always() && matrix.check == 'agent'
         run: |
@@ -54,4 +67,4 @@ jobs:
         if: matrix.check == 'lint'
         run: |
           go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
-          golangci-lint run --config .golangci.yaml ./internal/profiling/profile ./internal/profiling/pipeline ./cmd/profiler ./cmd/profiler/provider ./integration/testdata/oncpu_recording
+          golangci-lint run --config .golangci.yaml ./internal/profiling/profile ./internal/toolstream/... ./internal/profiling/pipeline ./cmd/profiler ./cmd/profiler/provider ./integration/testdata/oncpu_recording

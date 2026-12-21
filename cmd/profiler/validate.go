@@ -19,6 +19,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/urfave/cli/v2"
 
 	"github.com/ccfos/huatuo/internal/pod"
@@ -288,6 +289,15 @@ func validateProfilerFlagCompatibility(ctx *cli.Context, lang profiling.Language
 	if offCPU {
 		if ctx.IsSet("freq") {
 			return fmt.Errorf("--freq is not used with --cpu-mode=offcpu")
+		}
+	}
+	if ctx.Bool("with-recording") {
+		if !nativeCPU || offCPU || ctx.String("output-format") != string(output.FormatRemoteStore) {
+			return fmt.Errorf("--with-recording requires native on-CPU profiling with --output-format=remote-store")
+		}
+		id, err := uuid.Parse(ctx.String("task-id"))
+		if err != nil || id.String() != ctx.String("task-id") {
+			return fmt.Errorf("--with-recording requires a canonical task UUID in --task-id")
 		}
 	}
 	if ctx.Bool("with-hardware-pmu") && (!nativeCPU || offCPU) {

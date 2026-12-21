@@ -133,6 +133,32 @@ func TestCLIProfileTypeAndRemovedFlags(t *testing.T) {
 	}
 }
 
+func TestValidateRecording(t *testing.T) {
+	const id = "8c82875e-d75a-487f-959b-29dbcb40400c"
+	for _, tc := range []struct {
+		language, mode, format, taskID string
+		wantError                      bool
+	}{
+		{"go", "oncpu", "remote-store", id, false},
+		{"go", "offcpu", "remote-store", id, true},
+		{"python", "oncpu", "remote-store", id, true},
+		{"go", "oncpu", "json", id, true},
+		{"go", "oncpu", "remote-store", "", true},
+		{"go", "oncpu", "remote-store", "trace-123", true},
+		{"go", "oncpu", "remote-store", "{" + id + "}", true},
+	} {
+		ctx := newValidationCLIContext(t, "--with-recording", "--output-format", tc.format,
+			"--cpu-mode", tc.mode, "--task-id", tc.taskID)
+		err := validateProfilerFlagCompatibility(ctx, profiling.Language(tc.language), profiling.TypeCPU)
+		if tc.wantError {
+			require.ErrorContains(t, err, "--with-recording")
+		} else {
+			require.NoError(t, err)
+		}
+	}
+	require.False(t, newValidationCLIContext(t).Bool("with-recording"))
+}
+
 func TestValidateProfilerFlagCompatibility(t *testing.T) {
 	tests := []struct {
 		name      string

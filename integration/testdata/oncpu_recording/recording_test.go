@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -180,6 +181,9 @@ func TestAgentRecording(t *testing.T) {
 	verifyRecording(t, reader, lossTask, loss, 0)
 
 	checkIndependentResults(t, agent, cfg, recordingIndex, reader)
+	if profiler := os.Getenv("HUATUO_TEST_PROFILER"); profiler != "" {
+		checkLiveProfiler(t, profiler, agent, cfg, recordingIndex, reader)
+	}
 }
 
 // Open both connections for the same UUID and check both commit responses
@@ -426,4 +430,187 @@ func verifyRecording(t *testing.T, s *store.RecordingStore, taskID string, want 
 	if total != int64(count)*10_000_000 || hits != [2]int{2, 2} || irqs != [2]int{1, 0} {
 		t.Fatal("wrong full or selected profile")
 	}
+}
+
+// Exercise the installed binaries together. No synthetic batches or
+// precomputed summary are supplied to either connection.
+func checkLiveProfiler(t *testing.T, profiler, agent string, cfg store.Config, recordingIndex string, reader *store.RecordingStore) {
+	summaries, err := store.NewFromConfig(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer summaries.Close(t.Context())
+	for _, tc := range []struct {
+		name, blocked string
+		dual          bool
+		wantExit      int
+	}{
+		{"summary-only", "", false, 0},
+		{"dual", "", true, 0},
+		{"no-summary", cfg.Index, true, 1},
+		{"no-recording", recordingIndex, true, 1},
+	} {
+		t.Run("live-"+tc.name, func(t *testing.T) {
+			if tc.blocked != "" {
+				settings := cfg.Addresses[0] + "/" + tc.blocked + "/_settings"
+				es(t, http.MethodPut, settings, `{"index.blocks.write":true}`)
+				defer es(t, http.MethodPut, settings, `{"index.blocks.write":false}`)
+			}
+			startAgent(t, agent, &cfg, recordingIndex)
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+			defer cancel()
+			load := exec.CommandContext(ctx, "yes")
+			devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer devNull.Close()
+			load.Stdout = devNull
+			if err := load.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				_ = load.Process.Kill()
+				_ = load.Wait()
+			}()
+			taskID := uuid.NewString()
+			args := []string{"--type", "cpu", "--language", "c", "--cpu-mode", "oncpu",
+				"--duration", "2", "--aggr-interval", "1", "--freq", "99", "--verbose",
+				"--output-format", "remote-store", "--output-path", toolstream.DefaultSockPath, "--task-id", taskID}
+			if tc.dual {
+				args = append(args, "--with-recording")
+			}
+			cmd := exec.CommandContext(ctx, profiler, args...)
+			start := time.Now()
+			logs, err := cmd.CombinedOutput()
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.wantExit {
+				t.Fatalf("profiler exit=%v, want %d: %s", err, tc.wantExit, logs)
+			}
+			state := cmd.ProcessState
+			usage := state.SysUsage().(*syscall.Rusage)
+			t.Logf("live profiler exit=%d elapsed=%s cpu=%s maxrss_kib=%d\n%s", state.ExitCode(), time.Since(start),
+				state.UserTime()+state.SystemTime(), usage.Maxrss, logs)
+
+			wantSummary := tc.blocked != cfg.Index
+			if ok, err := summaries.IsCommitted(ctx, taskID); err != nil || ok != wantSummary {
+				t.Fatalf("summary published=%v want=%v: %v", ok, wantSummary, err)
+			}
+			var summary map[string]int64
+			var lost uint64
+			if wantSummary {
+				es(t, http.MethodPost, cfg.Addresses[0]+"/"+cfg.Index+"/_refresh", "")
+				docs, err := summaries.ListByTracerID(ctx, taskID, 100, 0)
+				if err != nil || len(docs) == 0 {
+					t.Fatalf("read %d windows: %v", len(docs), err)
+				}
+				summary, lost = summaryWeights(t, docs)
+			}
+			data, err := reader.ReadOnCPU(ctx, taskID)
+			if !tc.dual || tc.blocked == recordingIndex {
+				if data != nil || !errors.Is(err, driver.ErrNotFound) {
+					t.Fatalf("unexpected recording: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := perfetto.DecodeOnCPU(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			verifyLiveRecording(t, taskID, r, len(data))
+			if wantSummary && (r.DroppedSamples != lost || !maps.Equal(summary, recordingWeights(r))) {
+				t.Fatalf("stack/label weights or losses differ across %d windows' groups and %d hits", len(summary), len(r.Hits))
+			}
+		})
+	}
+}
+
+func verifyLiveRecording(t *testing.T, taskID string, r *perfetto.Recording, size int) {
+	t.Helper()
+	host, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.TaskID != taskID || r.HostID != host || r.BootID != strings.TrimSpace(string(boot)) ||
+		r.FrequencyHz != 99 || len(r.Hits) == 0 || len(r.Clocks) < 3 || r.Clocks[0].MonotonicNS != r.StartNS ||
+		r.Clocks[len(r.Clocks)-1].MonotonicNS != r.EndNS {
+		t.Fatalf("invalid capture: %+v, %d Hz, %d hits", r.Metadata, r.FrequencyHz, len(r.Hits))
+	}
+	mid := r.StartNS + (r.EndNS-r.StartNS)/2
+	var halves [2]int
+	for i := range r.Hits {
+		h := &r.Hits[i]
+		if h.KernelObservedNS < r.StartNS || h.KernelObservedNS >= r.EndNS || h.Count != 1 || h.WeightNS != 1_000_000_000/99 {
+			t.Fatalf("invalid live hit: %+v", h)
+		}
+		if h.KernelObservedNS < mid {
+			halves[0]++
+		} else {
+			halves[1]++
+		}
+	}
+	if halves[0] == 0 || halves[1] == 0 {
+		t.Fatalf("empty live selection: %v", halves)
+	}
+	t.Logf("live recording bytes=%d hits=%d halves=%v dropped=%d clocks=%d", size, len(r.Hits), halves, r.DroppedSamples, len(r.Clocks))
+}
+
+// Compare across window boundaries. The pprof representation orders frames
+// leaf first and appends _[k] to kernel symbols.
+func recordingWeights(r *perfetto.Recording) map[string]int64 {
+	weights := make(map[string]int64)
+	for i := range r.Hits {
+		h := &r.Hits[i]
+		var key strings.Builder
+		fmt.Fprintf(&key, "%d/%d/%q", h.PID, h.CPU, h.Comm)
+		for j := len(h.KernelFrames) - 1; j >= 0; j-- {
+			f := h.KernelFrames[j]
+			fmt.Fprintf(&key, "/%q/%q/%d", f.Name+"_[k]", f.File, f.Line)
+		}
+		for j := len(h.UserFrames) - 1; j >= 0; j-- {
+			f := h.UserFrames[j]
+			fmt.Fprintf(&key, "/%q/%q/%d", f.Name, f.File, f.Line)
+		}
+		weights[key.String()] += h.WeightNS
+	}
+	return weights
+}
+
+func summaryWeights(t *testing.T, docs []*store.Document) (map[string]int64, uint64) {
+	t.Helper()
+	weights := make(map[string]int64)
+	var lost uint64
+	var total int64
+	for _, doc := range docs {
+		if m := doc.ProfileData.Metrics; m != nil {
+			lost += m.DroppedSamples[types.DropReasonCollection]
+		}
+		p := doc.ProfileData.Profile
+		for _, sample := range p.Sample {
+			labels := make(map[string]string)
+			for _, label := range sample.Label {
+				labels[p.StringTable[label.Key]] = p.StringTable[label.Str]
+			}
+			var key strings.Builder
+			fmt.Fprintf(&key, "%s/%s/%q", labels[types.ProfileLabelPID], labels[types.ProfileLabelCPU], labels[types.ProfileLabelComm])
+			for _, id := range sample.LocationId {
+				line := p.Location[id-1].Line[0]
+				f := p.Function[line.FunctionId-1]
+				fmt.Fprintf(&key, "/%q/%q/%d", p.StringTable[f.Name], p.StringTable[f.Filename], line.Line)
+			}
+			weights[key.String()] += sample.Value[0]
+			total += sample.Value[0]
+		}
+	}
+	if total <= 0 {
+		t.Fatal("empty live summary")
+	}
+	t.Logf("live summary windows=%d groups=%d weight_ns=%d dropped=%d", len(docs), len(weights), total, lost)
+	return weights, lost
 }

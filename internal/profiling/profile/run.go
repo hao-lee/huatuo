@@ -87,18 +87,12 @@ func (task *Collection[B]) executeProfiling(
 ) (returnErr error) {
 	defer func() { returnErr = errors.Join(returnErr, formatter.Close()) }()
 
-	pipelineConfig := pipeline.PipelineConfig{
-		AggregationConfig:   p.AggregationConfig,
-		AggregationMode:     p.AggregationMode,
-		AggregationInterval: cfg.AggregationInterval,
-		TracerID:            cfg.ID,
-		Formatter:           formatter,
-	}
+	pipelineConfig := p.pipelineConfig(cfg, formatter)
 	if err := pipelineConfig.Validate(); err != nil {
 		return err
 	}
 
-	pipe, err := task.newPipeline(&pipelineConfig)
+	pipe, err := task.newPipeline(pipelineConfig)
 	if err != nil {
 		return err
 	}
@@ -106,12 +100,22 @@ func (task *Collection[B]) executeProfiling(
 	return runCollection(ctx, cfg, task.Collector, summary, finalizationTimeout)
 }
 
+func (p *ProfilerMeta) pipelineConfig(cfg RunConfig, formatter output.Formatter) *pipeline.PipelineConfig {
+	return &pipeline.PipelineConfig{
+		AggregationConfig:   p.AggregationConfig,
+		AggregationMode:     p.AggregationMode,
+		AggregationInterval: cfg.AggregationInterval,
+		TracerID:            cfg.ID,
+		Formatter:           formatter,
+	}
+}
+
 // The runner owns the collector and the overall stop deadline. Each output
 // arrangement decides how a delivery failure affects the remaining work.
 type delivery[B pipeline.Batch] interface {
-	start(context.Context, context.CancelCauseFunc)
-	enqueue(context.Context, B) error
-	finish(context.Context, func() error) error
+	start(ctx context.Context, cancel context.CancelCauseFunc)
+	enqueue(ctx context.Context, batch B) error
+	finish(ctx context.Context, endFinalization func() error) error
 }
 
 type summaryOutput[B pipeline.Batch] struct {
