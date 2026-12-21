@@ -80,6 +80,8 @@ func (task *recordingTask) record(ctx context.Context, client *toolstream.Client
 	if err != nil {
 		return err
 	}
+
+consume:
 	for {
 		select {
 		case <-ctx.Done():
@@ -89,23 +91,28 @@ func (task *recordingTask) record(ctx context.Context, client *toolstream.Client
 				return err
 			}
 			if !ok {
-				clock := task.clock
-				if err := errors.Join(clock.startErr, clock.endErr); err != nil {
-					return fmt.Errorf("read capture bounds: %w", err)
-				}
-				meta.StartNS, meta.EndNS, meta.Clocks = clock.start, clock.end, clock.clocks
-				if err := encoder.Finish(meta); err != nil {
-					return fmt.Errorf("finish recording: %w", err)
-				}
-				if err := w.flush(); err != nil {
-					return err
-				}
-				commit := profiling.RecordingCommit{TotalBytes: w.total, SHA256: hex.EncodeToString(w.digest.Sum(nil))}
-				return client.Send(ctx, commit, toolstream.SendOptions{End: true, Commit: true})
+				break consume
 			}
 			if err := encoder.WriteBatch(batch); err != nil {
 				return fmt.Errorf("encode OnCPU batch: %w", err)
 			}
 		}
 	}
+
+	clock := task.clock
+	if err := errors.Join(clock.startErr, clock.endErr); err != nil {
+		return fmt.Errorf("read capture bounds: %w", err)
+	}
+	if clock.end == 0 {
+		return errors.New("missing OnCPU capture end")
+	}
+	meta.StartNS, meta.EndNS, meta.Clocks = clock.start, clock.end, clock.clocks
+	if err := encoder.Finish(meta); err != nil {
+		return fmt.Errorf("finish recording: %w", err)
+	}
+	if err := w.flush(); err != nil {
+		return err
+	}
+	commit := profiling.RecordingCommit{TotalBytes: w.total, SHA256: hex.EncodeToString(w.digest.Sum(nil))}
+	return client.Send(ctx, commit, toolstream.SendOptions{End: true, Commit: true})
 }

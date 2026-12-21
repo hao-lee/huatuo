@@ -203,6 +203,9 @@ func attachNativeOnCPU(
 	)
 	hardwareErr := attach(hardware)
 	if hardwareErr == nil {
+		if cfg.WithRecording {
+			log.Debug("native OnCPU recording using hardware PMU")
+		}
 		return nil
 	}
 

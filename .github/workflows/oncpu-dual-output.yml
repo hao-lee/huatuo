@@ -54,11 +54,11 @@ jobs:
       - name: Check dependencies
         if: always() && matrix.check == 'agent'
         run: |
-          go test -count=1 ./internal/toolstream/... ./internal/profiling ./pkg/profiling/store ./internal/nodeagent/profiling ./core/autotracing ./internal/profiling/perfetto
+          go test -count=1 ./internal/toolstream/... ./internal/profiling ./pkg/profiling/store ./internal/nodeagent/profiling ./core/autotracing ./internal/profiling/perfetto/...
       - name: Race detection
         if: matrix.check == 'race'
         run: |
-          go test -race -count=1 -run 'TestRun|TestOnCPU|TestDual|TestRecording|TestNativeOnCPU' ./internal/profiling/profile ./internal/profiling/pipeline ./cmd/profiler/provider
+          go test -race -count=3 -run 'TestRun|TestOnCPU|TestDual|TestRecording|TestNativeOnCPU' ./internal/profiling/profile ./internal/profiling/pipeline ./cmd/profiler/provider
       - name: Benchmark
         if: always() && matrix.check == 'race'
         run: |

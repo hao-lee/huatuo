@@ -50,6 +50,16 @@ func (task *recordingTask) run(ctx context.Context, cfg RunConfig, meta *Profile
 	defer task.clock.stopSampling()
 
 	d := &dualOutput{task: task, id: cfg.ID, batches: make(chan *pipeline.OnCPUBatch, dualQueueCapacity)}
+	// Dial the two services concurrently so their setup timeouts do not add.
+	connected := make(chan struct{})
+	go func() {
+		d.client, d.recording.err = toolstream.NewClient(&toolstream.ClientOptions{
+			SockPath: cfg.OutputDestination, ServiceName: profiling.RecordingServiceName,
+			Version: profiling.RecordingServiceVersion, ToolName: meta.ToolName, TaskID: cfg.ID,
+		})
+		close(connected)
+	}()
+
 	d.formatter, d.summary.err = newFormatter(cfg, meta.ToolName)
 	if d.summary.err == nil {
 		defer func() { returnErr = errors.Join(returnErr, d.formatter.Close()) }()
@@ -59,10 +69,7 @@ func (task *recordingTask) run(ctx context.Context, cfg RunConfig, meta *Profile
 			d.pipe, d.summary.err = pipeline.NewBufferedOnCPUPipeline(config, dualQueueCapacity)
 		}
 	}
-	d.client, d.recording.err = toolstream.NewClient(&toolstream.ClientOptions{
-		SockPath: cfg.OutputDestination, ServiceName: profiling.RecordingServiceName,
-		Version: profiling.RecordingServiceVersion, ToolName: meta.ToolName, TaskID: cfg.ID,
-	})
+	<-connected
 	if d.recording.err == nil {
 		defer func() { returnErr = errors.Join(returnErr, d.client.Close()) }()
 	}
@@ -70,7 +77,12 @@ func (task *recordingTask) run(ctx context.Context, cfg RunConfig, meta *Profile
 		return d.result()
 	}
 
-	return runCollection(ctx, cfg, task.collector, d, timeout)
+	err := runCollection(ctx, cfg, task.collector, d, timeout)
+	if err != nil && d.summary.done == nil {
+		return fmt.Errorf("task %s: collection did not start, neither output published: %w",
+			cfg.ID, errors.Join(err, d.summary.err, d.recording.err))
+	}
+	return err
 }
 
 type dualOutput struct {
@@ -186,9 +198,16 @@ func (d *dualOutput) result() error {
 		log.Infof("task %s: summary and recording confirmed", d.id)
 		return nil
 	}
+	var summaryErr, recordingErr error
+	if d.summary.err != nil {
+		summaryErr = fmt.Errorf("summary: %w", d.summary.err)
+	}
+	if d.recording.err != nil {
+		recordingErr = fmt.Errorf("recording: %w", d.recording.err)
+	}
 	return fmt.Errorf("task %s: summary %s, recording %s: %w", d.id,
 		publicationStatus(d.summary.err), publicationStatus(d.recording.err),
-		errors.Join(d.summary.err, d.recording.err))
+		errors.Join(summaryErr, recordingErr))
 }
 
 func publicationStatus(err error) string {

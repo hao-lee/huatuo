@@ -314,6 +314,9 @@ FineGrainedRecordingIndex = %q
 			if err != nil {
 				t.Errorf("Agent exit: %v", err)
 			}
+			state := cmd.ProcessState
+			usage := state.SysUsage().(*syscall.Rusage)
+			t.Logf("Agent process cpu=%s maxrss_kib=%d", state.UserTime()+state.SystemTime(), usage.Maxrss)
 		case <-time.After(30 * time.Second):
 			_ = cmd.Process.Kill()
 			<-done
@@ -474,9 +477,11 @@ func checkLiveProfiler(t *testing.T, profiler, agent string, cfg store.Config, r
 				_ = load.Wait()
 			}()
 			taskID := uuid.NewString()
-			args := []string{"--type", "cpu", "--language", "c", "--cpu-mode", "oncpu",
+			args := []string{
+				"--type", "cpu", "--language", "c", "--cpu-mode", "oncpu",
 				"--duration", "2", "--aggr-interval", "1", "--freq", "99", "--verbose",
-				"--output-format", "remote-store", "--output-path", toolstream.DefaultSockPath, "--task-id", taskID}
+				"--output-format", "remote-store", "--output-path", toolstream.DefaultSockPath, "--task-id", taskID,
+			}
 			if tc.dual {
 				args = append(args, "--with-recording")
 			}
@@ -491,6 +496,15 @@ func checkLiveProfiler(t *testing.T, profiler, agent string, cfg store.Config, r
 			t.Logf("live profiler exit=%d elapsed=%s cpu=%s maxrss_kib=%d\n%s", state.ExitCode(), time.Since(start),
 				state.UserTime()+state.SystemTime(), usage.Maxrss, logs)
 
+			if tc.wantExit != 0 {
+				wantStatus := "summary confirmed, recording failed"
+				if tc.blocked == cfg.Index {
+					wantStatus = "summary failed, recording confirmed"
+				}
+				if !bytes.Contains(logs, []byte(wantStatus)) {
+					t.Fatalf("expected %q in diagnostics", wantStatus)
+				}
+			}
 			wantSummary := tc.blocked != cfg.Index
 			if ok, err := summaries.IsCommitted(ctx, taskID); err != nil || ok != wantSummary {
 				t.Fatalf("summary published=%v want=%v: %v", ok, wantSummary, err)
