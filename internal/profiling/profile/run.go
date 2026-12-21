@@ -96,7 +96,7 @@ func (task *Collection[B]) executeProfiling(
 	if err != nil {
 		return err
 	}
-	summary := &summaryOutput[B]{pipe: pipe, formatter: formatter, done: make(chan error, 1)}
+	summary := &summaryOutput[B]{caller: ctx, pipe: pipe, formatter: formatter, done: make(chan error, 1)}
 	return runCollection(ctx, cfg, task.Collector, summary, finalizationTimeout)
 }
 
@@ -119,6 +119,7 @@ type delivery[B pipeline.Batch] interface {
 }
 
 type summaryOutput[B pipeline.Batch] struct {
+	caller    context.Context
 	pipe      *pipeline.Pipeline[B]
 	formatter output.Formatter
 	done      chan error
@@ -144,6 +145,11 @@ func (s *summaryOutput[B]) finish(ctx context.Context, endFinalization func() er
 	pipelineErr := <-s.done
 	if err := errors.Join(context.Cause(ctx), pipelineErr); err != nil {
 		return err
+	}
+	// Cancellation can arrive while the pipeline drains, before the
+	// asynchronous propagation callback has run.
+	if s.caller.Err() != nil && !IsNormalStop(s.caller) {
+		return context.Cause(s.caller)
 	}
 	return completeOutput(ctx, s.formatter, endFinalization)
 }

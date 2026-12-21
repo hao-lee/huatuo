@@ -62,6 +62,7 @@ profiler --tui-open p.gob
 | `--memory-mode` | 无 | 原生内存、Java 内存 | 内存观测维度；使用 `--type memory` 时必填 |
 | `--cpu-list` | 全部 CPU | 原生 CPU | CPU 列表或范围；off-CPU 样本按任务切出时所在 CPU 过滤 |
 | `--cpu-mode` | `oncpu` | 原生 CPU | `oncpu` 按频率采样，`offcpu` 归因阻塞与可运行调度延迟 |
+| `--with-recording` | `false` | 原生 on-CPU，`remote-store` | 同时发布 Perfetto 采样明细，要求规范的任务 UUID |
 | `--with-hardware-pmu` | `false` | 原生 on-CPU | 强制使用硬件 PMU 采样；不可用时失败，不回退软件 CPU clock |
 | `--offcpu-phase` | `all` | 原生 off-CPU | 累计 `all`、`blocked` 或 `runqueue` 时间 |
 | `--offcpu-min-duration-us` | `1000` | 原生 off-CPU | 丢弃持续时间小于该微秒数的阶段 |
@@ -73,6 +74,22 @@ profiler --tui-open p.gob
 硬件 PMU 事件或采样不受支持时，命令退出码为 `1`，标准错误以 `Error: hardware_pmu_unavailable:` 标识该错误；权限及其他启动错误不使用此标识。
 
 `--cpu-list` 替代原 `--cpuid`，不保留旧入口。IRQ 工具同样改用 `--cpu-list`，原 `--target-cpu` 已移除；调用脚本与工具需配套升级。
+
+## 原生 on-CPU 采样明细
+
+先配置独立的 [Agent 明细索引](../configuration/huatuo-bamai-configuration_zh.md#61-elasticsearchopensearch)。
+在 Agent 所在主机做短时采集时，将 `TASK_ID` 设为本次平台任务的新 UUID，使用带连字符的小写形式。
+
+```sh
+profiler --type cpu --language c --cpu-mode oncpu --freq 99 --duration 10 \
+  --output-format remote-store --output-path /var/run/huatuo-toolstream.sock \
+  --task-id "${TASK_ID}" --with-recording
+```
+
+一次采集通过两条连接独立发送汇总窗口和带时间戳的命中明细。采集和清理正常且两项均确认成功才返回 0。
+返回 1 时请按任务 ID 分别检查两项结果。提交后未收到确认的结果仍可能已发布。
+一项失败不撤销另一项。某路队列装不下下一批时，该路停止交付，避免发布缺批的结果。
+省略新开关时只交付汇总，现有平台默认行为保持不变。独立读取方式见[明细协议](../../internal/profiling/perfetto/README.md#agent-delivery)。
 
 ## 日志参数
 

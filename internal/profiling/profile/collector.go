@@ -34,8 +34,8 @@ type ProfilerMeta struct {
 	AggregationConfig pipeline.AggregationConfig
 }
 
-// Task keeps the batch type inside one run. Only the typed collector and
-// its pipeline share the enqueue function, including during finalization.
+// Task keeps the batch type inside one run. The collector hands immutable
+// batches to its outputs through the same function during capture and drain.
 type Task interface {
 	run(ctx context.Context, cfg RunConfig, meta *ProfilerMeta, finalizationTimeout time.Duration) error
 }

@@ -31,6 +31,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 
 	"github.com/ccfos/huatuo/internal/log"
@@ -1475,7 +1477,7 @@ func (c *recordingCollector) ReadDataLoop(_ context.Context, enqueue func(*pipel
 	case "aggregation":
 		hit.Count = math.MaxInt64 / 10_000_000
 		return enqueue(&pipeline.OnCPUBatch{FrequencyHz: 100, Hits: []pipeline.OnCPUHit{hit, hit}})
-	case "loss only":
+	case "loss only", "empty":
 		return nil
 	case "large":
 		hit.UserFrames[0].Name = strings.Repeat("f", 2*profiling.MaxRecordingFrameBytes)
@@ -1487,6 +1489,9 @@ func (c *recordingCollector) Finalize(_ context.Context, enqueue func(*pipeline.
 	c.clock.End()
 	if c.failure == "finalize" {
 		return errors.New("finalize failed")
+	}
+	if c.failure == "empty" {
+		return nil
 	}
 	if c.failure != "loss only" {
 		tail := pipeline.OnCPUHit{
@@ -1515,6 +1520,7 @@ func TestDualPublication(t *testing.T) {
 	}{
 		{"parallel", true, true, ""},
 		{"loss only", true, true, ""},
+		{"empty", true, true, ""},
 		{"large", true, true, ""},
 		{"setup", false, true, "summary failed, recording confirmed"},
 		{"encoding", true, false, "summary confirmed, recording failed"},
@@ -1613,14 +1619,16 @@ func TestDualPublication(t *testing.T) {
 			if (summaryCommits == 1) != tc.summary || (recordingCommits == 1) != tc.recording {
 				t.Fatalf("summary commits=%d, recording commits=%d", summaryCommits, recordingCommits)
 			}
-			wantHits, wantWeight := 2, int64(30_000_000)
+			wantHits, wantWeight, wantLost := 2, int64(30_000_000), uint64(7)
 			switch tc.name {
+			case "empty":
+				wantHits, wantWeight, wantLost = 0, 0, 0
 			case "loss only":
 				wantHits, wantWeight = 0, 0
 			case "aggregation":
 				wantHits = 3
 			}
-			if tc.summary && (weight != wantWeight || dropped != 7) {
+			if tc.summary && (weight != wantWeight || dropped != wantLost) {
 				t.Fatalf("summary weight=%d, dropped=%d", weight, dropped)
 			}
 			if !tc.recording {
@@ -1633,13 +1641,26 @@ func TestDualPublication(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if r.TaskID != id || r.FrequencyHz != 100 || len(r.Hits) != wantHits || r.DroppedSamples != 7 {
+			if r.TaskID != id || r.FrequencyHz != 100 || len(r.Hits) != wantHits || r.DroppedSamples != wantLost {
 				t.Fatalf("recording task=%s frequency=%d hits=%d dropped=%d", r.TaskID, r.FrequencyHz, len(r.Hits), r.DroppedSamples)
 			}
 			if wantHits != 0 && (r.Hits[0].TID != 42 || r.Hits[wantHits-1].KernelFrames[0].Name != "tail") {
 				t.Fatal("incorrect ordinary or final hit")
 			}
 		})
+	}
+}
+
+func TestDualUnavailableDestination(t *testing.T) {
+	c := &recordingCollector{clock: &CaptureClock{}}
+	meta := &ProfilerMeta{
+		ToolName: "profiler", Impl: OnCPUWithRecording(c, 100, c.clock), AggregationConfig: testAggregationConfig(),
+	}
+	err := Run(t.Context(), RunConfig{
+		ID: uuid.NewString(), OutputFormat: output.FormatRemoteStore, OutputDestination: filepath.Join(t.TempDir(), "absent"),
+	}, meta)
+	if err == nil || !strings.Contains(err.Error(), "summary failed, recording failed") || c.clock.start != 0 {
+		t.Fatalf("start=%d, error=%v", c.clock.start, err)
 	}
 }
 
@@ -1754,10 +1775,9 @@ func BenchmarkDualOutput(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer server.Close()
-	cfg := RunConfig{
-		ID:           "8c82875e-d75a-487f-959b-29dbcb40400c",
-		OutputFormat: output.FormatRemoteStore, OutputDestination: path,
-	}
+	defer log.SetLevel(log.GetLevel().String())
+	log.SetLevel("error")
+	cfg := RunConfig{OutputFormat: output.FormatRemoteStore, OutputDestination: path}
 	for _, tc := range []struct{ cpus, hz, stacks int }{{64, 99, 1}, {512, 99, 1}, {256, 199, 512}} {
 		burst := &onCPUBurst{}
 		n := (tc.cpus*tc.hz + 5) / 10
@@ -1776,6 +1796,9 @@ func BenchmarkDualOutput(b *testing.B) {
 			b.Run(fmt.Sprintf("%dcpu-%dHz-%dstacks/%s", tc.cpus, tc.hz, tc.stacks, mode), func(b *testing.B) {
 				b.ReportAllocs()
 				for b.Loop() {
+					// Each iteration opens a new task. The previous connection
+					// may still own its session after the reply reaches us.
+					cfg.ID = uuid.NewString()
 					meta := &ProfilerMeta{
 						ToolName: "profiler", AggregationMode: pipeline.AggregationModeOneShot, AggregationConfig: testAggregationConfig(),
 					}
