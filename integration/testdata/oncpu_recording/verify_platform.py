@@ -66,8 +66,8 @@ def wait_ready(url, token=None, status=200):
 
 
 @contextmanager
-def process(*args):
-    child = subprocess.Popen(args, stdout=subprocess.DEVNULL if args[0] == 'yes' else None)
+def process(*args, cwd=None):
+    child = subprocess.Popen(args, cwd=cwd, stdout=subprocess.DEVNULL if args[0] == 'yes' else None)
     try:
         yield
     finally:
@@ -280,7 +280,7 @@ def run(work):
         wait_ready(API, 'owner')
         print("apiserver ready", flush=True)
         with process(BINS / 'huatuo-bamai', '--config-dir', work, '--disable-kubelet', '--region', 'test',
-                     '--tools-bin-dir', BINS, '--bpf-dir', BINS.parent / 'bpf'), process('yes'):
+                     '--tools-bin-dir', BINS, '--bpf-dir', BINS.parent / 'bpf', cwd=BINS.parent), process('yes'):
             wait_ready('http://127.0.0.1:19704/readyz', status=204)
             api('', 'POST', dict(hostname='127.0.0.1', duration_seconds=5, scope='host',
                                  type='cpu', language='c', mode='offcpu', with_recording=True), status=400)
