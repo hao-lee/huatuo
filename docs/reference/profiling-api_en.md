@@ -91,6 +91,7 @@ JSON parameters for `POST /v1/profiling`:
 | `hostname` | Yes | Hostname of the node running the target process, used for scheduling |
 | `scope` | Yes | `host` or `container`, as allowed by the capability table |
 | `container_id` | For container scope | Target container ID |
+| `with_recording` | No | Set to `true` to request a separate recording for native OnCPU. Defaults to summary only. |
 | `binary_match_path` | No | Executable-path match, when allowed by the capability table |
 | `host_cpu_list` | No | Target host logical CPU list, such as `"1,3-10"`; omitted or empty means all CPUs |
 
@@ -230,6 +231,8 @@ Task information is in `data`:
 | `updated_at` | Last task status update time |
 | `started_at` | Actual start time; omitted until execution is observed |
 | `ended_at` | Time of entering a terminal state; omitted while running |
+| `with_recording` | Present and true only when a recording was requested |
+| `recording_url` | Grafana selection link in the list and detail for terminal dual-output jobs when Grafana is configured. Publication is checked on access. |
 | `result_url` | Dashboard link returned by the single-task detail endpoint when complete results are available |
 
 Task states:
@@ -273,10 +276,31 @@ A durably published empty result succeeds with an empty `items` array. Explicit 
 
 Each flame graph request can query at most 100000 windows, 1000000 samples, and 10000000 labels, counted before sample filtering. If a limit is exceeded, narrow the time range or add document filters. Query failures return no partial results. Raw Profile page limits do not cap flame graph aggregation.
 
+### Start a native OnCPU recording from the platform
+
+Create a separate index using `docs/configuration/fine-grained-recordings.json`.
+Set the same `FineGrainedRecordingIndex` under the Agent's
+`[Storage.Elasticsearch]` and the apiserver's `[Elasticsearch]`. Upgrade the
+profiler, Agent and read service before requesting recordings. Only
+`cpu` / `oncpu` with `c`, `c++` or `go` accepts this option. Omitting it or
+sending `false` keeps the original Node request and profiler command.
+
+```http
+POST /v1/profiling
+Authorization: Bearer <owner-token>
+Content-Type: application/json
+
+{"hostname":"node-1","scope":"host","duration_seconds":10,"type":"cpu","language":"c","mode":"oncpu","with_recording":true}
+```
+
+Look up the returned `data.request_id`. Either output can be read independently
+when published, even if the other fails. Stopping during sampling can leave
+both unpublished. A stop does not revoke an existing publication.
+
 ### Independent dual-output reads
 
 These endpoints require a persisted native OnCPU Job that explicitly requested
-both outputs. The public task creation API does not yet request dual output.
+both outputs.
 An uploaded file or UUID alone cannot grant access. The caller must have GET
 permission and own the Job, or be an administrator.
 
@@ -333,6 +357,39 @@ graph. Capture-wide losses cannot be assigned to individual intervals.
 - Each query reads and verifies the complete recording. Reading, decoding
   and selection share the 30-second timeout and concurrency slots.
   A narrower range cannot bypass recording limits.
+
+### Select a time range in Grafana
+
+1. Use an isolated Grafana deployment where everyone allowed to query the
+   data source can share one job owner. Grant that non-admin owner
+   `POST /v1/profiling/recordings/**` and set the Grafana environment variable
+   `HUATUO_RECORDING_TOKEN` to their token. Every viewer uses that identity.
+   Avoid shared admin tokens. Dashboard variables cannot authenticate users.
+   Multi-user deployments need trusted per-user identity forwarding.
+2. From `build/docker/grafana/recording/`, provision `datasource.yaml` in
+   Grafana's data source directory and `oncpu.json` in the file dashboard
+   provider's directory. Adjust the apiserver address and set the apiserver's
+   `Grafana.DashboardBaseURL`. The existing summary dashboard is independent.
+3. Open a terminal job's `recording_url`. It carries the job ID and an initial
+   range from one second before creation to one second after completion.
+   The link can exist before publication. The list needs no main index.
+   During a summary store outage the detail can omit the summary link while
+   retaining the recording link. Drag across the upper chart to recalculate
+   the flame graph. Expand the range in the time picker if host clocks differ.
+
+The built-in Pyroscope data source posts `application/proto` to
+`SelectSeries` and `SelectMergeStacktraces` under
+`/v1/profiling/recordings/querier.v1.QuerierService/`. Both require job access,
+native CPU samples and one exact `{id="<job UUID>"}` matcher. General Pyroscope
+exploration and discovery are outside these two operations.
+
+Both panels use half-open Unix millisecond ranges. Each point sums sampled CPU
+nanoseconds in an occupied bucket at its left edge. The requested step in
+seconds rounds up to milliseconds with at most 10,000 buckets. Gaps do not
+establish idleness. The flame graph always reselects individual hits. Clock
+midpoints only position selected samples on the chart. An uncertain selection
+boundary fails both queries. Use the `elapsed_ns` endpoint to check the trace.
+Each panel independently reads the recording, so use short captures.
 
 ## Stop a Task
 

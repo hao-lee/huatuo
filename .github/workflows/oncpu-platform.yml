@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [platform]
+        check: [unit, race, lint, es, platform]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -55,7 +55,7 @@ jobs:
           "$RUNNER_TEMP/browser/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5
           google-chrome --version
           docker pull grafana/grafana-oss:12.0.3
-      - name: Run standalone Agent against Elasticsearch with refresh disabled
+      - name: Run Agent and selected Elasticsearch integration
         if: matrix.check == 'es' || matrix.check == 'platform'
         run: |
           sudo sysctl -w vm.max_map_count=262144
@@ -63,14 +63,7 @@ jobs:
           trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
           curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
           if [[ '${{ matrix.check }}' == 'platform' ]]; then
-            sudo "$RUNNER_TEMP/browser/bin/python" -u integration/testdata/oncpu_recording/platform.py
+            sudo "$RUNNER_TEMP/browser/bin/python" -u integration/testdata/oncpu_recording/verify_platform.py
           else
             sudo env HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 5m
           fi
-      - name: Keep compiled tools on the fork for exact-source browser retries
-        if: failure() && matrix.check == 'platform'
-        uses: actions/upload-artifact@v4
-        with:
-          name: platform-tools
-          path: _output/
-          retention-days: 1

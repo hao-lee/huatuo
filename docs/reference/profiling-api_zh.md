@@ -96,6 +96,7 @@ curl -sS \
 | `hostname` | 是 | 运行目标进程的节点主机名，用于任务调度 |
 | `scope` | 是 | 能力表允许的 `host` 或 `container` |
 | `container_id` | container 范围必需 | 目标容器 ID |
+| `with_recording` | 否 | 仅原生 OnCPU 支持，设为 `true` 同时请求采样明细。默认只生成汇总 |
 | `binary_match_path` | 否 | 能力表允许时使用的可执行文件路径匹配条件 |
 | `host_cpu_list` | 否 | 目标宿主机的逻辑 CPU 列表，如 `"1,3-10"`；省略或空字符串表示全部 CPU |
 
@@ -237,6 +238,8 @@ curl -sS \
 | `updated_at` | Job 状态最后更新时间 |
 | `started_at` | 实际开始执行时间；尚未观察到运行时不返回 |
 | `ended_at` | 进入终态的时间；运行期间不返回 |
+| `with_recording` | 仅在请求明细时返回 `true`，表示采集意图 |
+| `recording_url` | 配置 Grafana 后，双输出终态任务的列表和详情提供选区入口，打开时检查发布情况 |
 | `result_url` | 完整结果可用时，由单任务详情接口返回的 Dashboard 链接 |
 
 任务状态如下：
@@ -293,10 +296,29 @@ curl -sS \
 10000000 个标签，按样本过滤前计数。超限需缩小时间范围或增加文档过滤条件；查询或
 合并失败不返回部分结果。原始 Profile 的分页上限不限制火焰图聚合数量。
 
+### 从平台发起原生 OnCPU 双输出
+
+先按 `docs/configuration/fine-grained-recordings.json` 创建独立索引，在 Agent 的
+`[Storage.Elasticsearch]` 与 apiserver 的 `[Elasticsearch]` 配置相同的
+`FineGrainedRecordingIndex`。先更新 profiler、Agent 和读取服务，再显式请求明细。
+支持 `c`、`c++`、`go` 的 `cpu` / `oncpu` 组合。其他组合请求明细会被拒绝。
+省略字段或传 `false` 时，Node 请求与 profiler 命令均不带新选项。
+
+```http
+POST /v1/profiling
+Authorization: Bearer <owner-token>
+Content-Type: application/json
+
+{"hostname":"node-1","scope":"host","duration_seconds":10,"type":"cpu","language":"c","mode":"oncpu","with_recording":true}
+```
+
+用返回的 `data.request_id` 查任务。即使一项失败，也可以单独读取另一项已发布的结果。
+在采集中停止可能使两项都没有发布。停止不会撤销已经完成的发布。
+
 ### 独立读取双输出结果
 
 以下两个入口仅适用于持久化 Job 明确请求双输出的原生 OnCPU 任务。
-当前公开的任务创建接口尚未下发双输出请求。手工上传的文件或任务 UUID
+手工上传的文件或任务 UUID
 无法代替 Job。访问需要相应的 GET 权限和任务所有权，管理员也可读取。
 
 | GET 路径 | 成功响应 |
@@ -344,6 +366,30 @@ GET /v1/profiling/{request_id}/results/recording/flamegraph?time_basis=elapsed_n
   `409 recording_clock_uncertain`，仍可用 `elapsed_ns`。
 - 服务端每次读取并校验整份记录，读取、解码和选区计算共用 30 秒超时和并发名额。
   缩小选区不能绕过明细读取上限。
+
+### 在 Grafana 拖选时间范围
+
+1. 仅在允许共享同一任务所有者身份的隔离 Grafana 中，给该普通用户授予
+   `POST /v1/profiling/recordings/**` 权限。把该用户的令牌作为 Grafana 的
+   `HUATUO_RECORDING_TOKEN` 环境变量。所有能查询此数据源的人都使用这一身份。
+   不要使用共享管理员令牌，也不要把 Dashboard 变量当作身份。多用户隔离部署仍需可信的逐用户身份传递。
+2. 从 `build/docker/grafana/recording/` 将 `datasource.yaml` 放入 Grafana 数据源配置目录，
+   将 `oncpu.json` 放入现有文件型 Dashboard 提供器的目录。按部署调整 apiserver 地址，
+   设置 apiserver 的 `Grafana.DashboardBaseURL`。这套配置独立于旧的汇总 Dashboard。
+3. 打开终态任务的 `recording_url`。链接只携带任务 ID、创建前一秒至结束后一秒的初始范围。
+   它不保证明细已发布。任务列表不查询主索引。主索引不可读时，详情可省略汇总链接，仍提供录制入口。
+   在上方散点图横向拖选，下方火焰图按选区重新计算。主机时钟有偏差时可用时间选择器扩大范围。
+
+内置 Pyroscope 数据源以 `application/proto` 向
+`/v1/profiling/recordings/querier.v1.QuerierService/` 下的 `SelectSeries` 和
+`SelectMergeStacktraces` 发送 POST。两者都只接受原生 CPU 样本和一个精确的
+`{id="<任务 UUID>"}` 条件，按任务归属校验。仅覆盖这两种查询，未实现通用 Pyroscope 浏览或发现接口。
+
+选区为 Unix 毫秒半开区间。上图将每个非空桶的采样 CPU 纳秒数相加，横坐标为桶起点。
+步长按请求的秒数向上取整到毫秒，每次至多一万个桶。空白无法证明 CPU 空闲。
+下图始终重新筛选原始命中。对时存在误差时，中点仅用于放置已选中的点。
+选区边界无法确定时两图都报错，可用上述 `elapsed_ns` 接口验证。
+每幅图独立读取一次明细，适合短时诊断。
 
 ## 停止任务
 
