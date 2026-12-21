@@ -1,0 +1,33 @@
+name: OnCPU platform
+on:
+  push:
+    branches: [profiler-oncpu-platform-ci]
+permissions:
+  contents: read
+jobs:
+  generate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+      - name: Generate the public server contract
+        run: |
+          for scope in server node; do
+          for name in server types client; do
+            go tool oapi-codegen -config "apis/v1/$scope/$name.cfg.yaml" -o "apis/v1/$scope/$name.gen.go" apis/v1/$scope/openapi.yaml
+          done
+          done
+          go run ./build/openapi/errorcodes -spec-root . -output-root .
+          go run ./build/openapi/bundle -spec-root . -output-root .
+          git diff --stat
+      - uses: actions/upload-artifact@v4
+        with:
+          name: platform-contract
+          path: |
+            apis/v1/*/*.gen.go
+            apis/v1/*/openapi.gen.json
+          retention-days: 1
+      - run: go test -count=1 ./apis/v1/...
