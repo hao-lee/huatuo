@@ -113,6 +113,7 @@ func (h *NodeAPIHandler) startProfilingOperation(
 			Mode:            profilingdomain.Mode(spec.Mode),
 			BinaryMatchPath: optionalString(spec.BinaryMatchPath),
 			HostCPUList:     optionalString(spec.HostCPUList),
+			WithRecording:   spec.WithRecording != nil && *spec.WithRecording,
 		},
 	}
 	snapshot, created, err := h.profiling.Start(ctx, &request)

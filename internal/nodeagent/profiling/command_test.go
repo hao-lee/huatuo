@@ -191,3 +191,28 @@ func TestBuildCommandPassesCPUList(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordingCommand(t *testing.T) {
+	req := testProfilingRequest()
+	config := testProfilingConfig(t)
+	plain, err := buildCommand(req, config)
+	if err != nil || slices.Contains(plain.Args, "--with-recording") {
+		t.Fatalf("default args = %v, %v", plain.Args, err)
+	}
+	req.Spec.WithRecording = true
+	if err := validateRequest(req); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("non-UUID request: %v", err)
+	}
+	req.RequestID = "6922bb72-e357-46f1-969a-40316f2bc4b1"
+	if err := validateRequest(req); err != nil {
+		t.Fatal(err)
+	}
+	dual, err := buildCommand(req, config)
+	if err != nil || !slices.Contains(dual.Args, "--with-recording") || !slices.Contains(dual.Args, req.RequestID) {
+		t.Fatalf("dual args = %v, %v", dual.Args, err)
+	}
+	req.Spec.Mode = profilingdomain.ModeOffCPU
+	if err := validateRequest(req); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("off-CPU request: %v", err)
+	}
+}

@@ -42,6 +42,9 @@ func buildStartOperationRequest(job *Job) (*nodeapi.StartOperationRequest, error
 			language := nodeapi.ProfilingLanguage(spec.Language)
 			profilingSpec.Language = &language
 		}
+		if spec.WithRecording {
+			profilingSpec.WithRecording = &spec.WithRecording
+		}
 		if spec.BinaryMatchPath != "" {
 			profilingSpec.BinaryMatchPath = &spec.BinaryMatchPath
 		}

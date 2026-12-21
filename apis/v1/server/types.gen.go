@@ -215,6 +215,9 @@ type CreateProfilingJobRequest struct {
 	// Scope Boundary observed by an on-demand operation.
 	Scope externalRef0.ObservationScope `json:"scope"`
 	Type  ProfilingType                 `json:"type"`
+
+	// WithRecording Request a separate native OnCPU recording alongside the summary. Omit for summary only.
+	WithRecording *bool `json:"with_recording,omitempty"`
 }
 
 // CreateTracingJobRequest defines model for CreateTracingJobRequest.
@@ -297,8 +300,11 @@ type ProfilingJob struct {
 	Hostname    string             `json:"hostname"`
 	Language    *ProfilingLanguage `json:"language,omitempty"`
 	Mode        ProfilingMode      `json:"mode"`
-	RequestID   string             `json:"request_id"`
-	ResultURL   *string            `json:"result_url,omitempty"`
+
+	// RecordingURL Grafana link to select recorded hits. Publication is checked at query time.
+	RecordingURL *string `json:"recording_url,omitempty"`
+	RequestID    string  `json:"request_id"`
+	ResultURL    *string `json:"result_url,omitempty"`
 
 	// Scope Boundary observed by an on-demand operation.
 	Scope     externalRef0.ObservationScope `json:"scope"`
@@ -307,6 +313,9 @@ type ProfilingJob struct {
 	Terminal  *JobTerminal                  `json:"terminal,omitempty"`
 	Type      ProfilingType                 `json:"type"`
 	UpdatedAt time.Time                     `json:"updated_at"`
+
+	// WithRecording A native OnCPU recording was requested. This does not indicate publication.
+	WithRecording *bool `json:"with_recording,omitempty"`
 }
 
 // ProfilingJobListResponse defines model for ProfilingJobListResponse.

@@ -63,6 +63,12 @@ type ServerInterface interface {
 	// (POST /v1/profiling/flamegraph/querier.v1.QuerierService/SelectMergeStacktraces)
 	SelectMergeStacktraces(c *gin.Context)
 
+	// (POST /v1/profiling/recordings/querier.v1.QuerierService/SelectMergeStacktraces)
+	SelectRecordingStacktraces(c *gin.Context)
+
+	// (POST /v1/profiling/recordings/querier.v1.QuerierService/SelectSeries)
+	SelectRecordingSeries(c *gin.Context)
+
 	// (GET /v1/profiling/{request_id})
 	GetProfilingJob(c *gin.Context, requestID RequestID)
 
@@ -286,6 +292,36 @@ func (siw *ServerInterfaceWrapper) SelectMergeStacktraces(c *gin.Context) {
 	}
 
 	siw.Handler.SelectMergeStacktraces(c)
+}
+
+// SelectRecordingStacktraces operation middleware
+func (siw *ServerInterfaceWrapper) SelectRecordingStacktraces(c *gin.Context) {
+
+	c.Set(string(BearerAuthScopes), []string{})
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.SelectRecordingStacktraces(c)
+}
+
+// SelectRecordingSeries operation middleware
+func (siw *ServerInterfaceWrapper) SelectRecordingSeries(c *gin.Context) {
+
+	c.Set(string(BearerAuthScopes), []string{})
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.SelectRecordingSeries(c)
 }
 
 // GetProfilingJob operation middleware
@@ -681,6 +717,8 @@ func RegisterHandlersWithOptions(router gin.IRouter, si ServerInterface, options
 	router.POST(options.BaseURL+"/v1/profiling/flamegraph/querier.v1.QuerierService/LabelValues", wrapper.GetProfileLabelValues)
 	router.POST(options.BaseURL+"/v1/profiling/flamegraph/querier.v1.QuerierService/ProfileTypes", wrapper.GetProfileTypes)
 	router.POST(options.BaseURL+"/v1/profiling/flamegraph/querier.v1.QuerierService/SelectMergeStacktraces", wrapper.SelectMergeStacktraces)
+	router.POST(options.BaseURL+"/v1/profiling/recordings/querier.v1.QuerierService/SelectMergeStacktraces", wrapper.SelectRecordingStacktraces)
+	router.POST(options.BaseURL+"/v1/profiling/recordings/querier.v1.QuerierService/SelectSeries", wrapper.SelectRecordingSeries)
 	router.GET(options.BaseURL+"/v1/profiling/:request_id", wrapper.GetProfilingJob)
 	router.GET(options.BaseURL+"/v1/profiling/:request_id/raw", wrapper.GetRawProfiles)
 	router.GET(options.BaseURL+"/v1/profiling/:request_id/results/recording", wrapper.GetPublishedRecording)
@@ -1596,6 +1634,318 @@ func (response SelectMergeStacktraces500JSONResponse) VisitSelectMergeStacktrace
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingStacktracesRequestObject struct {
+	Body io.Reader
+}
+
+type SelectRecordingStacktracesResponseObject interface {
+	VisitSelectRecordingStacktracesResponse(w http.ResponseWriter) error
+}
+
+type SelectRecordingStacktraces200ApplicationProtoResponse struct {
+	ProtobufResponseApplicationProtoResponse
+}
+
+func (response SelectRecordingStacktraces200ApplicationProtoResponse) VisitSelectRecordingStacktracesResponse(w http.ResponseWriter) error {
+
+	w.Header().Set("Content-Type", "application/proto")
+	if response.ContentLength != 0 {
+		w.Header().Set("Content-Length", fmt.Sprint(response.ContentLength))
+	}
+	w.WriteHeader(200)
+
+	if closer, ok := response.Body.(io.ReadCloser); ok {
+		defer closer.Close()
+	}
+	_, err := io.Copy(w, response.Body)
+	return err
+}
+
+type SelectRecordingStacktraces400JSONResponse struct{ BadRequestJSONResponse }
+
+func (response SelectRecordingStacktraces400JSONResponse) VisitSelectRecordingStacktracesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingStacktraces401JSONResponse struct{ UnauthenticatedJSONResponse }
+
+func (response SelectRecordingStacktraces401JSONResponse) VisitSelectRecordingStacktracesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("WWW-Authenticate", fmt.Sprint(response.Headers.WWWAuthenticate))
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingStacktraces403JSONResponse struct{ PermissionDeniedJSONResponse }
+
+func (response SelectRecordingStacktraces403JSONResponse) VisitSelectRecordingStacktracesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingStacktraces404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response SelectRecordingStacktraces404JSONResponse) VisitSelectRecordingStacktracesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingStacktraces409JSONResponse struct{ ConflictJSONResponse }
+
+func (response SelectRecordingStacktraces409JSONResponse) VisitSelectRecordingStacktracesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingStacktraces413JSONResponse struct{ RequestTooLargeJSONResponse }
+
+func (response SelectRecordingStacktraces413JSONResponse) VisitSelectRecordingStacktracesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(413)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingStacktraces415JSONResponse struct {
+	UnsupportedMediaTypeJSONResponse
+}
+
+func (response SelectRecordingStacktraces415JSONResponse) VisitSelectRecordingStacktracesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(415)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingStacktraces500JSONResponse struct{ InternalErrorJSONResponse }
+
+func (response SelectRecordingStacktraces500JSONResponse) VisitSelectRecordingStacktracesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingStacktraces503JSONResponse struct{ ServiceUnavailableJSONResponse }
+
+func (response SelectRecordingStacktraces503JSONResponse) VisitSelectRecordingStacktracesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingSeriesRequestObject struct {
+	Body io.Reader
+}
+
+type SelectRecordingSeriesResponseObject interface {
+	VisitSelectRecordingSeriesResponse(w http.ResponseWriter) error
+}
+
+type SelectRecordingSeries200ApplicationProtoResponse struct {
+	ProtobufResponseApplicationProtoResponse
+}
+
+func (response SelectRecordingSeries200ApplicationProtoResponse) VisitSelectRecordingSeriesResponse(w http.ResponseWriter) error {
+
+	w.Header().Set("Content-Type", "application/proto")
+	if response.ContentLength != 0 {
+		w.Header().Set("Content-Length", fmt.Sprint(response.ContentLength))
+	}
+	w.WriteHeader(200)
+
+	if closer, ok := response.Body.(io.ReadCloser); ok {
+		defer closer.Close()
+	}
+	_, err := io.Copy(w, response.Body)
+	return err
+}
+
+type SelectRecordingSeries400JSONResponse struct{ BadRequestJSONResponse }
+
+func (response SelectRecordingSeries400JSONResponse) VisitSelectRecordingSeriesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingSeries401JSONResponse struct{ UnauthenticatedJSONResponse }
+
+func (response SelectRecordingSeries401JSONResponse) VisitSelectRecordingSeriesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("WWW-Authenticate", fmt.Sprint(response.Headers.WWWAuthenticate))
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingSeries403JSONResponse struct{ PermissionDeniedJSONResponse }
+
+func (response SelectRecordingSeries403JSONResponse) VisitSelectRecordingSeriesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingSeries404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response SelectRecordingSeries404JSONResponse) VisitSelectRecordingSeriesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingSeries409JSONResponse struct{ ConflictJSONResponse }
+
+func (response SelectRecordingSeries409JSONResponse) VisitSelectRecordingSeriesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingSeries413JSONResponse struct{ RequestTooLargeJSONResponse }
+
+func (response SelectRecordingSeries413JSONResponse) VisitSelectRecordingSeriesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(413)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingSeries415JSONResponse struct {
+	UnsupportedMediaTypeJSONResponse
+}
+
+func (response SelectRecordingSeries415JSONResponse) VisitSelectRecordingSeriesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(415)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingSeries500JSONResponse struct{ InternalErrorJSONResponse }
+
+func (response SelectRecordingSeries500JSONResponse) VisitSelectRecordingSeriesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type SelectRecordingSeries503JSONResponse struct{ ServiceUnavailableJSONResponse }
+
+func (response SelectRecordingSeries503JSONResponse) VisitSelectRecordingSeriesResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
 	_, err := buf.WriteTo(w)
 	return err
 }
@@ -2819,6 +3169,12 @@ type StrictServerInterface interface {
 	// (POST /v1/profiling/flamegraph/querier.v1.QuerierService/SelectMergeStacktraces)
 	SelectMergeStacktraces(ctx context.Context, request SelectMergeStacktracesRequestObject) (SelectMergeStacktracesResponseObject, error)
 
+	// (POST /v1/profiling/recordings/querier.v1.QuerierService/SelectMergeStacktraces)
+	SelectRecordingStacktraces(ctx context.Context, request SelectRecordingStacktracesRequestObject) (SelectRecordingStacktracesResponseObject, error)
+
+	// (POST /v1/profiling/recordings/querier.v1.QuerierService/SelectSeries)
+	SelectRecordingSeries(ctx context.Context, request SelectRecordingSeriesRequestObject) (SelectRecordingSeriesResponseObject, error)
+
 	// (GET /v1/profiling/{request_id})
 	GetProfilingJob(ctx context.Context, request GetProfilingJobRequestObject) (GetProfilingJobResponseObject, error)
 
@@ -3162,6 +3518,58 @@ func (sh *strictHandler) SelectMergeStacktraces(ctx *gin.Context) {
 		sh.options.HandlerErrorFunc(ctx, err)
 	} else if validResponse, ok := response.(SelectMergeStacktracesResponseObject); ok {
 		if err := validResponse.VisitSelectMergeStacktracesResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// SelectRecordingStacktraces operation middleware
+func (sh *strictHandler) SelectRecordingStacktraces(ctx *gin.Context) {
+	var request SelectRecordingStacktracesRequestObject
+
+	request.Body = ctx.Request.Body
+
+	handler := func(ctx *gin.Context, request interface{}) (interface{}, error) {
+		return sh.ssi.SelectRecordingStacktraces(ctx, request.(SelectRecordingStacktracesRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "SelectRecordingStacktraces")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(SelectRecordingStacktracesResponseObject); ok {
+		if err := validResponse.VisitSelectRecordingStacktracesResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// SelectRecordingSeries operation middleware
+func (sh *strictHandler) SelectRecordingSeries(ctx *gin.Context) {
+	var request SelectRecordingSeriesRequestObject
+
+	request.Body = ctx.Request.Body
+
+	handler := func(ctx *gin.Context, request interface{}) (interface{}, error) {
+		return sh.ssi.SelectRecordingSeries(ctx, request.(SelectRecordingSeriesRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "SelectRecordingSeries")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(SelectRecordingSeriesResponseObject); ok {
+		if err := validResponse.VisitSelectRecordingSeriesResponse(ctx.Writer); err != nil {
 			sh.options.ResponseErrorHandlerFunc(ctx, err)
 		}
 	} else if response != nil {

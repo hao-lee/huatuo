@@ -200,6 +200,10 @@
           },
           "type": {
             "$ref": "#/components/schemas/ProfilingType"
+          },
+          "with_recording": {
+            "description": "Request a separate native OnCPU recording alongside the summary. Omit for summary only.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -456,8 +460,16 @@
               "mode": {
                 "$ref": "#/components/schemas/ProfilingMode"
               },
+              "recording_url": {
+                "description": "Grafana link to select recorded hits. Publication is checked at query time.",
+                "type": "string"
+              },
               "type": {
                 "$ref": "#/components/schemas/ProfilingType"
+              },
+              "with_recording": {
+                "description": "A native OnCPU recording was requested. This does not indicate publication.",
+                "type": "boolean"
               }
             },
             "required": [
@@ -1265,6 +1277,118 @@
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "tags": [
+          "profiling"
+        ]
+      }
+    },
+    "/v1/profiling/recordings/querier.v1.QuerierService/SelectMergeStacktraces": {
+      "post": {
+        "description": "Query one authorized native OnCPU recording by exact job ID and Unix millisecond range.",
+        "operationId": "selectRecordingStacktraces",
+        "requestBody": {
+          "content": {
+            "application/proto": {
+              "schema": {
+                "$ref": "#/components/schemas/ProtobufPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ProtobufResponse"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/PermissionDenied"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/RequestTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "tags": [
+          "profiling"
+        ]
+      }
+    },
+    "/v1/profiling/recordings/querier.v1.QuerierService/SelectSeries": {
+      "post": {
+        "description": "Query one authorized native OnCPU recording by exact job ID and Unix millisecond range.",
+        "operationId": "selectRecordingSeries",
+        "requestBody": {
+          "content": {
+            "application/proto": {
+              "schema": {
+                "$ref": "#/components/schemas/ProtobufPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/ProtobufResponse"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/PermissionDenied"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/RequestTooLarge"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
           }
         },
         "security": [

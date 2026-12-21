@@ -379,6 +379,10 @@
           },
           "type": {
             "$ref": "#/components/schemas/ProfilingType"
+          },
+          "with_recording": {
+            "description": "Request a separate native OnCPU recording alongside the summary. Omit for summary only.",
+            "type": "boolean"
           }
         },
         "required": [

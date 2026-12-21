@@ -269,3 +269,15 @@ func TestProfileQueryErrorMapsServiceContract(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordingIntent(t *testing.T) {
+	spec := &profiling.Spec{Type: profiling.TypeCPU, Language: profiling.LanguageGo, Mode: profiling.ModeOnCPU}
+	source := &job.Job{Kind: job.KindProfiling, Spec: job.Spec{Profiling: spec}}
+	if got := mapProfilingJob(source); got.WithRecording != nil || got.RecordingURL != nil {
+		t.Fatalf("legacy job = %+v", got)
+	}
+	spec.WithRecording = true
+	if got := mapProfilingJob(source); got.WithRecording == nil || !*got.WithRecording {
+		t.Fatalf("missing intent: %+v", got)
+	}
+}

@@ -5,29 +5,50 @@ on:
 permissions:
   contents: read
 jobs:
-  generate:
+  recording:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [unit, lint]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25.14'
-      - name: Generate the public server contract
+          cache: true
+      - name: Generate Huatuo test prerequisites
         run: |
-          for scope in server node; do
-          for name in server types client; do
-            go tool oapi-codegen -config "apis/v1/$scope/$name.cfg.yaml" -o "apis/v1/$scope/$name.gen.go" apis/v1/$scope/openapi.yaml
-          done
-          done
-          go run ./build/openapi/errorcodes -spec-root . -output-root .
-          go run ./build/openapi/bundle -spec-root . -output-root .
-          git diff --stat
-      - uses: actions/upload-artifact@v4
-        with:
-          name: platform-contract
-          path: |
-            apis/v1/*/*.gen.go
-            apis/v1/*/openapi.gen.json
-          retention-days: 1
-      - run: go test -count=1 ./apis/v1/...
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+      - name: Verify API, job and profiling compatibility
+        if: matrix.check == 'unit'
+        run: |
+          go test -count=1 ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/... ./cmd/huatuo-apiserver/... ./internal/profiling/{aggregation,window,query,perfetto/...} ./pkg/profiling/...
+      - name: Race detection
+        if: matrix.check == 'race'
+        run: |
+          go test -race -count=3 -run 'TestSelectOnCPU|TestSelectMergeStacktracesUses|TestJobRequestContext|TestPublished|TestRecording|TestServerAPIError' ./cmd/huatuo-apiserver/handlers/... ./internal/profiling/query ./pkg/profiling/store ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers
+      - name: Lint changed packages
+        if: matrix.check == 'lint'
+        run: |
+          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
+          golangci-lint run --config .golangci.yaml ./cmd/huatuo-apiserver/handlers/... ./internal/profiling/query ./internal/profiling/perfetto/... ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/server ./integration/testdata/oncpu_recording
+      - name: Build the Agent and standalone integration test
+        if: matrix.check == 'es'
+        run: |
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          go test -race -c -o _output/bin/test-recording ./integration/testdata/oncpu_recording
+      - name: Run standalone Agent against Elasticsearch with refresh disabled
+        if: matrix.check == 'es'
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          sudo env HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 5m

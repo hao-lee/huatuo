@@ -132,6 +132,7 @@ func (h *APIHandler) CreateProfilingJob(
 			Mode:            profilingdomain.Mode(request.Body.Mode),
 			BinaryMatchPath: optionalValue(request.Body.BinaryMatchPath),
 			HostCPUList:     optionalValue(request.Body.HostCPUList),
+			WithRecording:   request.Body.WithRecording != nil && *request.Body.WithRecording,
 		},
 	})
 	if err != nil {
@@ -161,6 +162,7 @@ func (h *APIHandler) ListProfilingJobs(
 	result.Data.Items = make([]serverapi.ProfilingJob, len(page.Items))
 	for i, item := range page.Items {
 		result.Data.Items[i] = mapProfilingJob(item)
+		result.Data.Items[i].RecordingURL = h.profiling.RecordingURL(item)
 	}
 	result.Data.HasMore = page.HasMore
 	result.Data.Limit = limit
@@ -303,8 +305,10 @@ func (h *APIHandler) GetProfilingJob(
 		return nil, serverAPIError(err)
 	}
 	payload := mapProfilingJob(currentJob)
+	payload.RecordingURL = h.profiling.RecordingURL(currentJob)
 	payload.ResultURL, err = h.profiling.ResultURL(ctx, currentJob)
-	if err != nil {
+	// A summary store outage must not hide an independent recording link.
+	if err != nil && (payload.RecordingURL == nil || !errors.Is(err, profilinghandler.ErrResultStoreUnavailable)) {
 		return nil, serverAPIError(err)
 	}
 	return serverapi.GetProfilingJob200JSONResponse(
@@ -531,7 +535,7 @@ func (h *APIHandler) StopTracingJob(
 
 func mapProfilingJob(source *job.Job) serverapi.ProfilingJob {
 	common := mapCommonJob(source)
-	return serverapi.ProfilingJob{
+	payload := serverapi.ProfilingJob{
 		RequestID:       common.RequestID,
 		Hostname:        common.Hostname,
 		DurationSeconds: common.DurationSeconds,
@@ -549,6 +553,10 @@ func mapProfilingJob(source *job.Job) serverapi.ProfilingJob {
 		BinaryMatchPath: optionalString(source.Spec.Profiling.BinaryMatchPath),
 		HostCPUList:     optionalString(source.Spec.Profiling.HostCPUList),
 	}
+	if source.Spec.Profiling.WithRecording {
+		payload.WithRecording = &source.Spec.Profiling.WithRecording
+	}
+	return payload
 }
 
 func mapTracingJob(source *job.Job) serverapi.TracingJob {
@@ -706,24 +714,31 @@ func (h *APIHandler) authorizeProfileQuery(ctx context.Context) error {
 	return nil
 }
 
+func readProtobufRequest(body io.Reader, request proto.Message) error {
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return response.ErrInvalidRequest.WithMessage("read protobuf request: " + err.Error())
+	}
+	if err := proto.Unmarshal(data, request); err != nil {
+		return response.ErrInvalidRequest.WithMessage("invalid protobuf request")
+	}
+	return nil
+}
+
 func invokeProfileQuery[Request, Result proto.Message](
 	ctx context.Context,
 	body io.Reader,
 	request Request,
 	invoke func(context.Context, Request) (Result, error),
 ) ([]byte, error) {
-	data, err := io.ReadAll(body)
-	if err != nil {
-		return nil, response.ErrInvalidRequest.WithMessage("read protobuf request: " + err.Error())
-	}
-	if err := proto.Unmarshal(data, request); err != nil {
-		return nil, response.ErrInvalidRequest.WithMessage("invalid protobuf request")
+	if err := readProtobufRequest(body, request); err != nil {
+		return nil, err
 	}
 	result, err := invoke(ctx, request)
 	if err != nil {
 		return nil, profileQueryError(err)
 	}
-	data, err = proto.Marshal(result)
+	data, err := proto.Marshal(result)
 	if err != nil {
 		return nil, fmt.Errorf("encode protobuf response: %w", err)
 	}

@@ -281,6 +281,9 @@ type ProfilingOperationSpec struct {
 	Language    *ProfilingLanguage `json:"language,omitempty"`
 	Mode        ProfilingMode      `json:"mode"`
 	Type        ProfilingType      `json:"type"`
+
+	// WithRecording Request a separate native OnCPU recording alongside the summary. Omit for summary only.
+	WithRecording *bool `json:"with_recording,omitempty"`
 }
 
 // ProfilingType defines model for ProfilingType.
