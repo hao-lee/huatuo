@@ -1,0 +1,112 @@
+{
+  "uid": "huatuo-oncpu-recording",
+  "title": "Huatuo OnCPU recording",
+  "schemaVersion": 41,
+  "timezone": "browser",
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Sampled CPU time per bucket",
+      "datasource": {
+        "type": "grafana-pyroscope-datasource",
+        "uid": "huatuo-oncpu-recordings"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 7
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-pyroscope-datasource",
+            "uid": "huatuo-oncpu-recordings"
+          },
+          "profileTypeId": "process_cpu:cpu:nanoseconds:cpu:nanoseconds",
+          "labelSelector": "{id=\"$task_id\"}",
+          "queryType": "metrics",
+          "refId": "A",
+          "groupBy": [],
+          "spanSelector": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ns",
+          "min": 0,
+          "custom": {
+            "drawStyle": "points",
+            "showPoints": "always",
+            "pointSize": 5
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single"
+        }
+      },
+      "description": "Drag across the chart to recompute the flame graph from individual samples. Each point sums sampled CPU time in a display bucket. Gaps do not prove idleness."
+    },
+    {
+      "id": 2,
+      "type": "flamegraph",
+      "title": "OnCPU / $task_id",
+      "datasource": {
+        "type": "grafana-pyroscope-datasource",
+        "uid": "huatuo-oncpu-recordings"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 7,
+        "w": 24,
+        "h": 18
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-pyroscope-datasource",
+            "uid": "huatuo-oncpu-recordings"
+          },
+          "profileTypeId": "process_cpu:cpu:nanoseconds:cpu:nanoseconds",
+          "labelSelector": "{id=\"$task_id\"}",
+          "queryType": "profile",
+          "refId": "A",
+          "groupBy": [],
+          "spanSelector": []
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {},
+      "description": "Stack widths show sampled CPU time in the selected interval. Zoom out with the dashboard time picker."
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "task_id",
+        "label": "Job ID",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        }
+      }
+    ]
+  },
+  "time": {
+    "from": "now-5m",
+    "to": "now"
+  },
+  "refresh": ""
+}
