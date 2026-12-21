@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -253,8 +254,12 @@ func (s *Storage) Get(ctx context.Context, id string) (rec driver.Record, err er
 	}
 
 	var payload esget.Response
-	if err = json.NewDecoder(res.Body).Decode(&payload); err != nil {
+	decoder := json.NewDecoder(res.Body)
+	if err = decoder.Decode(&payload); err != nil {
 		return rec, fmt.Errorf("elasticsearch backend get %s/%s: decode: %w", s.index, id, err)
+	}
+	if strings.HasPrefix(s.index, "recordings-") {
+		fmt.Fprintln(os.Stderr, "ESJSON", decoder.InputOffset())
 	}
 	if !payload.Found {
 		return rec, driver.ErrNotFound

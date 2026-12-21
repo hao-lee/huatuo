@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strconv"
 	"time"
 
@@ -148,10 +149,13 @@ func (s *Service) withPublishedRecording(
 	if s.recordings == nil {
 		return ErrResultStoreUnavailable
 	}
+	// Test-only timing spans stop before protobuf serialization.
+	start := time.Now()
 	select {
 	case s.recordingReads <- struct{}{}:
 		defer func() { <-s.recordingReads }()
 	default:
+		fmt.Fprintln(os.Stderr, "BUSY", requestID)
 		return ErrResultStoreUnavailable
 	}
 	readCtx, cancel := context.WithTimeout(ctx, recordingReadTimeout)
@@ -165,6 +169,7 @@ func (s *Service) withPublishedRecording(
 	case err != nil:
 		return normalizeResultStoreError(ctx, currentJob.ID, err)
 	}
+	read := time.Now()
 	recording, err := perfetto.DecodeOnCPULimited(readCtx, data, maxRecordingHits)
 	if errors.Is(err, perfetto.ErrTooManyHits) {
 		return ErrRecordingTooLarge
@@ -175,7 +180,9 @@ func (s *Service) withPublishedRecording(
 	if recording.TaskID != currentJob.ID {
 		return normalizeResultStoreError(ctx, currentJob.ID, errors.New("recording task ID mismatch"))
 	}
+	decoded := time.Now()
 	err = consume(readCtx, data, recording)
+	fmt.Fprintln(os.Stderr, "STAGES", requestID, len(data), read.Sub(start).Microseconds(), decoded.Sub(read).Microseconds(), time.Since(decoded).Microseconds(), err == nil)
 	if err == nil || errors.Is(err, profilequery.ErrOutsideRecording) ||
 		errors.Is(err, profilequery.ErrClockUncertain) || errors.Is(err, profilequery.ErrInvalidQuery) {
 		return err

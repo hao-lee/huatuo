@@ -640,3 +640,103 @@ func summaryWeights(t *testing.T, docs []*store.Document) (map[string]int64, uin
 	t.Logf("live summary windows=%d groups=%d weight_ns=%d dropped=%d", len(docs), len(weights), total, lost)
 	return weights, lost
 }
+
+// TestResourceCapture compares alternating modes under a fixed CPU load. It
+// records both process lifetimes, including startup and final publication.
+func TestResourceCapture(t *testing.T) {
+	work := os.Getenv("RESOURCE_WORK")
+	if work == "" {
+		t.Skip("requires isolated CI VM")
+	}
+	ctx := t.Context()
+	address := os.Getenv("HUATUO_TEST_ES")
+	cfg := store.Config{Addresses: []string{address}, Username: "integration", Password: "integration", Index: os.Getenv("RESOURCE_MAIN")}
+	idx := os.Getenv("RESOURCE_RECORDINGS")
+	recordings, err := store.NewRecordingStore(ctx, cfg, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recordings.Close(ctx)
+	summaries, err := store.NewFromConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer summaries.Close(ctx)
+	target, err := url.Parse(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	load := exec.CommandContext(ctx, "yes")
+	if err := load.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = load.Process.Kill(); _ = load.Wait() }()
+	for n, mode := range []string{"summary", "dual", "dual", "summary", "dual", "summary", "summary", "dual", "lag0", "lag200", "lag200", "lag0"} {
+		t.Run(fmt.Sprintf("%02d-%s", n, mode), func(t *testing.T) {
+			proxy := httputil.NewSingleHostReverseProxy(target)
+			proxy.ModifyResponse = func(res *http.Response) error {
+				if res.StatusCode == http.StatusCreated && strings.HasPrefix(res.Request.URL.Path, "/"+idx+"/") {
+					if mode == "lag200" {
+						time.Sleep(200 * time.Millisecond)
+					}
+					fmt.Printf("REC_WRITE %d %s\n", n, filepath.Base(res.Request.URL.Path))
+				}
+				return nil
+			}
+			agentCfg := cfg
+			if strings.HasPrefix(mode, "lag") {
+				srv := httptest.NewServer(proxy)
+				t.Cleanup(srv.Close)
+				agentCfg.Addresses = []string{srv.URL}
+			}
+			startAgent(t, os.Getenv("HUATUO_TEST_AGENT"), &agentCfg, idx)
+			id := uuid.NewString()
+			args := []string{"--type", "cpu", "--language", "c", "--cpu-mode", "oncpu", "--duration", "5", "--aggr-interval", "1", "--freq", "99", "--output-format", "remote-store", "--output-path", toolstream.DefaultSockPath, "--task-id", id}
+			if mode != "summary" {
+				args = append(args, "--with-recording")
+			}
+			taskCtx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(taskCtx, os.Getenv("HUATUO_TEST_PROFILER"), args...)
+			start := time.Now()
+			out, err := cmd.CombinedOutput()
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("profiler: %v: %s", err, out)
+			}
+			if ok, err := summaries.IsCommitted(taskCtx, id); err != nil || !ok {
+				t.Fatalf("summary %v %v", ok, err)
+			}
+			es(t, http.MethodPost, address+"/"+cfg.Index+"/_refresh", "")
+			docs, err := summaries.ListByTracerID(taskCtx, id, 100, 0)
+			if err != nil || len(docs) == 0 {
+				t.Fatalf("windows %d: %v", len(docs), err)
+			}
+			summary, dropped := summaryWeights(t, docs)
+			var weight int64
+			for _, v := range summary {
+				weight += v
+			}
+			raw, err := recordings.ReadOnCPU(taskCtx, id)
+			if mode == "summary" {
+				if raw != nil || !errors.Is(err, driver.ErrNotFound) {
+					t.Fatalf("unexpected recording %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				rec, err := perfetto.DecodeOnCPU(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				verifyLiveRecording(t, id, rec, len(raw))
+				if rec.DroppedSamples != dropped || !maps.Equal(summary, recordingWeights(rec)) {
+					t.Fatal("weight mismatch")
+				}
+			}
+			st := cmd.ProcessState
+			fmt.Printf("CAPTURE %d %s %d %d %d %d %d %d\n", n, mode, elapsed.Microseconds(), (st.UserTime() + st.SystemTime()).Microseconds(), st.SysUsage().(*syscall.Rusage).Maxrss, len(raw), weight/(1_000_000_000/99), dropped)
+		})
+	}
+}
