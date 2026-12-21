@@ -6,6 +6,10 @@ permissions:
   contents: read
 jobs:
   recording:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [agent, race, lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -22,22 +26,23 @@ jobs:
           go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
           make gen-build
       - name: Check byte transport and JSON compatibility
+        if: matrix.check == 'agent'
         run: |
           go test -count=1 ./internal/toolstream/...
-          go test -race -count=3 -run 'TestByteReceiver|TestTaskOwnership|TestClientCommitDeadline|TestClientCancellation' ./internal/toolstream/...
       - name: Verify recording publication and storage
-        if: always()
+        if: always() && matrix.check == 'agent'
         run: |
           go test -count=1 ./pkg/profiling/store ./internal/storage/elasticsearch
           go test -count=1 ./internal/profiling ./internal/config ./cmd/huatuo-bamai/config
-          go test -race -count=1 -run 'TestRecording|TestCommitRequiresDurableWindows' ./pkg/profiling/store ./internal/profiling
       - name: Build the Agent and standalone integration test
-        if: always()
+        if: always() && matrix.check == 'agent'
         run: |
           go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          cp .github/workflows/scripts/recording/replay_test.go integration/testdata/oncpu_recording/
           go test -c -o _output/bin/test-recording ./integration/testdata/oncpu_recording
+          rm integration/testdata/oncpu_recording/replay_test.go
       - name: Run standalone Agent against Elasticsearch with refresh disabled
-        if: always()
+        if: always() && matrix.check == 'agent'
         run: |
           sudo sysctl -w vm.max_map_count=262144
           docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
@@ -45,11 +50,16 @@ jobs:
           curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
           sudo env HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 3m
       - name: JSON callers, Agent handlers and profiling compatibility
-        if: always()
+        if: always() && matrix.check == 'agent'
         run: |
-          go test -count=1 ./cmd/huatuo-bamai ./cmd/iotracing ./cmd/dropwatch ./cmd/tcpshark/... ./core/events ./core/autotracing ./internal/profiling/{query,window,pipeline} ./cmd/profiler/provider
+          go test -count=1 ./cmd/huatuo-bamai ./cmd/iotracing ./cmd/dropwatch ./cmd/tcpshark/... ./core/events ./core/autotracing ./internal/profiling/{query,window,pipeline} ./cmd/profiler/provider ./cmd/huatuo-apiserver ./cmd/huatuo-apiserver/config ./cmd/huatuo-apiserver/handlers
+      - name: Race detection
+        if: matrix.check == 'race'
+        run: |
+          go test -race -count=3 -run 'TestByteReceiver|TestTaskOwnership|TestClientCommitDeadline|TestClientCancellation' ./internal/toolstream/...
+          go test -race -count=1 -run 'TestRecording|TestCommitRequiresDurableWindows' ./pkg/profiling/store ./internal/profiling
       - name: Lint changed packages
-        if: always()
+        if: matrix.check == 'lint'
         run: |
           go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
           golangci-lint run --config .golangci.yaml ./internal/toolstream/... ./internal/profiling ./internal/config ./pkg/profiling/... ./cmd/huatuo-bamai/config ./cmd/huatuo-bamai ./integration/testdata/oncpu_recording

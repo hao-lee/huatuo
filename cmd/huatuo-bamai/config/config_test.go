@@ -389,7 +389,7 @@ FineGrainedRecordingIndex = "test_recordings"
 	if err := Load(path, Options{DisableStorage: true}); err != nil {
 		t.Fatalf("Load() with storage disabled: %v", err)
 	}
-	if !Get().Storage.Elasticsearch.Enabled() || Get().ProfilingStoreConfig() != nil {
+	if !Get().Storage.Elasticsearch.Enabled() || Get().ProfilingStoreConfig() != nil || Get().FineGrainedRecordingIndex() != "" {
 		t.Error("--disable-storage did not override the Elasticsearch settings for profiling")
 	}
 	if !Get().AutoTracing.Dload.EnableProfiling {

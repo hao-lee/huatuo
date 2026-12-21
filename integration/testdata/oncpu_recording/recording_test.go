@@ -60,8 +60,10 @@ func TestAgentRecording(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	taskID := uuid.NewString()
-	cfg := store.Config{Addresses: []string{address}, Username: "integration", Password: "integration",
-		Index: "events-" + taskID}
+	cfg := store.Config{
+		Addresses: []string{address}, Username: "integration", Password: "integration",
+		Index: "events-" + taskID,
+	}
 	recordingIndex := "recordings-" + taskID
 	base := address + "/" + recordingIndex
 	mapping, err := os.ReadFile("docs/configuration/fine-grained-recordings.json")
@@ -177,45 +179,74 @@ func TestAgentRecording(t *testing.T) {
 	verifyRecording(t, reader, largeTask, large, 65536)
 	verifyRecording(t, reader, lossTask, loss, 0)
 
-	// The old JSON service must remain usable even when detail is unavailable.
+	checkIndependentResults(t, agent, cfg, recordingIndex, reader)
+}
+
+// Open both connections for the same UUID and check both commit responses
+// against the publications in ES. Block writes to only one index at a time.
+func checkIndependentResults(t *testing.T, agent string, cfg store.Config, recordingIndex string, reader *store.RecordingStore) {
+	ctx := t.Context()
 	summaries, err := store.NewFromConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer summaries.Close(ctx)
-	es(t, http.MethodPut, base+"/_settings", `{"index.blocks.write":true}`)
-	for _, test := range []struct{ name, index, failure string }{
-		{"disabled", "", "no handler registered"},
-		{"same-index", cfg.Index, "no handler registered"},
-		{"write-blocked", recordingIndex, "403"},
+	for _, test := range []struct{ name, index, blocked, recordingError string }{
+		{"both", recordingIndex, "", ""},
+		{"summary-blocked", recordingIndex, cfg.Index, ""},
+		{"recording-blocked", recordingIndex, recordingIndex, "403"},
+		{"disabled", "", "", "no handler registered"},
+		{"same-index", cfg.Index, "", "no handler registered"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			if test.blocked != "" {
+				settings := cfg.Addresses[0] + "/" + test.blocked + "/_settings"
+				es(t, http.MethodPut, settings, `{"index.blocks.write":true}`)
+				defer es(t, http.MethodPut, settings, `{"index.blocks.write":false}`)
+			}
 			startAgent(t, agent, &cfg, test.index)
 			id := uuid.NewString()
-			client, err := toolstream.NewClient(&toolstream.ClientOptions{SockPath: toolstream.DefaultSockPath,
-				ServiceName: profiling.StoreServiceName, ToolName: "profiler", TaskID: id, Version: "3"})
+			client, err := toolstream.NewClient(&toolstream.ClientOptions{
+				SockPath: toolstream.DefaultSockPath, ServiceName: profiling.StoreServiceName,
+				ToolName: "profiler", TaskID: id, Version: "3",
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer client.Close()
 			window := types.AggregationWindow{
 				ProfileType: profiling.ProfileTypeCpuSample,
-				Aggregated: types.AggregatedProfile{TimeNanos: time.Now().UnixNano(), Frames: []types.ProfileFrame{{Name: "work"}},
-					Stacks: [][]uint32{{0}}, Samples: []types.AggregatedSample{{UserStack: 1, Value: 40000000}}},
+				Aggregated: types.AggregatedProfile{
+					TimeNanos: time.Now().UnixNano(),
+					Frames:    []types.ProfileFrame{{Name: "work"}},
+					Stacks:    [][]uint32{{0}},
+					Samples:   []types.AggregatedSample{{UserStack: 1, Value: 40000000}},
+				},
 			}
 			if err := client.Send(ctx, &window, toolstream.SendOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			if err := sendRecording(ctx, id, encode(t, id, 4), true); err == nil || !strings.Contains(err.Error(), test.failure) {
-				t.Fatalf("expected recording failure %q, got %v", test.failure, err)
+			data := encode(t, id, 4)
+			recordingErr := sendRecording(ctx, id, data, true)
+			summaryErr := client.Send(ctx, nil, toolstream.SendOptions{End: true, Commit: true})
+			wantSummary := test.blocked != cfg.Index
+			if (summaryErr == nil) != wantSummary || (summaryErr != nil && !strings.Contains(summaryErr.Error(), "403")) {
+				t.Fatalf("summary commit: %v", summaryErr)
 			}
-			if err := client.Send(ctx, nil, toolstream.SendOptions{End: true, Commit: true}); err != nil {
-				t.Fatal(err)
+			if ok, err := summaries.IsCommitted(ctx, id); err != nil || ok != wantSummary {
+				t.Fatalf("summary published=%v, want %v: %v", ok, wantSummary, err)
 			}
-			if ok, err := summaries.IsCommitted(ctx, id); err != nil || !ok {
-				t.Fatalf("missing summary: %v", err)
+			if test.recordingError == "" {
+				if recordingErr != nil {
+					t.Fatal(recordingErr)
+				}
+				verifyRecording(t, reader, id, data, 4)
+				return
 			}
-			if data, err := reader.ReadOnCPU(ctx, id); data != nil || !errors.Is(err, driver.ErrNotFound) {
+			if recordingErr == nil || !strings.Contains(recordingErr.Error(), test.recordingError) {
+				t.Fatalf("expected recording failure %q, got %v", test.recordingError, recordingErr)
+			}
+			if got, err := reader.ReadOnCPU(ctx, id); got != nil || !errors.Is(err, driver.ErrNotFound) {
 				t.Fatalf("unexpected recording: %v", err)
 			}
 		})
