@@ -39,3 +39,37 @@ func TestSetupProfileQueryServiceSkipsDisabledStorage(t *testing.T) {
 		t.Error("profileStorage is initialized when storage is disabled")
 	}
 }
+
+func TestSetupProfileQueryServiceRecordingIndex(t *testing.T) {
+	for _, tc := range []struct {
+		name, index string
+		enabled     bool
+	}{
+		{"omitted", "", false},
+		{"same as summary", " events ", false},
+		{"separate", "recordings", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Elasticsearch.Address = "http://127.0.0.1:9200"
+			cfg.Elasticsearch.Username = "user"
+			cfg.Elasticsearch.Password = "test"
+			cfg.Elasticsearch.Index = "events"
+			cfg.Elasticsearch.FineGrainedRecordingIndex = tc.index
+			daemon := &Daemon{opts: &Options{Config: cfg}}
+			cleanup, err := setupProfileQueryService(t.Context(), daemon)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if daemon.profileStorage == nil || daemon.profileQueryService == nil || daemon.tracingStorage == nil {
+				t.Error("missing primary storage services")
+			}
+			if (daemon.recordingStorage != nil) != tc.enabled {
+				t.Errorf("recording storage enabled = %t, want %t", daemon.recordingStorage != nil, tc.enabled)
+			}
+			if err := cleanup(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

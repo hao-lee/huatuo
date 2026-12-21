@@ -181,9 +181,37 @@ func TestAgentRecording(t *testing.T) {
 	verifyRecording(t, reader, lossTask, loss, 0)
 
 	checkIndependentResults(t, agent, cfg, recordingIndex, reader)
+	t.Run("published-results", func(t *testing.T) {
+		checkPublishedResults(t, agent, &cfg, recordingIndex, reader)
+	})
 	if profiler := os.Getenv("HUATUO_TEST_PROFILER"); profiler != "" {
 		checkLiveProfiler(t, profiler, agent, cfg, recordingIndex, reader)
 	}
+}
+
+func sendSummaryWindow(t *testing.T, ctx context.Context, id string) *toolstream.Client {
+	t.Helper()
+	client, err := toolstream.NewClient(&toolstream.ClientOptions{
+		SockPath: toolstream.DefaultSockPath, ServiceName: profiling.StoreServiceName,
+		ToolName: "profiler", TaskID: id, Version: "3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	window := types.AggregationWindow{
+		ProfileType: profiling.ProfileTypeCpuSample,
+		Aggregated: types.AggregatedProfile{
+			TimeNanos: time.Now().UnixNano(),
+			Frames:    []types.ProfileFrame{{Name: "work"}},
+			Stacks:    [][]uint32{{0}},
+			Samples:   []types.AggregatedSample{{UserStack: 1, Value: 40000000}},
+		},
+	}
+	if err := client.Send(ctx, &window, toolstream.SendOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return client
 }
 
 // Open both connections for the same UUID and check both commit responses
@@ -210,26 +238,7 @@ func checkIndependentResults(t *testing.T, agent string, cfg store.Config, recor
 			}
 			startAgent(t, agent, &cfg, test.index)
 			id := uuid.NewString()
-			client, err := toolstream.NewClient(&toolstream.ClientOptions{
-				SockPath: toolstream.DefaultSockPath, ServiceName: profiling.StoreServiceName,
-				ToolName: "profiler", TaskID: id, Version: "3",
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer client.Close()
-			window := types.AggregationWindow{
-				ProfileType: profiling.ProfileTypeCpuSample,
-				Aggregated: types.AggregatedProfile{
-					TimeNanos: time.Now().UnixNano(),
-					Frames:    []types.ProfileFrame{{Name: "work"}},
-					Stacks:    [][]uint32{{0}},
-					Samples:   []types.AggregatedSample{{UserStack: 1, Value: 40000000}},
-				},
-			}
-			if err := client.Send(ctx, &window, toolstream.SendOptions{}); err != nil {
-				t.Fatal(err)
-			}
+			client := sendSummaryWindow(t, ctx, id)
 			data := encode(t, id, 4)
 			recordingErr := sendRecording(ctx, id, data, true)
 			summaryErr := client.Send(ctx, nil, toolstream.SendOptions{End: true, Commit: true})
