@@ -3,12 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """CI-only measurements on a disposable runner. See oncpu-resources.yml."""
 
-import asyncio
 import json
-import math
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,7 +19,6 @@ from urllib.request import Request, urlopen
 
 import psutil
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
-from playwright.async_api import async_playwright
 
 import verify_platform as v
 
@@ -255,6 +251,9 @@ def main(kind):
                     capture(work)
                 elif kind == 'queries':
                     queries(work, prepare(work))
+                elif kind == 'cancel':
+                    from cancel_resources import test
+                    test(work, prepare(work))
                 else:
                     from browser_resources import browser
                     browser(work, prepare(work))
