@@ -1,8 +1,8 @@
 # Native OnCPU records
 
-This package encodes short OnCPU captures as Perfetto trace packets. It has no
-command-line entry point. The existing profiler still aggregates in memory and
-exports windows as before.
+This package encodes short OnCPU captures as Perfetto trace packets.
+The [profiler CLI](../../../docs/reference/profiler-cli_en.md#native-on-cpu-recordings)
+can publish the recording alongside its regular in-memory aggregation.
 
 The producer gives `oncpu.NewEncoder` an `io.Writer` and a fixed sampling rate.
 Call `WriteBatch` synchronously before releasing each batch, including a final
@@ -53,8 +53,21 @@ with `BenchmarkNativeOnCPUPerfetto` using the same batch size and Go version.
 ## Agent delivery
 
 An optional [Elasticsearch recording index](../../../docs/configuration/huatuo-bamai-configuration_en.md#61-elasticsearchopensearch)
-enables the Toolstream receiver in `huatuo-bamai`. The current producer is
-the integration test. Production profiling tasks still send only windows.
+enables the Toolstream receiver in `huatuo-bamai`. The profiler sends only
+windows unless explicitly invoked with `--with-recording`.
+
+The native collector bounds capture time immediately before the first attach
+attempt and after detach. Each CPU may be active for a shorter interval.
+The recording includes the hostname visible to the profiler, Linux boot ID,
+and realtime readings bracketing monotonic time at both ends and once per
+second when available. Hostnames alone do not uniquely identify hosts.
+
+The two consumers share immutable batches, including final hits and loss
+reports. Each queue holds up to 32 batches of at most 256 hits and 1 MiB
+of accounted text each. If the next batch cannot fit, that output stops
+and cannot commit. A collection or cleanup failure stops both commits.
+Following a clean stop both consumers drain and commit independently within
+the shared finalization timeout. Summary-only tasks retain blocking delivery.
 
 1. Connect to `profiling_recording_service` with tool `profiler`, business
    version `1` and the platform task's canonical UUID. Use a separate
@@ -83,3 +96,12 @@ Build the test binary explicitly for `./integration/testdata/oncpu_recording`
 and run it from the repository root with `HUATUO_TEST_AGENT` set to the
 absolute Agent binary path and `HUATUO_TEST_ES` set to the node URL.
 The test creates and removes its own indices on a node without authentication.
+
+
+Set `HUATUO_TEST_PROFILER` to the absolute profiler binary path to include
+live BPF captures. Install the corresponding BPF objects and provide the
+`yes` workload. The test checks the default command, both publications,
+and writes blocked on each index in turn. It compares the total weight for
+each stack, PID, CPU and command across all pprof windows with the decoded
+hits. Window boundaries depend on processing time. Use the recorded
+monotonic timestamps for selections.

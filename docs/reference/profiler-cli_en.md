@@ -62,6 +62,7 @@ Native on-CPU and memory collection require Linux `MEMBARRIER_CMD_GLOBAL` suppor
 | `--memory-mode` | None | Native and Java memory | Memory measurement; required with `--type memory` |
 | `--cpu-list` | All CPUs | Native CPU | CPU list or ranges; off-CPU filtering uses the CPU where the task switches out |
 | `--cpu-mode` | `oncpu` | Native CPU | `oncpu` samples by frequency; `offcpu` attributes blocked and runnable scheduling delays |
+| `--with-recording` | `false` | Native on-CPU, `remote-store` | Also publish a Perfetto recording. Requires a canonical task UUID |
 | `--with-hardware-pmu` | `false` | Native on-CPU | Require hardware PMU sampling; fail if unavailable without falling back to software CPU clock |
 | `--offcpu-phase` | `all` | Native off-CPU | Accumulate `all`, `blocked`, or `runqueue` time |
 | `--offcpu-min-duration-us` | `1000` | Native off-CPU | Discard phases shorter than this duration in microseconds |
@@ -73,6 +74,27 @@ Native on-CPU and memory collection require Linux `MEMBARRIER_CMD_GLOBAL` suppor
 When the hardware PMU event or sampling is unsupported, the command exits with code `1` and identifies the error on stderr with `Error: hardware_pmu_unavailable:`. Permission and other startup errors do not use this marker.
 
 `--cpu-list` replaces `--cpuid` without an alias. The IRQ tool also uses `--cpu-list`; its former `--target-cpu` option is removed. Upgrade calling scripts together with the tools.
+
+## Native on-CPU recordings
+
+Configure a separate [Agent recording index](../configuration/huatuo-bamai-configuration_en.md#61-elasticsearchopensearch)
+before requesting both outputs. For a short capture on the Agent host, set
+`TASK_ID` to a fresh platform task UUID in lowercase hyphenated form.
+
+```sh
+profiler --type cpu --language c --cpu-mode oncpu --freq 99 --duration 10 \
+  --output-format remote-store --output-path /var/run/huatuo-toolstream.sock \
+  --task-id "${TASK_ID}" --with-recording
+```
+
+The command samples once. It delivers summary windows and timestamped hits
+over separate connections. Exit 0 requires successful capture, cleanup and
+both acknowledgements. On exit 1, check each result for this task. A missing
+acknowledgement leaves publication uncertain. One failure does not revoke
+the other result. A saturated output stops instead of silently losing batches.
+Omit the flag to send only windows. Platform defaults are unchanged.
+See the [recording protocol](../../internal/profiling/perfetto/README.md#agent-delivery)
+for independent retrieval.
 
 ## Logging
 
