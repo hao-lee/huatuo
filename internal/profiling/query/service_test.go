@@ -3184,3 +3184,50 @@ func TestSelectOnCPUInvalidRanges(t *testing.T) {
 		t.Fatalf("overflow across stacks: %v, %v", got, err)
 	}
 }
+
+func TestSelectOnCPUSeries(t *testing.T) {
+	const ms = uint64(time.Millisecond)
+	const wall = uint64(1735732800000)
+	snapshot := func(at uint64) perfetto.ClockSnapshot {
+		return perfetto.ClockSnapshot{MonotonicNS: at * ms, RealtimeBeforeNS: (wall + at) * ms, RealtimeAfterNS: (wall + at) * ms}
+	}
+	recording := &perfetto.Recording{Metadata: perfetto.Metadata{
+		TaskID: "test", StartNS: 0, EndNS: 50 * ms, Clocks: []perfetto.ClockSnapshot{snapshot(0), snapshot(50)},
+	}}
+	for _, at := range []uint64{30, 19, 10, 24, 9, 10} {
+		recording.Hits = append(recording.Hits, perfetto.Hit{KernelObservedNS: at * ms, WeightNS: int64(ms), Count: 1})
+	}
+	selection := OnCPUSelection{TimeBasis: "unix_ms", Start: int64(wall) + 10, End: int64(wall) + 30}
+	result, err := SelectOnCPUSeries(t.Context(), recording, selection, .01)
+	if err != nil {
+		t.Fatal(err)
+	}
+	points := result.Series[0].Points
+	if len(points) != 2 || points[0].Timestamp != selection.Start || points[0].Value != 3e6 ||
+		points[1].Timestamp != selection.Start+10 || points[1].Value != 1e6 {
+		t.Fatalf("unexpected buckets: %v", points)
+	}
+	graph, err := SelectOnCPU(t.Context(), recording, selection)
+	if err != nil || graph.Flamegraph.Total != 4_000_000 {
+		t.Fatalf("graph = %v, %v", graph, err)
+	}
+	for _, step := range []float64{0, -1, math.NaN(), math.Inf(1)} {
+		if _, err := SelectOnCPUSeries(t.Context(), recording, selection, step); !errors.Is(err, ErrInvalidQuery) {
+			t.Fatalf("step %v: %v", step, err)
+		}
+	}
+	selection.Start += 1
+	selection.End = selection.Start + 1
+	result, err = SelectOnCPUSeries(t.Context(), recording, selection, .001)
+	if err != nil || len(result.Series[0].Points) != 0 {
+		t.Fatalf("empty range = %v, %v", result, err)
+	}
+	selection.Start--
+	for i := range recording.Clocks {
+		recording.Clocks[i].RealtimeBeforeNS--
+		recording.Clocks[i].RealtimeAfterNS++
+	}
+	if _, err := SelectOnCPUSeries(t.Context(), recording, selection, .01); !errors.Is(err, ErrClockUncertain) {
+		t.Fatalf("ambiguous boundary: %v", err)
+	}
+}
