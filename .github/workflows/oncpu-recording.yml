@@ -1,0 +1,27 @@
+name: OnCPU recording checks
+on:
+  push:
+    branches: [profiler-oncpu-recording-ci]
+permissions:
+  contents: read
+jobs:
+  recording:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate Huatuo test prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+      - name: Check byte transport and JSON compatibility
+        run: |
+          go test -count=1 ./internal/toolstream/...
+          go test -race -count=3 -run 'TestByteReceiver|TestConcurrentServices|TestTaskOwnership|TestCommitCancellation' ./internal/toolstream/...
