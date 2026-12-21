@@ -389,6 +389,33 @@ func (h *APIHandler) GetPublishedRecording(
 	}, nil
 }
 
+// GetRecordingFlameGraph serves a task-scoped Pyroscope response from recorded hits.
+func (h *APIHandler) GetRecordingFlameGraph(
+	ctx context.Context,
+	request serverapi.GetRecordingFlameGraphRequestObject,
+) (serverapi.GetRecordingFlameGraphResponseObject, error) {
+	ctx, principal := jobRequestContext(ctx)
+	selection := profilequery.OnCPUSelection{
+		TimeBasis: string(request.Params.TimeBasis),
+		Start:     request.Params.Start,
+		End:       request.Params.End,
+	}
+	if request.Params.MaxNodes != nil {
+		selection.MaxNodes = *request.Params.MaxNodes
+	}
+	graph, err := h.profiling.RecordingFlameGraph(ctx, principal, request.RequestID, selection)
+	if err != nil {
+		return nil, serverAPIError(err)
+	}
+	data, err := proto.Marshal(graph)
+	if err != nil {
+		return nil, fmt.Errorf("encode recording flame graph: %w", err)
+	}
+	return serverapi.GetRecordingFlameGraph200ApplicationProtoResponse{
+		ProtobufResponseApplicationProtoResponse: protobufResponse(data),
+	}, nil
+}
+
 func rawProfileResponse(page *profilinghandler.RawProfilePage) (serverapi.RawProfilePageResponse, error) {
 	items, err := rawProfiles(page.Items, maxRawProfileResponseBytes)
 	if err != nil {
@@ -740,6 +767,12 @@ func jobRequestContext(ctx context.Context) (context.Context, auth.Principal) {
 
 func serverAPIError(err error) error {
 	switch {
+	case errors.Is(err, profilequery.ErrOutsideRecording):
+		return response.NewAPIError(serverapi.ErrorCodeSelectionOutsideRecording, "Time range is outside the recording")
+	case errors.Is(err, profilequery.ErrClockUncertain):
+		return response.NewAPIError(serverapi.ErrorCodeRecordingClockUncertain, "Wall clock alignment is uncertain. Use elapsed_ns")
+	case errors.Is(err, profilequery.ErrInvalidQuery):
+		return response.ErrInvalidRequest.WithMessage(err.Error())
 	case errors.Is(err, profilinghandler.ErrResultWindowExceeded):
 		return response.ErrInvalidRequest.WithMessage("result_window_exceeded: narrow the time window or filters")
 	case errors.Is(err, job.ErrNotFound):

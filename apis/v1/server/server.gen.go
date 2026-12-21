@@ -72,6 +72,9 @@ type ServerInterface interface {
 	// (GET /v1/profiling/{request_id}/results/recording)
 	GetPublishedRecording(c *gin.Context, requestID RequestID)
 
+	// (GET /v1/profiling/{request_id}/results/recording/flamegraph)
+	GetRecordingFlameGraph(c *gin.Context, requestID RequestID, params GetRecordingFlameGraphParams)
+
 	// (GET /v1/profiling/{request_id}/results/summary)
 	GetPublishedSummary(c *gin.Context, requestID RequestID, params GetPublishedSummaryParams)
 
@@ -385,6 +388,68 @@ func (siw *ServerInterfaceWrapper) GetPublishedRecording(c *gin.Context) {
 	siw.Handler.GetPublishedRecording(c, requestID)
 }
 
+// GetRecordingFlameGraph operation middleware
+func (siw *ServerInterfaceWrapper) GetRecordingFlameGraph(c *gin.Context) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "request_id" -------------
+	var requestID RequestID
+
+	err = runtime.BindStyledParameterWithOptions("simple", "request_id", c.Param("request_id"), &requestID, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter request_id: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	c.Set(string(BearerAuthScopes), []string{})
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params GetRecordingFlameGraphParams
+
+	// ------------- Required query parameter "time_basis" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, true, "time_basis", c.Request.URL.Query(), &params.TimeBasis, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter time_basis: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Required query parameter "start" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, true, "start", c.Request.URL.Query(), &params.Start, runtime.BindQueryParameterOptions{Type: "integer", Format: "int64"})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter start: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Required query parameter "end" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, true, "end", c.Request.URL.Query(), &params.End, runtime.BindQueryParameterOptions{Type: "integer", Format: "int64"})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter end: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "max_nodes" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "max_nodes", c.Request.URL.Query(), &params.MaxNodes, runtime.BindQueryParameterOptions{Type: "integer", Format: "int64"})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter max_nodes: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.GetRecordingFlameGraph(c, requestID, params)
+}
+
 // GetPublishedSummary operation middleware
 func (siw *ServerInterfaceWrapper) GetPublishedSummary(c *gin.Context) {
 
@@ -619,6 +684,7 @@ func RegisterHandlersWithOptions(router gin.IRouter, si ServerInterface, options
 	router.GET(options.BaseURL+"/v1/profiling/:request_id", wrapper.GetProfilingJob)
 	router.GET(options.BaseURL+"/v1/profiling/:request_id/raw", wrapper.GetRawProfiles)
 	router.GET(options.BaseURL+"/v1/profiling/:request_id/results/recording", wrapper.GetPublishedRecording)
+	router.GET(options.BaseURL+"/v1/profiling/:request_id/results/recording/flamegraph", wrapper.GetRecordingFlameGraph)
 	router.GET(options.BaseURL+"/v1/profiling/:request_id/results/summary", wrapper.GetPublishedSummary)
 	router.POST(options.BaseURL+"/v1/profiling/:request_id/stop", wrapper.StopProfilingJob)
 	router.GET(options.BaseURL+"/v1/tracing", wrapper.ListTracingJobs)
@@ -1890,6 +1956,147 @@ func (response GetPublishedRecording503JSONResponse) VisitGetPublishedRecordingR
 	return err
 }
 
+type GetRecordingFlameGraphRequestObject struct {
+	RequestID RequestID `json:"request_id"`
+	Params    GetRecordingFlameGraphParams
+}
+
+type GetRecordingFlameGraphResponseObject interface {
+	VisitGetRecordingFlameGraphResponse(w http.ResponseWriter) error
+}
+
+type GetRecordingFlameGraph200ApplicationProtoResponse struct {
+	ProtobufResponseApplicationProtoResponse
+}
+
+func (response GetRecordingFlameGraph200ApplicationProtoResponse) VisitGetRecordingFlameGraphResponse(w http.ResponseWriter) error {
+
+	w.Header().Set("Content-Type", "application/proto")
+	if response.ContentLength != 0 {
+		w.Header().Set("Content-Length", fmt.Sprint(response.ContentLength))
+	}
+	w.WriteHeader(200)
+
+	if closer, ok := response.Body.(io.ReadCloser); ok {
+		defer closer.Close()
+	}
+	_, err := io.Copy(w, response.Body)
+	return err
+}
+
+type GetRecordingFlameGraph400JSONResponse struct{ BadRequestJSONResponse }
+
+func (response GetRecordingFlameGraph400JSONResponse) VisitGetRecordingFlameGraphResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(400)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetRecordingFlameGraph401JSONResponse struct{ UnauthenticatedJSONResponse }
+
+func (response GetRecordingFlameGraph401JSONResponse) VisitGetRecordingFlameGraphResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("WWW-Authenticate", fmt.Sprint(response.Headers.WWWAuthenticate))
+	w.WriteHeader(401)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetRecordingFlameGraph403JSONResponse struct{ PermissionDeniedJSONResponse }
+
+func (response GetRecordingFlameGraph403JSONResponse) VisitGetRecordingFlameGraphResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(403)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetRecordingFlameGraph404JSONResponse struct{ NotFoundJSONResponse }
+
+func (response GetRecordingFlameGraph404JSONResponse) VisitGetRecordingFlameGraphResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(404)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetRecordingFlameGraph409JSONResponse struct{ ConflictJSONResponse }
+
+func (response GetRecordingFlameGraph409JSONResponse) VisitGetRecordingFlameGraphResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(409)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetRecordingFlameGraph413JSONResponse struct{ RequestTooLargeJSONResponse }
+
+func (response GetRecordingFlameGraph413JSONResponse) VisitGetRecordingFlameGraphResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(413)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetRecordingFlameGraph500JSONResponse struct{ InternalErrorJSONResponse }
+
+func (response GetRecordingFlameGraph500JSONResponse) VisitGetRecordingFlameGraphResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(500)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetRecordingFlameGraph503JSONResponse struct{ ServiceUnavailableJSONResponse }
+
+func (response GetRecordingFlameGraph503JSONResponse) VisitGetRecordingFlameGraphResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(503)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type GetPublishedSummaryRequestObject struct {
 	RequestID RequestID `json:"request_id"`
 	Params    GetPublishedSummaryParams
@@ -2621,6 +2828,9 @@ type StrictServerInterface interface {
 	// (GET /v1/profiling/{request_id}/results/recording)
 	GetPublishedRecording(ctx context.Context, request GetPublishedRecordingRequestObject) (GetPublishedRecordingResponseObject, error)
 
+	// (GET /v1/profiling/{request_id}/results/recording/flamegraph)
+	GetRecordingFlameGraph(ctx context.Context, request GetRecordingFlameGraphRequestObject) (GetRecordingFlameGraphResponseObject, error)
+
 	// (GET /v1/profiling/{request_id}/results/summary)
 	GetPublishedSummary(ctx context.Context, request GetPublishedSummaryRequestObject) (GetPublishedSummaryResponseObject, error)
 
@@ -3031,6 +3241,33 @@ func (sh *strictHandler) GetPublishedRecording(ctx *gin.Context, requestID Reque
 		sh.options.HandlerErrorFunc(ctx, err)
 	} else if validResponse, ok := response.(GetPublishedRecordingResponseObject); ok {
 		if err := validResponse.VisitGetPublishedRecordingResponse(ctx.Writer); err != nil {
+			sh.options.ResponseErrorHandlerFunc(ctx, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(ctx, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetRecordingFlameGraph operation middleware
+func (sh *strictHandler) GetRecordingFlameGraph(ctx *gin.Context, requestID RequestID, params GetRecordingFlameGraphParams) {
+	var request GetRecordingFlameGraphRequestObject
+
+	request.RequestID = requestID
+	request.Params = params
+
+	handler := func(ctx *gin.Context, request interface{}) (interface{}, error) {
+		return sh.ssi.GetRecordingFlameGraph(ctx, request.(GetRecordingFlameGraphRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetRecordingFlameGraph")
+	}
+
+	response, err := handler(ctx, request)
+
+	if err != nil {
+		sh.options.HandlerErrorFunc(ctx, err)
+	} else if validResponse, ok := response.(GetRecordingFlameGraphResponseObject); ok {
+		if err := validResponse.VisitGetRecordingFlameGraphResponse(ctx.Writer); err != nil {
 			sh.options.ResponseErrorHandlerFunc(ctx, err)
 		}
 	} else if response != nil {

@@ -23,7 +23,10 @@ import (
 	"github.com/ccfos/huatuo/internal/httpserver/auth"
 	"github.com/ccfos/huatuo/internal/job"
 	"github.com/ccfos/huatuo/internal/profiling/perfetto"
+	profilequery "github.com/ccfos/huatuo/internal/profiling/query"
 	profilingstore "github.com/ccfos/huatuo/pkg/profiling/store"
+
+	querierv1 "github.com/grafana/pyroscope/api/gen/proto/go/querier/v1"
 )
 
 // Bound concurrent reads and decoded hits as well as encoded trace size.
@@ -59,39 +62,80 @@ func missingPublication(currentJob *job.Job) error {
 
 // PublishedRecording verifies a recording without consulting the summary store.
 func (s *Service) PublishedRecording(ctx context.Context, principal auth.Principal, requestID string) ([]byte, error) {
-	currentJob, err := s.dualOutputJob(ctx, principal, requestID)
-	if err != nil {
+	var raw []byte
+	err := s.withPublishedRecording(ctx, principal, requestID, func(_ context.Context, data []byte, _ *perfetto.Recording) error {
+		raw = data
+		return nil
+	})
+	return raw, err
+}
+
+// RecordingFlameGraph selects hits within the same read budget as the trace.
+func (s *Service) RecordingFlameGraph(
+	ctx context.Context,
+	principal auth.Principal,
+	requestID string,
+	selection profilequery.OnCPUSelection,
+) (*querierv1.SelectMergeStacktracesResponse, error) {
+	if err := selection.Validate(); err != nil {
 		return nil, err
 	}
+	var result *querierv1.SelectMergeStacktracesResponse
+	selectHits := func(readCtx context.Context, _ []byte, recording *perfetto.Recording) error {
+		graph, err := profilequery.SelectOnCPU(readCtx, recording, selection)
+		switch {
+		case errors.Is(err, profilequery.ErrOutsideRecording), errors.Is(err, profilequery.ErrClockUncertain):
+			return err
+		case err != nil:
+			return normalizeResultStoreError(ctx, requestID, err)
+		}
+		result = graph
+		return nil
+	}
+	err := s.withPublishedRecording(ctx, principal, requestID, selectHits)
+	return result, err
+}
+
+// Keep the read slot and timeout until the consumer releases the decoded hits.
+func (s *Service) withPublishedRecording(
+	ctx context.Context,
+	principal auth.Principal,
+	requestID string,
+	consume func(context.Context, []byte, *perfetto.Recording) error,
+) error {
+	currentJob, err := s.dualOutputJob(ctx, principal, requestID)
+	if err != nil {
+		return err
+	}
 	if s.recordings == nil {
-		return nil, ErrResultStoreUnavailable
+		return ErrResultStoreUnavailable
 	}
 	select {
 	case s.recordingReads <- struct{}{}:
 		defer func() { <-s.recordingReads }()
 	default:
-		return nil, ErrResultStoreUnavailable
+		return ErrResultStoreUnavailable
 	}
 	readCtx, cancel := context.WithTimeout(ctx, recordingReadTimeout)
 	defer cancel()
 	data, err := s.recordings.ReadOnCPULimited(readCtx, currentJob.ID, maxRecordingBytes)
 	switch {
 	case errors.Is(err, profilingstore.ErrRecordingNotPublished):
-		return nil, missingPublication(currentJob)
+		return missingPublication(currentJob)
 	case errors.Is(err, profilingstore.ErrRecordingTooLarge):
-		return nil, ErrRecordingTooLarge
+		return ErrRecordingTooLarge
 	case err != nil:
-		return nil, normalizeResultStoreError(ctx, currentJob.ID, err)
+		return normalizeResultStoreError(ctx, currentJob.ID, err)
 	}
 	recording, err := perfetto.DecodeOnCPULimited(readCtx, data, maxRecordingHits)
 	if errors.Is(err, perfetto.ErrTooManyHits) {
-		return nil, ErrRecordingTooLarge
+		return ErrRecordingTooLarge
 	}
 	if err != nil {
-		return nil, normalizeResultStoreError(ctx, currentJob.ID, err)
+		return normalizeResultStoreError(ctx, currentJob.ID, err)
 	}
 	if recording.TaskID != currentJob.ID {
-		return nil, normalizeResultStoreError(ctx, currentJob.ID, errors.New("recording task ID mismatch"))
+		return normalizeResultStoreError(ctx, currentJob.ID, errors.New("recording task ID mismatch"))
 	}
-	return data, nil
+	return consume(readCtx, data, recording)
 }

@@ -182,6 +182,24 @@ func (e TracingType) Valid() bool {
 	}
 }
 
+// Defines values for GetRecordingFlameGraphParamsTimeBasis.
+const (
+	ElapsedNs GetRecordingFlameGraphParamsTimeBasis = "elapsed_ns"
+	UnixMs    GetRecordingFlameGraphParamsTimeBasis = "unix_ms"
+)
+
+// Valid indicates whether the value is a known member of the GetRecordingFlameGraphParamsTimeBasis enum.
+func (e GetRecordingFlameGraphParamsTimeBasis) Valid() bool {
+	switch e {
+	case ElapsedNs:
+		return true
+	case UnixMs:
+		return true
+	default:
+		return false
+	}
+}
+
 // CreateProfilingJobRequest defines model for CreateProfilingJobRequest.
 type CreateProfilingJobRequest struct {
 	BinaryMatchPath *string `json:"binary_match_path,omitempty"`
@@ -469,6 +487,24 @@ type GetRawProfilesParams struct {
 	Limit  *RawProfileLimit `form:"limit,omitempty" json:"limit,omitempty"`
 	Offset *Offset          `form:"offset,omitempty" json:"offset,omitempty"`
 }
+
+// GetRecordingFlameGraphParams defines parameters for GetRecordingFlameGraph.
+type GetRecordingFlameGraphParams struct {
+	// TimeBasis Nanoseconds elapsed since the monotonic capture start or Unix milliseconds.
+	TimeBasis GetRecordingFlameGraphParamsTimeBasis `form:"time_basis" json:"time_basis"`
+
+	// Start Inclusive lower bound in the selected time basis.
+	Start int64 `form:"start" json:"start"`
+
+	// End Exclusive upper bound in the selected time basis. Must exceed start.
+	End int64 `form:"end" json:"end"`
+
+	// MaxNodes Pyroscope flame graph node target. Omit or use zero to disable trimming.
+	MaxNodes *int64 `form:"max_nodes,omitempty" json:"max_nodes,omitempty"`
+}
+
+// GetRecordingFlameGraphParamsTimeBasis defines parameters for GetRecordingFlameGraph.
+type GetRecordingFlameGraphParamsTimeBasis string
 
 // GetPublishedSummaryParams defines parameters for GetPublishedSummary.
 type GetPublishedSummaryParams struct {

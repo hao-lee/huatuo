@@ -206,6 +206,13 @@ func (*unimplementedStrictServer) GetPublishedSummary(
 	return nil, errNotImplemented
 }
 
+func (*unimplementedStrictServer) GetRecordingFlameGraph(
+	context.Context,
+	GetRecordingFlameGraphRequestObject,
+) (GetRecordingFlameGraphResponseObject, error) {
+	return nil, errNotImplemented
+}
+
 func (*unimplementedStrictServer) GetPublishedRecording(
 	context.Context,
 	GetPublishedRecordingRequestObject,
