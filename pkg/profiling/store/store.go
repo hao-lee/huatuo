@@ -35,10 +35,11 @@ const (
 
 // Config contains the Elasticsearch settings used by profiling storage.
 type Config struct {
-	Addresses []string
-	Username  string
-	Password  string
-	Index     string
+	Addresses                 []string
+	Username                  string
+	Password                  string
+	Index                     string
+	FineGrainedRecordingIndex string
 }
 
 // Filter selects profiling aggregation windows.

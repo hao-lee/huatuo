@@ -25,3 +25,8 @@ jobs:
         run: |
           go test -count=1 ./internal/toolstream/...
           go test -race -count=3 -run 'TestByteReceiver|TestConcurrentServices|TestTaskOwnership|TestCommitCancellation' ./internal/toolstream/...
+      - name: Verify recording publication and storage
+        if: always()
+        run: |
+          go test -count=1 ./pkg/profiling/store ./internal/storage/elasticsearch
+          go test -count=1 ./internal/profiling ./cmd/huatuo-bamai/config

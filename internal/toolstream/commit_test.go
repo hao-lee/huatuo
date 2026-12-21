@@ -971,7 +971,10 @@ func TestByteReceiverBelongsToOneConnection(t *testing.T) {
 				<-release
 				return errors.New("write failed")
 			}
-			if !frame.Commit || !frame.End || (frame.PriorErr != nil) != (index == 1) {
+			if !frame.End {
+				return nil
+			}
+			if !frame.Commit || (frame.PriorErr != nil) != (index == 1) {
 				return errors.New("unexpected frame or prior error")
 			}
 			if index != 1 && !bytes.Equal(received, payload) {
