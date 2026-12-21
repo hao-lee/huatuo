@@ -269,3 +269,35 @@ func TestProfileQueryErrorMapsServiceContract(t *testing.T) {
 		})
 	}
 }
+
+func TestRecordingIntent(t *testing.T) {
+	spec := &profiling.Spec{Type: profiling.TypeCPU, Language: profiling.LanguageGo, Mode: profiling.ModeOnCPU}
+	source := &job.Job{Kind: job.KindProfiling, Spec: job.Spec{Profiling: spec}}
+	if got := mapProfilingJob(source); got.WithRecording != nil || got.RecordingURL != nil {
+		t.Fatalf("legacy job = %+v", got)
+	}
+	spec.WithRecording = true
+	if got := mapProfilingJob(source); got.WithRecording == nil || !*got.WithRecording {
+		t.Fatalf("missing intent: %+v", got)
+	}
+}
+
+func TestRecordingJobID(t *testing.T) {
+	const id = "d51728b1-8bb5-41cf-930c-198f76408408"
+	const exact = "{id=\"" + id + "\"}"
+	if got, err := recordingJobID(profiling.ProfileTypeCpuSample, exact); err != nil || got != id {
+		t.Fatalf("job ID = %q, %v", got, err)
+	}
+	for _, sel := range []string{
+		"", "{}", "{id=\"job-1\"}", strings.ToUpper(exact),
+		strings.Replace(exact, "=", "=~", 1),
+		strings.Replace(exact, "}", ",cpu=\"1\"}", 1),
+	} {
+		if _, err := recordingJobID(profiling.ProfileTypeCpuSample, sel); err == nil {
+			t.Errorf("accepted selector %q", sel)
+		}
+	}
+	if _, err := recordingJobID("offcpu", exact); err == nil {
+		t.Fatal("accepted unrelated profile type")
+	}
+}

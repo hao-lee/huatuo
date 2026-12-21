@@ -18,8 +18,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
+	"strconv"
 	"time"
 
+	"github.com/ccfos/huatuo/internal/grafana"
 	"github.com/ccfos/huatuo/internal/httpserver/auth"
 	"github.com/ccfos/huatuo/internal/job"
 	"github.com/ccfos/huatuo/internal/profiling/perfetto"
@@ -82,18 +85,53 @@ func (s *Service) RecordingFlameGraph(
 	}
 	var result *querierv1.SelectMergeStacktracesResponse
 	selectHits := func(readCtx context.Context, _ []byte, recording *perfetto.Recording) error {
-		graph, err := profilequery.SelectOnCPU(readCtx, recording, selection)
-		switch {
-		case errors.Is(err, profilequery.ErrOutsideRecording), errors.Is(err, profilequery.ErrClockUncertain):
-			return err
-		case err != nil:
-			return normalizeResultStoreError(ctx, requestID, err)
-		}
-		result = graph
-		return nil
+		var err error
+		result, err = profilequery.SelectOnCPU(readCtx, recording, selection)
+		return err
 	}
 	err := s.withPublishedRecording(ctx, principal, requestID, selectHits)
 	return result, err
+}
+
+// RecordingSeries selects the same hits as the flame graph for Grafana's time axis.
+func (s *Service) RecordingSeries(
+	ctx context.Context,
+	principal auth.Principal,
+	requestID string,
+	selection profilequery.OnCPUSelection,
+	step float64,
+) (*querierv1.SelectSeriesResponse, error) {
+	if err := selection.Validate(); err != nil {
+		return nil, err
+	}
+	if err := profilequery.ValidateSeriesStep(step); err != nil {
+		return nil, err
+	}
+	var result *querierv1.SelectSeriesResponse
+	selectHits := func(readCtx context.Context, _ []byte, recording *perfetto.Recording) error {
+		var err error
+		result, err = profilequery.SelectOnCPUSeries(readCtx, recording, selection, step)
+		return err
+	}
+	err := s.withPublishedRecording(ctx, principal, requestID, selectHits)
+	return result, err
+}
+
+// RecordingURL is a navigation link, independent of publication and summary availability.
+func (s *Service) RecordingURL(j *job.Job) *string {
+	if j.Spec.Profiling == nil || !j.Spec.Profiling.WithRecording || j.EndedAt.IsZero() {
+		return nil
+	}
+	base, err := grafana.ParseDashboardBaseURL(s.dashboardBaseURL)
+	if err != nil || base == nil {
+		return nil
+	}
+	view := grafana.DashboardURL(base, "huatuo-oncpu-recording", url.Values{
+		"var-task_id": {j.ID},
+		"from":        {strconv.FormatInt(j.CreatedAt.Add(-time.Second).UnixMilli(), 10)},
+		"to":          {strconv.FormatInt(j.EndedAt.Add(time.Second).UnixMilli(), 10)},
+	})
+	return &view
 }
 
 // Keep the read slot and timeout until the consumer releases the decoded hits.
@@ -137,5 +175,10 @@ func (s *Service) withPublishedRecording(
 	if recording.TaskID != currentJob.ID {
 		return normalizeResultStoreError(ctx, currentJob.ID, errors.New("recording task ID mismatch"))
 	}
-	return consume(readCtx, data, recording)
+	err = consume(readCtx, data, recording)
+	if err == nil || errors.Is(err, profilequery.ErrOutsideRecording) ||
+		errors.Is(err, profilequery.ErrClockUncertain) || errors.Is(err, profilequery.ErrInvalidQuery) {
+		return err
+	}
+	return normalizeResultStoreError(ctx, requestID, err)
 }

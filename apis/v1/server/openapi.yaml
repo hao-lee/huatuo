@@ -347,6 +347,74 @@ paths:
           $ref: '#/components/responses/PermissionDenied'
         '503':
           $ref: '#/components/responses/ServiceUnavailable'
+  /v1/profiling/recordings/querier.v1.QuerierService/SelectMergeStacktraces:
+    post:
+      operationId: selectRecordingStacktraces
+      description: Query one authorized native OnCPU recording by exact job ID and Unix millisecond range.
+      tags: [profiling]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/proto:
+            schema:
+              $ref: '#/components/schemas/ProtobufPayload'
+      responses:
+        '200':
+          $ref: '#/components/responses/ProtobufResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/RequestTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+  /v1/profiling/recordings/querier.v1.QuerierService/SelectSeries:
+    post:
+      operationId: selectRecordingSeries
+      description: Query one authorized native OnCPU recording by exact job ID and Unix millisecond range.
+      tags: [profiling]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/proto:
+            schema:
+              $ref: '#/components/schemas/ProtobufPayload'
+      responses:
+        '200':
+          $ref: '#/components/responses/ProtobufResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/RequestTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/profiling/flamegraph/querier.v1.QuerierService/SelectMergeStacktraces:
     post:
       operationId: selectMergeStacktraces
@@ -848,6 +916,9 @@ components:
           $ref: '#/components/schemas/ProfilingLanguage'
         mode:
           $ref: '#/components/schemas/ProfilingMode'
+        with_recording:
+          type: boolean
+          description: Request a separate native OnCPU recording alongside the summary. Omit for summary only.
         host_cpu_list:
           type: string
           maxLength: 65536
@@ -869,6 +940,12 @@ components:
               $ref: '#/components/schemas/ProfilingLanguage'
             mode:
               $ref: '#/components/schemas/ProfilingMode'
+            with_recording:
+              type: boolean
+              description: A native OnCPU recording was requested. This does not indicate publication.
+            recording_url:
+              type: string
+              description: Grafana link to select recorded hits. Publication is checked at query time.
             host_cpu_list:
               type: string
               maxLength: 65536

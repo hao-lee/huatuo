@@ -457,3 +457,23 @@ func TestResultURLHidesStorageFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordingURL(t *testing.T) {
+	s := &Service{dashboardBaseURL: "https://grafana.example/team/d"}
+	task := &job.Job{
+		ID: "task", CreatedAt: time.Unix(100, 0), EndedAt: time.Unix(103, 0),
+		Spec: job.Spec{Profiling: &profilingdomain.Spec{}},
+	}
+	if got := s.RecordingURL(task); got != nil {
+		t.Fatal("legacy task has recording link")
+	}
+	task.Spec.Profiling.WithRecording = true
+	got := s.RecordingURL(task)
+	if got == nil || *got != "https://grafana.example/team/d/huatuo-oncpu-recording?from=99000&to=104000&var-task_id=task" {
+		t.Fatalf("recording URL = %v", got)
+	}
+	task.EndedAt = time.Time{}
+	if got := s.RecordingURL(task); got != nil {
+		t.Fatal("unfinished job has final time range")
+	}
+}
