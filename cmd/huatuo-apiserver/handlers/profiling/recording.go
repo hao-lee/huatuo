@@ -42,8 +42,9 @@ func (s *Service) dualOutputJob(ctx context.Context, principal auth.Principal, r
 	if err != nil {
 		return nil, err
 	}
+	// The Job store validates the native OnCPU capability when decoding the spec.
 	spec := currentJob.Spec.Profiling
-	if spec == nil || !spec.WithRecording || spec.Validate() != nil {
+	if spec == nil || !spec.WithRecording {
 		return nil, ErrResultNotFound
 	}
 	return currentJob, nil

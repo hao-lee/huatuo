@@ -238,7 +238,12 @@ func validateRawPage(limit, offset int) error {
 }
 
 // PublishedSummary checks only the summary publication of a dual-output Job.
-func (s *Service) PublishedSummary(ctx context.Context, principal auth.Principal, requestID string, limit, offset int) (*RawProfilePage, error) {
+func (s *Service) PublishedSummary(
+	ctx context.Context,
+	principal auth.Principal,
+	requestID string,
+	limit, offset int,
+) (*RawProfilePage, error) {
 	if err := validateRawPage(limit, offset); err != nil {
 		return nil, err
 	}
@@ -252,7 +257,11 @@ func (s *Service) PublishedSummary(ctx context.Context, principal auth.Principal
 	return s.readSummaryPage(ctx, currentJob, limit, offset)
 }
 
-func (s *Service) readSummaryPage(ctx context.Context, currentJob *job.Job, limit, offset int) (*RawProfilePage, error) {
+func (s *Service) readSummaryPage(
+	ctx context.Context,
+	currentJob *job.Job,
+	limit, offset int,
+) (*RawProfilePage, error) {
 	requestID := currentJob.ID
 	published, err := s.isPublished(ctx, requestID)
 	if err != nil {

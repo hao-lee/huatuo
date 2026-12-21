@@ -33,7 +33,7 @@ jobs:
       - name: Race detection
         if: matrix.check == 'race'
         run: |
-          go test -race -count=3 -run 'TestPublished|TestRecording|TestSpecValidateRecording|TestResult|TestSetupProfileQuery|TestNativeOnCPUPerfetto' ./cmd/huatuo-apiserver/... ./pkg/profiling/... ./cmd/profiler/provider
+          go test -race -count=3 -run 'TestJobRequestContext|TestPublished|TestRecording|TestSpecValidateRecording|TestResult|TestSetupProfileQuery|TestNativeOnCPUPerfetto' ./cmd/huatuo-apiserver/... ./pkg/profiling/... ./cmd/profiler/provider
       - name: Lint changed packages
         if: matrix.check == 'lint'
         run: |

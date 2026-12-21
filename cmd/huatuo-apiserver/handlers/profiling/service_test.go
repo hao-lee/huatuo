@@ -130,6 +130,18 @@ func TestCreateRejectsInvalidDurationAtServiceBoundary(t *testing.T) {
 	}
 }
 
+func TestPublishedResultsMissingMarker(t *testing.T) {
+	for _, status := range []job.Status{job.StatusPending, job.StatusRunning, job.StatusStopping, job.StatusTerminal} {
+		want := ErrResultNotReady
+		if status == job.StatusTerminal {
+			want = ErrResultNotFound
+		}
+		if err := missingPublication(&job.Job{ID: "job-1", Status: status}); !errors.Is(err, want) {
+			t.Errorf("%s: missing publication = %v, want %v", status, err, want)
+		}
+	}
+}
+
 func TestResultURLRequiresPublishedCompleteResult(t *testing.T) {
 	service, err := NewService(
 		&job.Manager{},

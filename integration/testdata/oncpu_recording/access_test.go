@@ -99,7 +99,7 @@ func startResultAPI(t *testing.T, jobs *job.Manager, summaries *store.Store, rec
 			{ID: "owner", BearerToken: "owner", Permissions: read},
 			{ID: "other", BearerToken: "other", Permissions: read},
 			{ID: "admin", BearerToken: "admin", IsAdmin: true},
-			{ID: "owner", BearerToken: "restricted", Permissions: []string{"GET /v1/profiling/*/raw"}},
+			{ID: "restricted", BearerToken: "restricted", Permissions: []string{"GET /v1/profiling/*/raw"}},
 		},
 	})
 	if err != nil {
@@ -144,7 +144,10 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 		t.Helper()
 		j, err := jobs.Create(ctx, &job.CreateRequest{
 			UserID: "owner", Hostname: host, Duration: time.Minute, Scope: observation.ScopeTypeHost,
-			Spec: job.Spec{Profiling: &profiling.Spec{Type: profiling.TypeCPU, Language: profiling.LanguageC, Mode: profiling.ModeOnCPU, WithRecording: dual}},
+			Spec: job.Spec{Profiling: &profiling.Spec{
+				Type: profiling.TypeCPU, Language: profiling.LanguageC,
+				Mode: profiling.ModeOnCPU, WithRecording: dual,
+			}},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -155,9 +158,9 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 		summary   = "/results/summary"
 		recording = "/results/recording"
 	)
-	get := func(user, id, path string, status int) []byte {
+	get := func(t *testing.T, user, id, path string, status int) []byte {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+id+path, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+id+path, http.NoBody)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -189,7 +192,7 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 	both := create("running", true)
 	waitForJob(t, jobs, both, job.StatusRunning, "")
 	for _, path := range []string{summary, recording} {
-		get("owner", both, path, http.StatusConflict)
+		get(t, "owner", both, path, http.StatusConflict)
 	}
 	onlyRecording := create("failed", true)
 	onlySummary := create("unknown", true)
@@ -206,7 +209,8 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 			}
 		}
 		for id, body := range map[string][]byte{
-			both: data, onlyRecording: encode(t, onlyRecording, 4), wrongTask: data, invalid: []byte("invalid trace"),
+			both: data, onlyRecording: encode(t, onlyRecording, 4),
+			wrongTask: data, invalid: []byte("invalid trace"),
 		} {
 			if err := sendRecording(ctx, id, body, true); err != nil {
 				t.Fatal(err)
@@ -218,37 +222,44 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 	}
 	// Agent has exited. The active Job and stopped Job see the same publications.
 	for _, path := range []string{summary, recording} {
-		get("", both, path, http.StatusUnauthorized)
-		get("other", both, path, http.StatusForbidden)
-		get("restricted", both, path, http.StatusForbidden)
-		get("admin", both, path, http.StatusOK)
-		get("owner", both, path, http.StatusOK)
+		get(t, "", both, path, http.StatusUnauthorized)
+		get(t, "other", both, path, http.StatusForbidden)
+		get(t, "restricted", "missing-job", path, http.StatusForbidden)
+		get(t, "admin", both, path, http.StatusOK)
+		get(t, "owner", both, path, http.StatusOK)
 	}
-	get("owner", both, "/raw", http.StatusConflict)
+	get(t, "owner", both, "/raw", http.StatusConflict)
 	if _, err := jobs.Stop(ctx, both); err != nil {
 		t.Fatal(err)
 	}
 	waitForJob(t, jobs, both, job.StatusTerminal, job.OutcomeStopped)
-	get("owner", both, "/raw", http.StatusConflict)
-	if !bytes.Equal(get("owner", both, recording, http.StatusOK), data) {
+	get(t, "owner", both, "/raw", http.StatusConflict)
+	if !bytes.Equal(get(t, "owner", both, recording, http.StatusOK), data) {
 		t.Fatal("changed recording")
 	}
 	var page serverapi.RawProfilePageResponse
-	if err := json.Unmarshal(get("owner", both, summary+"?limit=1", http.StatusOK), &page); err != nil || len(page.Data.Items) != 1 || page.Data.Limit != 1 || page.Data.HasMore {
+	if err := json.Unmarshal(get(t, "owner", both, summary+"?limit=1", http.StatusOK), &page); err != nil || len(page.Data.Items) != 1 || page.Data.Limit != 1 || page.Data.HasMore {
 		t.Fatalf("summary page: %+v, %v", page.Data, err)
 	}
-	get("owner", both, summary+"?limit=101", http.StatusBadRequest)
+	get(t, "owner", both, summary+"?limit=101", http.StatusBadRequest)
 	waitForJob(t, jobs, onlyRecording, job.StatusTerminal, job.OutcomeFailed)
 	waitForJob(t, jobs, onlySummary, job.StatusTerminal, job.OutcomeUnknown)
-	get("owner", onlyRecording, recording, http.StatusOK)
-	get("owner", onlyRecording, summary, http.StatusNotFound)
-	get("owner", onlySummary, summary, http.StatusOK)
-	get("owner", onlySummary, recording, http.StatusNotFound)
-	get("owner", legacy, "/raw", http.StatusOK)
-	get("owner", legacy, summary, http.StatusNotFound)
-	get("owner", legacy, recording, http.StatusNotFound)
-	get("owner", wrongTask, recording, http.StatusServiceUnavailable)
-	get("owner", invalid, recording, http.StatusServiceUnavailable)
+	waitForJob(t, jobs, legacy, job.StatusTerminal, job.OutcomeCompleted)
+	get(t, "owner", onlyRecording, recording, http.StatusOK)
+	get(t, "owner", onlyRecording, summary, http.StatusNotFound)
+	if !bytes.Equal(get(t, "owner", onlySummary, summary, http.StatusOK), get(t, "owner", onlySummary, "/raw", http.StatusOK)) {
+		t.Fatal("summary differs from the existing raw page")
+	}
+	get(t, "owner", onlySummary, recording, http.StatusNotFound)
+	get(t, "owner", legacy, "/raw", http.StatusOK)
+	get(t, "owner", legacy, summary, http.StatusNotFound)
+	get(t, "owner", legacy, recording, http.StatusNotFound)
+	get(t, "owner", wrongTask, recording, http.StatusServiceUnavailable)
+	get(t, "owner", invalid, recording, http.StatusServiceUnavailable)
+	// An oversized publication must be rejected before fetching its blocks.
+	es(t, http.MethodPost, cfg.Addresses[0]+"/"+index+"/_update/"+invalid+":native.oncpu:1:published",
+		`{"doc":{"total_bytes":67108865,"block_count":65}}`)
+	get(t, "owner", invalid, recording, http.StatusRequestEntityTooLarge)
 	for _, tc := range []struct{ blocked, available, unavailable string }{
 		{cfg.Index, recording, summary}, {index, summary, recording},
 	} {
@@ -256,13 +267,13 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 			settings := cfg.Addresses[0] + "/" + tc.blocked + "/_settings"
 			es(t, http.MethodPut, settings, `{"index.blocks.read":true}`)
 			defer es(t, http.MethodPut, settings, `{"index.blocks.read":false}`)
-			get("owner", both, tc.available, http.StatusOK)
-			get("owner", both, tc.unavailable, http.StatusServiceUnavailable)
+			get(t, "owner", both, tc.available, http.StatusOK)
+			get(t, "owner", both, tc.unavailable, http.StatusServiceUnavailable)
 		})
 	}
 	es(t, http.MethodDelete, cfg.Addresses[0]+"/"+index+"/_doc/"+both+":native.oncpu:1:block:0", "")
-	get("owner", both, recording, http.StatusServiceUnavailable)
-	get("owner", both, summary, http.StatusOK)
+	get(t, "owner", both, recording, http.StatusServiceUnavailable)
+	get(t, "owner", both, summary, http.StatusOK)
 	// Simulate retention removing the Job while ES still holds its recording.
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -272,5 +283,5 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 	if _, err := db.ExecContext(ctx, "DELETE FROM jobs WHERE id = ?", onlyRecording); err != nil {
 		t.Fatal(err)
 	}
-	get("admin", onlyRecording, recording, http.StatusNotFound)
+	get(t, "admin", onlyRecording, recording, http.StatusNotFound)
 }
