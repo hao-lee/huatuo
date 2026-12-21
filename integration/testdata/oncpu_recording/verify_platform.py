@@ -117,26 +117,26 @@ Permissions = ["/v1/profiling", "/v1/profiling/**"]
 {storage}''')
 
 
-def job(dual=True, stop=False, outcome='completed'):
+def job(dual=True, stop=False, outcome='completed', owner='owner'):
     body = dict(hostname='127.0.0.1', duration_seconds=30 if stop else 5,
                 scope='host', type='cpu', language='c', mode='oncpu')
     if dual:
         body['with_recording'] = True
-    created = api('', 'POST', body, status=201)['data']
+    created = api('', 'POST', body, token=owner, status=201)['data']
     assert ('with_recording' in created) == dual, created
     path = '/' + created['request_id']
     for _ in range(80):
-        current = api(path)['data']
+        current = api(path, token=owner)['data']
         if current['status'] == 'terminal':
             break
         if stop and current['status'] == 'running':
             time.sleep(2)
-            api(path + '/stop', 'POST')
+            api(path + '/stop', 'POST', token=owner)
             stop = False
         time.sleep(.5)
     assert current['terminal']['outcome'] == outcome, current
     assert ('recording_url' in current) == dual, current
-    listed = next(item for item in api('')['data']['items'] if item['request_id'] == created['request_id'])
+    listed = next(item for item in api('', token=owner)['data']['items'] if item['request_id'] == created['request_id'])
     assert listed.get('recording_url') == current.get('recording_url'), listed
     print('platform', path, dual, outcome, flush=True)
     return current
@@ -225,7 +225,7 @@ def grafana(work):
         subprocess.run(['docker', 'rm', '-f', container], check=True)
 
 
-def verify_browser(page, item):
+def verify_browser(page, item, foreign):
     job_id = item['request_id']
     page.set_default_timeout(20000)
 
@@ -257,21 +257,39 @@ def verify_browser(page, item):
         return start, end, total, points[0]
 
     start, end, total, stamps = inspect(lambda: page.goto(item['recording_url']), 'full')
-    plot = page.locator('.u-over').first.bounding_box()
-
-    def drag():
+    def drag(left, right):
+        plot = page.locator('.u-over').first.bounding_box()
         y = plot['y'] + plot['height'] / 2
-        left, right = stamps[len(stamps)//4], stamps[3*len(stamps)//4]
+
         def x(ms):
             return plot['x'] + plot['width'] * (ms - start) / (end - start)
+
         page.mouse.move(x(left), y)
         page.mouse.down()
         page.mouse.move(x(right), y, steps=10)
         page.mouse.up()
+        page.mouse.move(510, 39)
 
-    lo, hi, selected, _ = inspect(drag, 'selected')
-    assert start < lo < hi < end and 0 < selected < total
-    assert parse_qs(urlparse(page.url).query)['var-task_id'] == [job_id]
+    for view in ('selected', 'narrow'):
+        if view == 'selected':
+            left, right = stamps[len(stamps) // 4], stamps[3 * len(stamps) // 4]
+        else:
+            middle = stamps[len(stamps) // 2]
+            left, right = middle - 20, middle + 20
+        lo, hi, selected, stamps = inspect(lambda: drag(left, right), view)
+        assert start < lo < hi < end and 0 < selected < total
+        assert parse_qs(urlparse(page.url).query)['var-task_id'] == [job_id]
+        start, end, total = lo, hi, selected
+    assert 25 <= end - start <= 55, (start, end)
+
+    # A valid link for another owner must not grant this data source access.
+    with page.expect_response(query('profile')) as fg, page.expect_response(query('metrics')) as ts:
+        page.goto(foreign['recording_url'])
+    for result in (fg.value, ts.value):
+        assert foreign['request_id'] in result.request.post_data_json['queries'][0]['labelSelector']
+        reply = result.json()['results']['A']
+        assert reply.get('error') and not reply.get('frames'), reply
+    print('Grafana rejected both panels for another owner', flush=True)
 
 
 def run(work):
@@ -294,6 +312,10 @@ def run(work):
             results(only_trace, summary=404)
             with blocked(RECORDINGS, 'write'):
                 results(job(outcome='failed'), recording=404)
+            foreign = job(owner='other')
+            foreign_path = '/' + foreign['request_id'] + '/results/recording'
+            assert api(foreign_path, token='other')
+            api(foreign_path, status=403)
             stopped = job(stop=True, outcome='stopped')
             # Stopping an active 30 s capture cancels it before publication.
             results(stopped, summary=404, recording=404)
@@ -305,7 +327,7 @@ def run(work):
             with grafana(work), sync_playwright() as pw:
                 browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), args=['--no-sandbox'])
                 try:
-                    verify_browser(browser.new_page(viewport={'width': 1500, 'height': 1050}), only_trace)
+                    verify_browser(browser.new_page(viewport={'width': 1500, 'height': 1050}), only_trace, foreign)
                 finally:
                     browser.close()
 
