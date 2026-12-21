@@ -15,8 +15,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -194,5 +198,152 @@ func TestStoreCommitUsesStableTaskMarker(t *testing.T) {
 	ok, err := store.IsCommitted(t.Context(), "task")
 	if err != nil || !ok {
 		t.Fatalf("IsCommitted = %v, %v", ok, err)
+	}
+}
+
+const recordingTask = "e8eb6579-c310-44a1-828b-4e7c2040e71b"
+
+type blockBackend struct {
+	memoryBackend
+	loseResponse bool
+	getErr       error
+}
+
+func (b *blockBackend) Save(_ context.Context, r driver.Record, opts driver.SaveOptions) error {
+	if opts.Mode != driver.SaveModeCreateOnly || opts.WaitForVisibility {
+		return errors.New("expected create-only without refresh")
+	}
+	if _, ok := b.records[r.ID]; ok {
+		return driver.ErrAlreadyExists
+	}
+	b.records[r.ID] = r
+	if b.loseResponse {
+		return errors.New("lost write response")
+	}
+	return nil
+}
+
+func (b *blockBackend) Get(ctx context.Context, id string) (driver.Record, error) {
+	if b.getErr != nil {
+		return driver.Record{}, b.getErr
+	}
+	return b.memoryBackend.Get(ctx, id)
+}
+
+func testRecordings(t *testing.T) (*RecordingStore, *blockBackend) {
+	t.Helper()
+	backend := &blockBackend{}
+	docs, err := storage.NewStore[*recordingDocument](t.Context(), "test", backend, "recordings", recordingMapper{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &RecordingStore{documents: docs}, backend
+}
+
+func writeRecording(t *testing.T, s *RecordingStore, data []byte) error {
+	t.Helper()
+	w, err := s.NewOnCPUWriter(recordingTask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for offset := 0; offset < len(data); offset += 5000 {
+		if err := w.Append(t.Context(), data[offset:min(offset+5000, len(data))]); err != nil {
+			return err
+		}
+	}
+	return w.Commit(t.Context(), int64(len(data)), fmt.Sprintf("%x", sha256.Sum256(data)))
+}
+
+func TestRecordingBlocksAndPublication(t *testing.T) {
+	for _, size := range []int{1, recordingBlockSize - 1, recordingBlockSize, recordingBlockSize + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			s, b := testRecordings(t)
+			data := bytes.Repeat([]byte{0xfe}, size)
+			data[size-1] = 0
+			b.loseResponse = true
+			if err := writeRecording(t, s, data); err != nil {
+				t.Fatal(err)
+			}
+			b.loseResponse = false
+			if err := writeRecording(t, s, data); err != nil {
+				t.Fatal(err)
+			}
+			if len(b.records) != 2+(size-1)/recordingBlockSize {
+				t.Fatalf("got %d documents", len(b.records))
+			}
+			different := bytes.Clone(data)
+			different[size-1]++
+			if err := writeRecording(t, s, different); !errors.Is(err, driver.ErrConflict) {
+				t.Fatalf("conflict: %v", err)
+			}
+			got, err := s.ReadOnCPU(t.Context(), recordingTask)
+			if err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("read %d bytes: %v", len(got), err)
+			}
+			b.getErr = context.DeadlineExceeded
+			if err := writeRecording(t, s, data); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("unverified retry: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecordingRequiresVerifiedBlocks(t *testing.T) {
+	ctx := t.Context()
+	s, b := testRecordings(t)
+	if _, err := s.NewOnCPUWriter("invalid"); err == nil {
+		t.Fatal("invalid task accepted")
+	}
+	if err := writeRecording(t, s, nil); err == nil {
+		t.Fatal("empty recording accepted")
+	}
+	data := bytes.Repeat([]byte{1}, recordingBlockSize+1)
+	w, err := s.NewOnCPUWriter(recordingTask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Append(ctx, data); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.records) != 1 {
+		t.Fatalf("expected one pending block, got %d", len(b.records))
+	}
+	if err := w.Commit(ctx, int64(len(data)), "bad"); err == nil {
+		t.Fatal("bad checksum accepted")
+	}
+	if _, err := s.ReadOnCPU(ctx, recordingTask); !errors.Is(err, driver.ErrNotFound) {
+		t.Fatalf("read partial: %v", err)
+	}
+	if err := writeRecording(t, s, data); err != nil {
+		t.Fatal(err)
+	}
+	prefix := recordingTask + ":native.oncpu:1:"
+	if err := writeRecording(t, s, data[:recordingBlockSize]); !errors.Is(err, driver.ErrConflict) {
+		t.Fatalf("shorter publication accepted: %v", err)
+	}
+	id := prefix + "block:1"
+	last := b.records[id]
+	delete(b.records, id)
+	if got, err := s.ReadOnCPU(ctx, recordingTask); err == nil || got != nil {
+		t.Fatal("missing tail accepted")
+	}
+	for _, field := range []string{"block_no", "task_id", "source", "version", "payload"} {
+		var doc map[string]any
+		if err := json.Unmarshal(last.Data, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if field == "payload" {
+			doc[field] = []byte{2}
+		} else {
+			delete(doc, field)
+		}
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.records[id] = driver.Record{ID: id, Data: raw}
+		if got, err := s.ReadOnCPU(ctx, recordingTask); err == nil || got != nil {
+			t.Fatalf("corrupt %s accepted", field)
+		}
 	}
 }
