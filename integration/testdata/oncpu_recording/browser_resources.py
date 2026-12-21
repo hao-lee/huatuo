@@ -25,6 +25,11 @@ def kind(request):
 
 async def measure(page, job, label, action):
     # The pair latency ends at the later HTTP body, excluding chart painting.
+    sent = {}
+    def on_request(request):
+        if kind(request) in ROUTES:
+            sent[request] = CLOCK()
+
     async def panel(response):
         resp = await response.value
         raw = await resp.body()
@@ -34,7 +39,8 @@ async def measure(page, job, label, action):
         assert job['id'] in target['labelSelector'], target
         first, last = int(params['from']), int(params['to'])
         name = target['queryType']
-        row = dict(panel=name, ms=elapsed, start=first, end=last, code=resp.status)
+        row = dict(panel=name, ms=elapsed, start=first, end=last, code=resp.status,
+                   sent_ms=1000*(sent[resp.request]-start), sent_at=sent[resp.request])
         result = (await resp.json())['results']['A']
         if result.get('error'):
             row['error'] = result['error'][:200]
@@ -54,9 +60,11 @@ async def measure(page, job, label, action):
     async with page.expect_response(lambda r: kind(r.request)=='metrics') as series, \
                page.expect_response(lambda r: kind(r.request)=='profile') as graph:
         start = CLOCK()
+        page.on('request', on_request)
         results = [asyncio.create_task(panel(event)) for event in (series,graph)]
         await action()
     rows = await asyncio.gather(*results)
+    page.remove_listener('request', on_request)
     assert rows[0]['start'] == rows[1]['start'] and rows[0]['end'] == rows[1]['end']
     ok = all('weight' in r for r in rows)
     if ok:
@@ -90,18 +98,18 @@ async def solo(page, job, url, label):
     print(label, 'narrow ms', rows[0]['end']-rows[0]['start'], 'CPU ns', rows[0]['weight'])
 
 
-async def rapid(page, job):
+async def rapid(page):
     # The next range is selected without waiting for either preceding response.
-    url = link(job)
-    await measure(page, job, 'rapid-warm', lambda: page.goto(url))
-    await page.locator('.u-over').first.wait_for()
-    await page.wait_for_timeout(600)
     events = []
+    ranges = {}
     ids = {}
 
     def record(req, event):
         if kind(req) in ROUTES:
             ids.setdefault(req, len(ids))
+            if event == 'start':
+                data = req.post_data_json
+                ranges[ids[req]] = [int(data['from']), int(data['to'])]
             events.append([ids[req], kind(req), event, round(1000*(CLOCK()-start),1)])
 
     start = CLOCK()
@@ -115,7 +123,7 @@ async def rapid(page, job):
         await drag(page, .08+i*.02, .92-i*.02)
         await page.wait_for_timeout(55)
     await page.wait_for_timeout(3500)
-    save('rapid', events=events)
+    save('rapid', events=events, ranges=ranges)
     print('RAPID', len(ids), 'requests', len(events), 'events')
 
 
@@ -155,9 +163,15 @@ async def run(proc, log, jobs, real):
                 print('BROWSER', label)
             for p in pages:
                 await p.close()
-            p = await ctx.new_page()
-            with monitor(proc, log, 'rapid'):
-                await rapid(p, jobs['large'])
+            for trial in range(3):
+                p = await ctx.new_page()
+                large = jobs['large']
+                await measure(p, large, 'rapid-warm', lambda: p.goto(link(large)))
+                await p.locator('.u-over').first.wait_for()
+                await p.wait_for_timeout(600)
+                with monitor(proc, log, f'rapid-{trial}'):
+                    await rapid(p)
+                await p.close()
         finally:
             await chrome.close()
 

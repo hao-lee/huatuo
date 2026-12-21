@@ -38,23 +38,50 @@ def stats(index):
     return v.http(v.ES + index + '/_stats/docs,store,get')['_all']['primaries']
 
 
-def fixture(work, test):
+def capture_rss(child):
+    # Rusage for a short-lived child may include the launcher before exec.
+    # Sample only the current address space after the target is installed.
+    fixture = psutil.Process(child.pid)
+    peaks = {name: {} for name in ('huatuo-bamai', 'profiler')}
+    while child.poll() is None:
+        try:
+            processes = fixture.children()
+        except psutil.NoSuchProcess:
+            break
+        for proc in processes:
+            try:
+                name = Path(proc.exe()).name
+                if name in peaks:
+                    rss = proc.memory_info().rss // 1024
+                    peaks[name][proc.pid] = max(rss, peaks[name].get(proc.pid, 0))
+            except psutil.NoSuchProcess:
+                continue
+        time.sleep(.01)
+    return {name: list(values.values()) for name, values in peaks.items()}
+
+
+def fixture(work, test, peaks=None):
     env = dict(os.environ, RESOURCE_WORK=str(work), HUATUO_TEST_ES=v.ES.rstrip('/'),
                HUATUO_TEST_AGENT=str(v.BINS / 'huatuo-bamai'), HUATUO_TEST_PROFILER=str(v.BINS / 'profiler'),
                RESOURCE_MAIN=v.MAIN, RESOURCE_RECORDINGS=v.RECORDINGS)
     with (OUTPUT / 'fixture.log').open('w') as log:
-        status = subprocess.run([v.BINS / 'fixtures', '-test.v', '-test.run', '^TestResource' + test + '$',
-                                 '-test.timeout', '8m'], cwd=v.BINS.parent, env=env,
-                                stdout=log, stderr=subprocess.STDOUT, check=False)
+        cmd = [v.BINS / 'fixtures', '-test.v', '-test.run', '^TestResource' + test + '$',
+               '-test.timeout', '8m']
+        with subprocess.Popen(cmd, cwd=v.BINS.parent, env=env, stdout=log, stderr=subprocess.STDOUT) as child:
+            if peaks is not None:
+                peaks.update(capture_rss(child))
+            status = child.wait()
     data = (OUTPUT / 'fixture.log').read_text()
-    if status.returncode:
+    if status:
         print(data[-3600:])
-        status.check_returncode()
+        raise subprocess.CalledProcessError(status, cmd)
     return data
 
 
 def capture(work):
-    raw = fixture(work, 'Capture')
+    peaks = {}
+    raw = fixture(work, 'Capture', peaks)
+    assert all(len(series) == 12 and min(series) > 0 for series in peaks.values()), peaks
     rows = re.findall(r'^CAPTURE (.+)$', raw, re.M)
     agent = re.findall(r'Agent process cpu=([\d.]+)(ms|s|µs) maxrss_kib=(\d+)', raw)
     assert len(rows) == len(agent) == 12, (rows, agent)
@@ -66,7 +93,8 @@ def capture(work):
         save('capture', trial=int(n), mode=mode, elapsed_ms=int(elapsed)/1000,
              profiler_cpu_ms=int(prof_cpu)/1000, profiler_rss_kib=int(prof_rss),
              agent_cpu_ms=float(cpu)*{'s': 1000, 'ms': 1, 'µs': .001}[unit],
-             agent_rss_kib=int(rss), bytes=int(size), hits=int(hits), dropped=int(lost),
+             agent_rss_kib=int(rss), agent_sample_kib=peaks['huatuo-bamai'][int(n)],
+             profiler_sample_kib=peaks['profiler'][int(n)], bytes=int(size), hits=int(hits), dropped=int(lost),
              delayed_acks=writes if mode == 'lag200' else 0)
         print('CAPTURE', line, 'agent', cpu, unit, rss)
     disk('capture', 8, sum(int(line.split()[5]) for line in rows))
