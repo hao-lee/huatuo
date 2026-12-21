@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net/url"
 	"strconv"
 	"time"
@@ -99,8 +98,8 @@ func (s *Service) RecordingSeries(ctx context.Context, principal auth.Principal,
 	if err := selection.Validate(); err != nil {
 		return nil, err
 	}
-	if !(step > 0 && step <= float64(math.MaxInt64/int64(time.Second))) {
-		return nil, fmt.Errorf("%w: invalid series step", profilequery.ErrInvalidQuery)
+	if err := profilequery.ValidateSeriesStep(step); err != nil {
+		return nil, err
 	}
 	var result *querierv1.SelectSeriesResponse
 	selectHits := func(readCtx context.Context, _ []byte, recording *perfetto.Recording) error {

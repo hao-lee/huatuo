@@ -67,3 +67,10 @@ jobs:
           else
             sudo env HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 5m
           fi
+      - name: Keep compiled tools on the fork for exact-source browser retries
+        if: failure() && matrix.check == 'platform'
+        uses: actions/upload-artifact@v4
+        with:
+          name: platform-tools
+          path: _output/
+          retention-days: 1

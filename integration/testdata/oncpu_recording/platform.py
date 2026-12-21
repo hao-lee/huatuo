@@ -76,7 +76,7 @@ def process(*args):
 
 
 def configure(work):
-    storage = f'''Address = "{ES}"
+    storage = f'''Address = "{ES.rstrip("/")}"
 Username = "integration"
 Password = "integration"
 Index = "{MAIN}"
@@ -290,7 +290,9 @@ def run(work):
             with blocked(RECORDINGS, 'write'):
                 results(job(outcome='failed'), recording=404)
             stopped = job(stop=True, outcome='stopped')
-            results(stopped)
+            # Stopping an active 30 s capture cancels it before publication.
+            results(stopped, summary=404, recording=404)
+            api('/' + stopped['request_id'] + '/raw', status=409)
         print('Agent offline', flush=True)
         with blocked(MAIN, 'read'):
             assert api('/' + both['request_id'])['data']['recording_url'] == both['recording_url']

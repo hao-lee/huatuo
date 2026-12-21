@@ -202,11 +202,22 @@ func clockOffsetRange(meta *perfetto.Metadata) (int64, int64, error) {
 	return lower, upper, nil
 }
 
+// ValidateSeriesStep rejects invalid seconds before reading recording blocks.
+func ValidateSeriesStep(stepSeconds float64) error {
+	if !(stepSeconds > 0 && stepSeconds <= float64(math.MaxInt64/int64(time.Second))) {
+		return fmt.Errorf("%w: invalid series step", ErrInvalidQuery)
+	}
+	return nil
+}
+
 // SelectOnCPUSeries sums sampled CPU nanoseconds in occupied display buckets.
 // A drag always selects the underlying hits again, independently of this step.
 func SelectOnCPUSeries(ctx context.Context, recording *perfetto.Recording, selection OnCPUSelection, stepSeconds float64) (*querierv1.SelectSeriesResponse, error) {
-	if selection.TimeBasis != "unix_ms" || !(stepSeconds > 0 && stepSeconds <= float64(math.MaxInt64/int64(time.Second))) {
-		return nil, fmt.Errorf("%w: require Unix milliseconds and a positive series step", ErrInvalidQuery)
+	if selection.TimeBasis != "unix_ms" {
+		return nil, fmt.Errorf("%w: require Unix milliseconds for series", ErrInvalidQuery)
+	}
+	if err := ValidateSeriesStep(stepSeconds); err != nil {
+		return nil, err
 	}
 	interval, err := selection.interval(ctx, recording)
 	if err != nil {
@@ -229,7 +240,7 @@ func SelectOnCPUSeries(ctx context.Context, recording *perfetto.Recording, selec
 		if !included {
 			continue
 		}
-		// Midpoint only positions the bar. It never decides membership in the selection.
+		// The midpoint only positions the point. It never decides membership in the selection.
 		elapsedNS := ts + interval.lower - interval.start + (interval.upper-interval.lower)/2
 		bucket := selection.Start + elapsedNS/int64(time.Millisecond)/stepMS*stepMS
 		buckets[bucket], err = window.AddValues(buckets[bucket], hit.WeightNS)
