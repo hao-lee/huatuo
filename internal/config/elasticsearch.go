@@ -32,14 +32,14 @@ type ElasticsearchConfig struct {
 }
 
 // Enabled reports whether all connection fields opt in to Elasticsearch.
-func (c ElasticsearchConfig) Enabled() bool {
+func (c *ElasticsearchConfig) Enabled() bool {
 	return strings.TrimSpace(c.Address) != "" &&
 		strings.TrimSpace(c.Username) != "" &&
 		strings.TrimSpace(c.Password) != ""
 }
 
 // Validate accepts either a complete connection or no connection fields.
-func (c ElasticsearchConfig) Validate() error {
+func (c *ElasticsearchConfig) Validate() error {
 	fields := []string{c.Address, c.Username, c.Password}
 	configured := 0
 	for _, field := range fields {

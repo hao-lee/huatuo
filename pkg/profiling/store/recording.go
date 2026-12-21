@@ -40,8 +40,10 @@ type RecordingStore struct {
 	documents *storage.Store[*recordingDocument]
 }
 
-func NewRecordingStore(ctx context.Context, cfg Config) (*RecordingStore, error) {
-	index := strings.TrimSpace(cfg.FineGrainedRecordingIndex)
+// NewRecordingStore shares the connection settings with the window store.
+// The separate index is required even when a task has no window documents.
+func NewRecordingStore(ctx context.Context, cfg Config, recordingIndex string) (*RecordingStore, error) {
+	index := strings.TrimSpace(recordingIndex)
 	if index == "" || index == strings.TrimSpace(cfg.Index) {
 		return nil, errors.New("profiling recordings require a separate index")
 	}

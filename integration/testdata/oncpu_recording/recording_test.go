@@ -19,9 +19,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +39,7 @@ import (
 	"github.com/ccfos/huatuo/internal/profiling/perfetto"
 	"github.com/ccfos/huatuo/internal/profiling/perfetto/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
+	"github.com/ccfos/huatuo/internal/storage/driver"
 	"github.com/ccfos/huatuo/internal/toolstream"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/profiling/store"
@@ -56,9 +61,23 @@ func TestAgentRecording(t *testing.T) {
 	defer cancel()
 	taskID := uuid.NewString()
 	cfg := store.Config{Addresses: []string{address}, Username: "integration", Password: "integration",
-		Index: "events-" + taskID, FineGrainedRecordingIndex: "recordings-" + taskID}
-	base := address + "/" + cfg.FineGrainedRecordingIndex
-	es(t, http.MethodPut, base, `{"settings":{"number_of_shards":3,"number_of_replicas":0,"refresh_interval":"-1"},"mappings":{"properties":{"payload":{"type":"binary"}}}}`)
+		Index: "events-" + taskID}
+	recordingIndex := "recordings-" + taskID
+	base := address + "/" + recordingIndex
+	mapping, err := os.ReadFile("docs/configuration/fine-grained-recordings.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(mapping, &schema); err != nil {
+		t.Fatal(err)
+	}
+	schema["settings"] = map[string]any{"number_of_shards": 3, "number_of_replicas": 0, "refresh_interval": "-1"}
+	body, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	es(t, http.MethodPut, base, string(body))
 	defer es(t, http.MethodDelete, base, "")
 	es(t, http.MethodPut, address+"/"+cfg.Index, `{"settings":{"number_of_replicas":0}}`)
 	defer es(t, http.MethodDelete, address+"/"+cfg.Index, "")
@@ -69,25 +88,76 @@ func TestAgentRecording(t *testing.T) {
 	if len(large) <= 1<<20 {
 		t.Fatalf("need a multi-block input, got %d bytes", len(large))
 	}
+	lossTask := uuid.NewString()
+	loss := encode(t, lossTask, 0)
+	reader, err := store.NewRecordingStore(ctx, cfg, recordingIndex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close(ctx)
+
 	t.Run("send", func(t *testing.T) {
-		startAgent(t, agent, &cfg)
+		// Observe real ES writes so both disconnects happen at known points.
+		target, err := url.Parse(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy := httputil.NewSingleHostReverseProxy(target)
+		firstBlock := make(chan struct{})
+		interrupted, interrupt := context.WithCancel(ctx)
+		defer interrupt()
+		disconnected := make(chan struct{})
+		proxy.ModifyResponse = func(res *http.Response) error {
+			if res.StatusCode == http.StatusCreated {
+				switch filepath.Base(res.Request.URL.Path) {
+				case largeTask + ":native.oncpu:1:block:0":
+					close(firstBlock)
+				case taskID + ":native.oncpu:1:published":
+					// Cancel the sender while the Agent is still waiting for ES.
+					interrupt()
+					<-disconnected
+				}
+			}
+			return nil
+		}
+		server := httptest.NewServer(proxy)
+		t.Cleanup(server.Close)
+		agentCfg := cfg
+		agentCfg.Addresses = []string{server.URL}
+		startAgent(t, agent, &agentCfg, recordingIndex)
+		if err := sendRecording(ctx, largeTask, large[:1<<20+1], false); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-firstBlock:
+		case <-time.After(10 * time.Second):
+			t.Fatal("missing first block")
+		}
+		if data, err := reader.ReadOnCPU(ctx, largeTask); data != nil || !errors.Is(err, driver.ErrNotFound) {
+			t.Fatalf("unpublished block was readable: %v", err)
+		}
+		t.Log("disconnect before commit left a block without a readable recording")
+
+		err = sendRecording(interrupted, taskID, short, true)
+		close(disconnected)
+		if !errors.Is(err, toolstream.ErrOutputCanceled) || !strings.Contains(err.Error(), "outcome unconfirmed") {
+			t.Fatalf("commit interruption: %v", err)
+		}
+		verifyRecording(t, reader, taskID, short, 4)
+		t.Log("disconnect after ES publication left the sender unconfirmed and the recording readable")
+
 		for _, test := range []struct {
 			task string
 			data []byte
-		}{{taskID, short}, {largeTask, large}} {
-			if err := sendRecording(ctx, test.task, test.data); err != nil {
+		}{{largeTask, large}, {taskID, short}, {lossTask, loss}} {
+			if err := sendRecording(ctx, test.task, test.data, true); err != nil {
 				t.Fatal(err)
 			}
 			t.Logf("published task=%s bytes=%d", test.task, len(test.data))
 		}
-		// A completed send can lose its ACK. Replaying identical bytes must
-		// preserve the first publication, but a changed block must fail.
-		if err := sendRecording(ctx, taskID, short); err != nil {
-			t.Fatal(err)
-		}
 		changed := bytes.Clone(short)
 		changed[0] ^= 1
-		if err := sendRecording(ctx, taskID, changed); err == nil || !strings.Contains(err.Error(), "different content") {
+		if err := sendRecording(ctx, taskID, changed, true); err == nil || !strings.Contains(err.Error(), "different content") {
 			t.Fatalf("expected conflict: %v", err)
 		}
 	})
@@ -95,7 +165,7 @@ func TestAgentRecording(t *testing.T) {
 		return
 	}
 	// Neither the sender nor Agent is needed after publication. The recording
-	// index has not been refreshed, and there is no summary for either task.
+	// index has not been refreshed, and there is no summary for any task.
 	var count struct {
 		Count int `json:"count"`
 	}
@@ -103,13 +173,53 @@ func TestAgentRecording(t *testing.T) {
 	if err := json.Unmarshal(es(t, http.MethodGet, address+"/"+cfg.Index+"/_count", ""), &count); err != nil || count.Count != 0 {
 		t.Fatalf("unexpected summary documents: %d, err=%v", count.Count, err)
 	}
-	reader, err := store.NewRecordingStore(ctx, cfg)
+	verifyRecording(t, reader, taskID, short, 4)
+	verifyRecording(t, reader, largeTask, large, 65536)
+	verifyRecording(t, reader, lossTask, loss, 0)
+
+	// The old JSON service must remain usable even when detail is unavailable.
+	summaries, err := store.NewFromConfig(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reader.Close(ctx)
-	verifyRecording(t, reader, taskID, short, 4)
-	verifyRecording(t, reader, largeTask, large, 65536)
+	defer summaries.Close(ctx)
+	es(t, http.MethodPut, base+"/_settings", `{"index.blocks.write":true}`)
+	for _, test := range []struct{ name, index, failure string }{
+		{"disabled", "", "no handler registered"},
+		{"same-index", cfg.Index, "no handler registered"},
+		{"write-blocked", recordingIndex, "403"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			startAgent(t, agent, &cfg, test.index)
+			id := uuid.NewString()
+			client, err := toolstream.NewClient(&toolstream.ClientOptions{SockPath: toolstream.DefaultSockPath,
+				ServiceName: profiling.StoreServiceName, ToolName: "profiler", TaskID: id, Version: "3"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			window := types.AggregationWindow{
+				ProfileType: profiling.ProfileTypeCpuSample,
+				Aggregated: types.AggregatedProfile{TimeNanos: time.Now().UnixNano(), Frames: []types.ProfileFrame{{Name: "work"}},
+					Stacks: [][]uint32{{0}}, Samples: []types.AggregatedSample{{UserStack: 1, Value: 40000000}}},
+			}
+			if err := client.Send(ctx, &window, toolstream.SendOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := sendRecording(ctx, id, encode(t, id, 4), true); err == nil || !strings.Contains(err.Error(), test.failure) {
+				t.Fatalf("expected recording failure %q, got %v", test.failure, err)
+			}
+			if err := client.Send(ctx, nil, toolstream.SendOptions{End: true, Commit: true}); err != nil {
+				t.Fatal(err)
+			}
+			if ok, err := summaries.IsCommitted(ctx, id); err != nil || !ok {
+				t.Fatalf("missing summary: %v", err)
+			}
+			if data, err := reader.ReadOnCPU(ctx, id); data != nil || !errors.Is(err, driver.ErrNotFound) {
+				t.Fatalf("unexpected recording: %v", err)
+			}
+		})
+	}
 }
 
 func es(t *testing.T, method, url, body string) []byte {
@@ -132,7 +242,7 @@ func es(t *testing.T, method, url, body string) []byte {
 	return data
 }
 
-func startAgent(t *testing.T, agent string, cfg *store.Config) {
+func startAgent(t *testing.T, agent string, cfg *store.Config, recordingIndex string) {
 	t.Helper()
 	dir := t.TempDir()
 	conf := fmt.Sprintf(`EnabledModules = ["tracing_status"]
@@ -148,7 +258,7 @@ Username = %q
 Password = %q
 Index = %q
 FineGrainedRecordingIndex = %q
-`, cfg.Addresses[0], cfg.Username, cfg.Password, cfg.Index, cfg.FineGrainedRecordingIndex)
+`, cfg.Addresses[0], cfg.Username, cfg.Password, cfg.Index, recordingIndex)
 	if err := os.WriteFile(filepath.Join(dir, "huatuo-bamai.conf"), []byte(conf), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -197,6 +307,11 @@ func encode(t *testing.T, taskID string, count int) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if count == 0 {
+		if err := enc.WriteBatch(&pipeline.OnCPUBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: 7}}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for i := 0; i < count; {
 		batch := pipeline.OnCPUBatch{FrequencyHz: 100}
 		for range min(count-i, 128) {
@@ -220,7 +335,7 @@ func encode(t *testing.T, taskID string, count int) []byte {
 	return buf.Bytes()
 }
 
-func sendRecording(ctx context.Context, taskID string, data []byte) error {
+func sendRecording(ctx context.Context, taskID string, data []byte, publish bool) error {
 	client, err := toolstream.NewClient(&toolstream.ClientOptions{
 		SockPath: toolstream.DefaultSockPath, ServiceName: profiling.RecordingServiceName, ToolName: "profiler", TaskID: taskID, Version: profiling.RecordingServiceVersion,
 	})
@@ -235,6 +350,9 @@ func sendRecording(ctx context.Context, taskID string, data []byte) error {
 			return err
 		}
 		data = data[n:]
+	}
+	if !publish {
+		return nil
 	}
 	return client.Send(ctx, commit, toolstream.SendOptions{End: true, Commit: true})
 }
@@ -251,6 +369,13 @@ func verifyRecording(t *testing.T, s *store.RecordingStore, taskID string, want 
 	}
 	if r.TaskID != taskID || len(r.Hits) != count {
 		t.Fatalf("task %q with %d hits", r.TaskID, len(r.Hits))
+	}
+	if count == 0 {
+		if r.DroppedSamples != 7 {
+			t.Fatalf("expected 7 dropped samples, got %d", r.DroppedSamples)
+		}
+		t.Logf("verified bytes=%d hits=0 dropped=%d", len(got), r.DroppedSamples)
+		return
 	}
 	var total int64
 	var hits, irqs [2]int

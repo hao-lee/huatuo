@@ -32,6 +32,7 @@ func Register(
 	ctx context.Context,
 	server *toolstream.Server,
 	cfg profilingstore.Config,
+	recordingIndex string,
 	metadata *observation.Metadata,
 ) (func(context.Context) error, error) {
 	if server == nil {
@@ -50,10 +51,10 @@ func Register(
 
 	toolstream.Register(server, profiling.StoreServiceName, writer.HandleStream)
 
-	if cfg.FineGrainedRecordingIndex == "" {
+	if recordingIndex == "" {
 		return store.Close, nil
 	}
-	recordings, err := profilingstore.NewRecordingStore(ctx, cfg)
+	recordings, err := profilingstore.NewRecordingStore(ctx, cfg, recordingIndex)
 	if err != nil {
 		// An optional recording sink must not take down existing JSON services.
 		log.WithError(err).Error("profiling recording service disabled")

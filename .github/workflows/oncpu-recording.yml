@@ -24,12 +24,13 @@ jobs:
       - name: Check byte transport and JSON compatibility
         run: |
           go test -count=1 ./internal/toolstream/...
-          go test -race -count=3 -run 'TestByteReceiver|TestConcurrentServices|TestTaskOwnership|TestCommitCancellation' ./internal/toolstream/...
+          go test -race -count=3 -run 'TestByteReceiver|TestTaskOwnership|TestClientCommitDeadline|TestClientCancellation' ./internal/toolstream/...
       - name: Verify recording publication and storage
         if: always()
         run: |
           go test -count=1 ./pkg/profiling/store ./internal/storage/elasticsearch
-          go test -count=1 ./internal/profiling ./cmd/huatuo-bamai/config
+          go test -count=1 ./internal/profiling ./internal/config ./cmd/huatuo-bamai/config
+          go test -race -count=1 -run 'TestRecording|TestCommitRequiresDurableWindows' ./pkg/profiling/store ./internal/profiling
       - name: Build the Agent and standalone integration test
         if: always()
         run: |
@@ -51,4 +52,4 @@ jobs:
         if: always()
         run: |
           go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
-          golangci-lint run --config .golangci.yaml ./internal/toolstream/... ./internal/profiling ./internal/config ./pkg/profiling/... ./cmd/huatuo-bamai/config
+          golangci-lint run --config .golangci.yaml ./internal/toolstream/... ./internal/profiling ./internal/config ./pkg/profiling/... ./cmd/huatuo-bamai/config ./cmd/huatuo-bamai ./integration/testdata/oncpu_recording
