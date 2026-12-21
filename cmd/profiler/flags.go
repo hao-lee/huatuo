@@ -78,6 +78,10 @@ var appFlags = []cli.Flag{
 		Value:   99,
 	},
 	&cli.BoolFlag{
+		Name:  "with-recording",
+		Usage: "Also publish native on-CPU hits to remote-store (requires a task UUID)",
+	},
+	&cli.BoolFlag{
 		Name:  "with-hardware-pmu",
 		Usage: "Use the hardware PMU for native on-CPU profiling and fail if unavailable",
 	},

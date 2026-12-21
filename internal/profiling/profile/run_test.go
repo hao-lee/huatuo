@@ -17,6 +17,8 @@ package profile
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,10 +31,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 
 	"github.com/ccfos/huatuo/internal/log"
 	output "github.com/ccfos/huatuo/internal/profiling/formatter"
+	"github.com/ccfos/huatuo/internal/profiling/perfetto"
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	"github.com/ccfos/huatuo/internal/toolstream"
 	"github.com/ccfos/huatuo/pkg/profiling"
@@ -1444,5 +1449,371 @@ func TestCompleteOutputRejectsExpiredTransition(t *testing.T) {
 	err := completeOutput(t.Context(), f, func() error { return context.DeadlineExceeded })
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("transition error = %v, want deadline exceeded", err)
+	}
+}
+
+type recordingCollector struct {
+	clock   *CaptureClock
+	failure string
+}
+
+func (c *recordingCollector) Start(context.Context) error {
+	c.clock.Begin()
+	return nil
+}
+
+func (c *recordingCollector) ReadDataLoop(_ context.Context, enqueue func(*pipeline.OnCPUBatch) error) error {
+	hit := pipeline.OnCPUHit{
+		KernelObservedNS: c.clock.start, Count: 1, PID: 41, TID: 42, Comm: "test",
+		UserFrames: []types.ProfileFrame{{Name: "read"}},
+	}
+	switch c.failure {
+	case "read":
+		return errors.New("read failed")
+	case "invalid":
+		return enqueue(nil)
+	case "encoding":
+		hit.UserFrames[0].Line = math.MaxUint32 + 1
+	case "aggregation":
+		hit.Count = math.MaxInt64 / 10_000_000
+		return enqueue(&pipeline.OnCPUBatch{FrequencyHz: 100, Hits: []pipeline.OnCPUHit{hit, hit}})
+	case "loss only", "empty":
+		return nil
+	case "large":
+		hit.UserFrames[0].Name = strings.Repeat("f", 2*profiling.MaxRecordingFrameBytes)
+	}
+	return enqueue(&pipeline.OnCPUBatch{FrequencyHz: 100, Hits: []pipeline.OnCPUHit{hit}})
+}
+
+func (c *recordingCollector) Finalize(_ context.Context, enqueue func(*pipeline.OnCPUBatch) error) error {
+	c.clock.End()
+	if c.failure == "finalize" {
+		return errors.New("finalize failed")
+	}
+	if c.failure == "empty" {
+		return nil
+	}
+	if c.failure != "loss only" {
+		tail := pipeline.OnCPUHit{
+			KernelObservedNS: c.clock.end, Count: 2, PID: 41, TID: 43, Comm: "test",
+			KernelFrames: []types.ProfileFrame{{Name: "tail"}},
+		}
+		if err := enqueue(&pipeline.OnCPUBatch{FrequencyHz: 100, Hits: []pipeline.OnCPUHit{tail}}); err != nil {
+			return err
+		}
+	}
+	return enqueue(&pipeline.OnCPUBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: 7}})
+}
+
+func (c *recordingCollector) Stop() error {
+	if c.failure == "stop" {
+		return errors.New("stop failed")
+	}
+	return nil
+}
+
+func TestDualPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		summary, recording bool
+		wantError          string
+	}{
+		{"parallel", true, true, ""},
+		{"loss only", true, true, ""},
+		{"empty", true, true, ""},
+		{"large", true, true, ""},
+		{"setup", false, true, "summary failed, recording confirmed"},
+		{"encoding", true, false, "summary confirmed, recording failed"},
+		{"aggregation", false, true, "summary failed, recording confirmed"},
+		{"read", false, false, "read failed"},
+		{"invalid", false, false, "batch is required"},
+		{"finalize", false, false, "finalize failed"},
+		{"stop", false, false, "stop failed"},
+		{"lost ack", true, true, "summary confirmed, recording unconfirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "s")
+			server, err := toolstream.NewServer(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var weight int64
+			var dropped uint64
+			var data bytes.Buffer
+			var commit profiling.RecordingCommit
+			var summaryCommits, recordingCommits int
+			summarySent, recordingSent, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			// Neither reply is sent before both commits arrive. Sequential
+			// completion would deadlock until the finalization timeout.
+			waitForPeer := func(peer <-chan struct{}) error {
+				if tc.name == "parallel" {
+					select {
+					case <-peer:
+					case <-time.After(2 * time.Second):
+						return errors.New("other commit never arrived")
+					}
+				}
+				return nil
+			}
+			toolstream.Register(server, profiling.StoreServiceName, func(_ context.Context, req *toolstream.Request[types.AggregationWindow]) error {
+				if req.Data != nil {
+					for _, s := range req.Data.Aggregated.Samples {
+						weight += s.Value
+					}
+					dropped += req.Data.DroppedSamples[types.DropReasonCollection]
+				}
+				if req.Commit {
+					summaryCommits++
+					close(summarySent)
+					return waitForPeer(recordingSent)
+				}
+				return nil
+			})
+			toolstream.RegisterBytes(server, profiling.RecordingServiceName, func() toolstream.ByteHandler {
+				return func(_ context.Context, req *toolstream.Request[[]byte]) error {
+					if req.Data == nil || len(*req.Data) > profiling.MaxRecordingFrameBytes {
+						return errors.New("invalid frame")
+					}
+					if !req.Commit {
+						data.Write(*req.Data)
+						return nil
+					}
+					recordingCommits++
+					close(recordingSent)
+					if tc.name == "lost ack" {
+						<-release
+					}
+					if err := json.Unmarshal(*req.Data, &commit); err != nil {
+						return err
+					}
+					return waitForPeer(summarySent)
+				}
+			})
+			if err := server.Start(); err != nil {
+				t.Fatal(err)
+			}
+			collector := &recordingCollector{clock: &CaptureClock{}, failure: tc.name}
+			meta := &ProfilerMeta{
+				ToolName: "profiler", Impl: OnCPUWithRecording(collector, 100, collector.clock),
+				AggregationMode: pipeline.AggregationModeOneShot, AggregationConfig: testAggregationConfig(),
+			}
+			if tc.name == "setup" {
+				meta.AggregationConfig.ProfileType = "missing"
+			}
+			timeout := 5 * time.Second
+			if tc.name == "lost ack" {
+				timeout = 300 * time.Millisecond
+			}
+			const id = "8c82875e-d75a-487f-959b-29dbcb40400c"
+			err = run(t.Context(), RunConfig{ID: id, OutputFormat: output.FormatRemoteStore, OutputDestination: path}, meta, timeout)
+			close(release)
+			if closeErr := server.Close(); closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if (tc.wantError == "") != (err == nil) || (err != nil && !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("run = %v, want %q", err, tc.wantError)
+			}
+			if tc.name == "lost ack" && (!errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, toolstream.ErrCommitUnconfirmed)) {
+				t.Fatalf("lost acknowledgement: %v", err)
+			}
+			if (summaryCommits == 1) != tc.summary || (recordingCommits == 1) != tc.recording {
+				t.Fatalf("summary commits=%d, recording commits=%d", summaryCommits, recordingCommits)
+			}
+			wantHits, wantWeight, wantLost := 2, int64(30_000_000), uint64(7)
+			switch tc.name {
+			case "empty":
+				wantHits, wantWeight, wantLost = 0, 0, 0
+			case "loss only":
+				wantHits, wantWeight = 0, 0
+			case "aggregation":
+				wantHits = 3
+			}
+			if tc.summary && (weight != wantWeight || dropped != wantLost) {
+				t.Fatalf("summary weight=%d, dropped=%d", weight, dropped)
+			}
+			if !tc.recording {
+				return
+			}
+			if commit.TotalBytes != int64(data.Len()) || commit.SHA256 != fmt.Sprintf("%x", sha256.Sum256(data.Bytes())) {
+				t.Fatalf("bad commit: %+v", commit)
+			}
+			r, err := perfetto.DecodeOnCPU(data.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.TaskID != id || r.FrequencyHz != 100 || len(r.Hits) != wantHits || r.DroppedSamples != wantLost {
+				t.Fatalf("recording task=%s frequency=%d hits=%d dropped=%d", r.TaskID, r.FrequencyHz, len(r.Hits), r.DroppedSamples)
+			}
+			if wantHits != 0 && (r.Hits[0].TID != 42 || r.Hits[wantHits-1].KernelFrames[0].Name != "tail") {
+				t.Fatal("incorrect ordinary or final hit")
+			}
+		})
+	}
+}
+
+func TestDualUnavailableDestination(t *testing.T) {
+	c := &recordingCollector{clock: &CaptureClock{}}
+	meta := &ProfilerMeta{
+		ToolName: "profiler", Impl: OnCPUWithRecording(c, 100, c.clock), AggregationConfig: testAggregationConfig(),
+	}
+	err := Run(t.Context(), RunConfig{
+		ID: uuid.NewString(), OutputFormat: output.FormatRemoteStore, OutputDestination: filepath.Join(t.TempDir(), "absent"),
+	}, meta)
+	if err == nil || !strings.Contains(err.Error(), "summary failed, recording failed") || c.clock.start != 0 {
+		t.Fatalf("start=%d, error=%v", c.clock.start, err)
+	}
+}
+
+type countingFormatter struct {
+	output.Formatter
+	weight  int64
+	dropped uint64
+}
+
+func (f *countingFormatter) Add(_ context.Context, w *types.AggregationWindow) error {
+	f.dropped += w.DroppedSamples[types.DropReasonCollection]
+	for _, s := range w.Aggregated.Samples {
+		f.weight += s.Value
+	}
+	return nil
+}
+
+func TestDualQueueBounds(t *testing.T) {
+	// Hold both consumers before their first receive. Only one queue
+	// has space for the last loss report.
+	for _, blocked := range []string{"summary", "recording"} {
+		t.Run(blocked, func(t *testing.T) {
+			summaryCapacity, recordingCapacity := dualQueueCapacity, dualQueueCapacity+1
+			if blocked == "recording" {
+				summaryCapacity, recordingCapacity = recordingCapacity, summaryCapacity
+			}
+			sink := &countingFormatter{}
+			pipe, err := pipeline.NewBufferedOnCPUPipeline(&pipeline.PipelineConfig{
+				AggregationConfig: testAggregationConfig(), AggregationMode: pipeline.AggregationModeOneShot, Formatter: sink,
+			}, summaryCapacity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := &dualOutput{
+				task: &recordingTask{frequencyHz: 100}, pipe: pipe,
+				batches: make(chan *pipeline.OnCPUBatch, recordingCapacity),
+			}
+			d.summary.init(t.Context())
+			d.recording.init(t.Context())
+			defer d.summary.cancel(nil)
+			defer d.recording.cancel(nil)
+			var sent []*pipeline.OnCPUBatch
+			for i := range dualQueueCapacity {
+				batch := &pipeline.OnCPUBatch{FrequencyHz: 100, Hits: []pipeline.OnCPUHit{{Count: int64(i + 1), Comm: "worker"}}}
+				if err := d.enqueue(t.Context(), batch); err != nil {
+					t.Fatal(err)
+				}
+				sent = append(sent, batch)
+			}
+			if d.summary.ctx.Err() != nil || d.recording.ctx.Err() != nil {
+				t.Fatal("queue rejected its final available slot")
+			}
+			loss := &pipeline.OnCPUBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: 7}}
+			if err := d.enqueue(t.Context(), loss); err != nil {
+				t.Fatal(err)
+			}
+			d.pipe.Close()
+			close(d.batches)
+			err = d.pipe.Run(d.summary.ctx)
+			if blocked == "summary" {
+				if err == nil || d.recording.ctx.Err() != nil || !strings.Contains(context.Cause(d.summary.ctx).Error(), "summary queue full") {
+					t.Fatalf("summary=%v recording=%v", err, d.recording.ctx.Err())
+				}
+				for _, batch := range append(sent, loss) {
+					if <-d.batches != batch {
+						t.Fatal("recording lost or reordered a shared batch")
+					}
+				}
+				return
+			}
+			wantWeight := int64(dualQueueCapacity*(dualQueueCapacity+1)/2) * 10_000_000
+			if err != nil || sink.weight != wantWeight || sink.dropped != 7 || d.recording.ctx.Err() == nil ||
+				!strings.Contains(context.Cause(d.recording.ctx).Error(), "recording queue full") {
+				t.Fatalf("summary=%v weight=%d dropped=%d recording=%v", err, sink.weight, sink.dropped, d.recording.ctx.Err())
+			}
+		})
+	}
+}
+
+type onCPUBurst struct {
+	batches []*pipeline.OnCPUBatch
+}
+
+func (*onCPUBurst) Start(context.Context) error                                      { return nil }
+func (*onCPUBurst) Stop() error                                                      { return nil }
+func (*onCPUBurst) Finalize(context.Context, func(*pipeline.OnCPUBatch) error) error { return nil }
+
+func (c *onCPUBurst) ReadDataLoop(_ context.Context, enqueue func(*pipeline.OnCPUBatch) error) error {
+	for _, batch := range c.batches {
+		if err := enqueue(batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Compare identical resolved hits through real Toolstream connections. Include
+// the receiver and both acknowledgements, excluding sampling and storage.
+func BenchmarkDualOutput(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "s")
+	server, err := toolstream.NewServer(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	toolstream.Register(server, profiling.StoreServiceName, func(context.Context, *toolstream.Request[types.AggregationWindow]) error {
+		return nil
+	})
+	toolstream.RegisterBytes(server, profiling.RecordingServiceName, func() toolstream.ByteHandler {
+		return func(context.Context, *toolstream.Request[[]byte]) error { return nil }
+	})
+	if err := server.Start(); err != nil {
+		b.Fatal(err)
+	}
+	defer server.Close()
+	defer log.SetLevel(log.GetLevel().String())
+	log.SetLevel("error")
+	cfg := RunConfig{OutputFormat: output.FormatRemoteStore, OutputDestination: path}
+	for _, tc := range []struct{ cpus, hz, stacks int }{{64, 99, 1}, {512, 99, 1}, {256, 199, 512}} {
+		burst := &onCPUBurst{}
+		n := (tc.cpus*tc.hz + 5) / 10
+		for i := range n {
+			if i%pipeline.MaxBatchSamples == 0 {
+				burst.batches = append(burst.batches, &pipeline.OnCPUBatch{FrequencyHz: tc.hz})
+			}
+			batch := burst.batches[len(burst.batches)-1]
+			batch.Hits = append(batch.Hits, pipeline.OnCPUHit{
+				CPU: uint32(i % tc.cpus), PID: 17, TID: uint32(17 + i%2), Comm: "bench",
+				KernelObservedNS: uint64(i + 1), Count: 1,
+				UserFrames: []types.ProfileFrame{{Name: "main"}, {Name: fmt.Sprintf("work%d", i%tc.stacks)}},
+			})
+		}
+		for _, mode := range []string{"summary", "dual"} {
+			b.Run(fmt.Sprintf("%dcpu-%dHz-%dstacks/%s", tc.cpus, tc.hz, tc.stacks, mode), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					// Each iteration opens a new task. The previous connection
+					// may still own its session after the reply reaches us.
+					cfg.ID = uuid.NewString()
+					meta := &ProfilerMeta{
+						ToolName: "profiler", AggregationMode: pipeline.AggregationModeOneShot, AggregationConfig: testAggregationConfig(),
+					}
+					if mode == "summary" {
+						meta.Impl = OnCPU(burst)
+					} else {
+						meta.Impl = OnCPUWithRecording(burst, tc.hz, &CaptureClock{end: uint64(n + 1)})
+					}
+					if err := Run(b.Context(), cfg, meta); err != nil {
+						b.Fatal(err)
+					}
+				}
+				b.ReportMetric(float64(n), "hits/op")
+				b.ReportMetric(float64(len(burst.batches)), "batches/op")
+			})
+		}
 	}
 }

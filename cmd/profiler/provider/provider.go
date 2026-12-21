@@ -46,6 +46,9 @@ func New(implementation profiling.Implementation, config *Config) (*profile.Prof
 		cpu := &cpuNativeProfiler{config: cfg}
 		if cfg.Mode == profiling.ModeOffCPU {
 			meta.Impl = profile.Samples(&offCPUProfiler{cpu})
+		} else if cfg.WithRecording {
+			cpu.clock = &profile.CaptureClock{}
+			meta.Impl = profile.OnCPUWithRecording(&onCPUProfiler{cpu}, cfg.Freq, cpu.clock)
 		} else {
 			meta.Impl = profile.OnCPU(&onCPUProfiler{cpu})
 		}

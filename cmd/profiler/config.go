@@ -94,6 +94,7 @@ func loadConfig(cliCtx *cli.Context) (*commandConfig, error) {
 			AggregationInterval:  interval,
 			CPUIDs:               cpuIDs,
 			RequireHardwarePMU:   cliCtx.Bool("with-hardware-pmu"),
+			WithRecording:        cliCtx.Bool("with-recording"),
 
 			Type:                      typ,
 			ContainerID:               cliCtx.String("container-id"),

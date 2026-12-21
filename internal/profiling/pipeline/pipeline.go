@@ -58,10 +58,10 @@ type Pipeline[B Batch] struct {
 
 // NewPipeline requires configuration validated by the runner before collection.
 func NewPipeline(config *PipelineConfig) *Pipeline[*SampleBatch] {
-	return newPipeline(config, aggregateSamples)
+	return newPipeline(config, aggregateSamples, pipelineQueueCapacity)
 }
 
-func newPipeline[B Batch](config *PipelineConfig, aggregate func(context.Context, *aggregation.Aggregator, B) error) *Pipeline[B] {
+func newPipeline[B Batch](config *PipelineConfig, aggregate func(context.Context, *aggregation.Aggregator, B) error, capacity int) *Pipeline[B] {
 	interval := config.AggregationInterval
 	if interval == 0 {
 		interval = defaultAggregationInterval
@@ -75,7 +75,7 @@ func newPipeline[B Batch](config *PipelineConfig, aggregate func(context.Context
 		tracerID:            randomid.NewIfEmpty(config.TracerID),
 		containerID:         config.ContainerID,
 		profileType:         config.ProfileType,
-		queue:               make(chan queuedBatch[B], pipelineQueueCapacity),
+		queue:               make(chan queuedBatch[B], capacity),
 		aggregator:          aggregation.New(),
 	}
 
@@ -105,6 +105,23 @@ func (p *Pipeline[B]) Enqueue(ctx context.Context, batch B) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// TryEnqueueValidated offers a read-only batch without waiting. The caller
+// validates before fan-out and must abandon this output on rejection.
+func (p *Pipeline[B]) TryEnqueueValidated(batch B) bool {
+	select {
+	case p.queue <- queuedBatch[B]{batch: batch, enqueuedAt: time.Now()}:
+		return true
+	default:
+		return false
+	}
+}
+
+// Discard releases queued references after Run has failed.
+func (p *Pipeline[B]) Discard() {
+	for range p.queue {
 	}
 }
 

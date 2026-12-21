@@ -62,7 +62,10 @@ func (b *OnCPUBatch) counts() (int, uint64) {
 	return len(b.Hits), b.DroppedSamples[types.DropReasonCollection]
 }
 
-func (b *OnCPUBatch) validate() error {
+func (b *OnCPUBatch) validate() error { return b.Validate() }
+
+// Validate checks the common input before sharing one immutable batch.
+func (b *OnCPUBatch) Validate() error {
 	if b == nil {
 		return fmt.Errorf("profiling OnCPU batch is required")
 	}
@@ -74,10 +77,17 @@ func (b *OnCPUBatch) validate() error {
 }
 
 func NewOnCPUPipeline(config *PipelineConfig) (*Pipeline[*OnCPUBatch], error) {
+	return NewBufferedOnCPUPipeline(config, pipelineQueueCapacity)
+}
+
+func NewBufferedOnCPUPipeline(config *PipelineConfig, capacity int) (*Pipeline[*OnCPUBatch], error) {
+	if capacity < 1 {
+		return nil, fmt.Errorf("invalid OnCPU pipeline capacity %d", capacity)
+	}
 	if config.ProfileType != profiling.ProfileTypeCpuSample {
 		return nil, fmt.Errorf("native OnCPU hits require the CPU sample profile type")
 	}
-	return newPipeline(config, aggregateOnCPU), nil
+	return newPipeline(config, aggregateOnCPU, capacity), nil
 }
 
 func aggregateOnCPU(ctx context.Context, aggregator *aggregation.Aggregator, batch *OnCPUBatch) error {

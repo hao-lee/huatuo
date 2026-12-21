@@ -20,6 +20,7 @@ import (
 	"fmt"
 
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
+	"github.com/ccfos/huatuo/internal/profiling/profile"
 
 	"github.com/ccfos/huatuo/internal/bpf"
 	"github.com/ccfos/huatuo/internal/cgroups/subsystem"
@@ -37,6 +38,7 @@ type cpuNativeProfiler struct {
 	ringCtx            *ringBufferContext
 	dbg                *bpf.BpfDbg
 	offCPUStatsEnabled bool
+	clock              *profile.CaptureClock
 }
 
 type onCPUProfiler struct{ *cpuNativeProfiler }
@@ -54,6 +56,9 @@ func (p *cpuNativeProfiler) detach(ctx context.Context) error {
 func (p *onCPUProfiler) Finalize(ctx context.Context, enqueue func(*pipeline.OnCPUBatch) error) error {
 	if err := p.detach(ctx); err != nil {
 		return err
+	}
+	if p.clock != nil {
+		p.clock.End()
 	}
 	return p.ringCtx.drainFinalRingBuffers(ctx, onCPUEvents(p.config.Freq, finalDelivery(ctx, enqueue)))
 }
@@ -164,6 +169,9 @@ func (p *cpuNativeProfiler) Start(ctx context.Context) error {
 	if offCPU {
 		attachErr = b.AttachWithOptions(nativeOffCPUAttachOptions())
 	} else {
+		if p.clock != nil {
+			p.clock.Begin()
+		}
 		attachErr = attachNativeOnCPU(b.AttachWithOptions, cfg)
 	}
 
@@ -195,6 +203,9 @@ func attachNativeOnCPU(
 	)
 	hardwareErr := attach(hardware)
 	if hardwareErr == nil {
+		if cfg.WithRecording {
+			log.Debug("native OnCPU recording using hardware PMU")
+		}
 		return nil
 	}
 
