@@ -513,6 +513,9 @@ components:
           $ref: '#/components/schemas/ProfilingLanguage'
         mode:
           $ref: '#/components/schemas/ProfilingMode'
+        with_recording:
+          type: boolean
+          description: Request a separate native OnCPU recording alongside the summary. Omit for summary only.
         host_cpu_list:
           type: string
           maxLength: 65536

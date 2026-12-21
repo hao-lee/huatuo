@@ -135,3 +135,18 @@ func TestRuntimeExecutionTimeoutStopsThenFailsJob(t *testing.T) {
 		t.Fatalf("StopOperation() calls = %d, want 1", stopCalls.Load())
 	}
 }
+
+func TestRecordingOperationRequest(t *testing.T) {
+	pending := testJob("6922bb72-e357-46f1-969a-40316f2bc4b1", StatusPending, time.Now())
+	for _, dual := range []bool{false, true} {
+		pending.Spec.Profiling.WithRecording = dual
+		req, err := buildStartOperationRequest(pending)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec, err := req.Spec.AsProfilingOperationSpec()
+		if err != nil || (spec.WithRecording != nil) != dual || (dual && !*spec.WithRecording) {
+			t.Fatalf("dual=%t, spec=%+v, err=%v", dual, spec, err)
+		}
+	}
+}

@@ -82,6 +82,9 @@ func buildProfilerCommand(request *StartRequest, config *Config) executil.Spec {
 	}
 	switch request.Spec.Type {
 	case profilingdomain.TypeCPU:
+		if request.Spec.WithRecording {
+			args = append(args, "--with-recording")
+		}
 		if request.Spec.Mode == profilingdomain.ModeOffCPU {
 			args = append(args, "--cpu-mode", string(request.Spec.Mode))
 		}
