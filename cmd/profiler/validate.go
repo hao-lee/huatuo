@@ -301,8 +301,12 @@ func validateProfilerFlagCompatibility(ctx *cli.Context, lang profiling.Language
 		if ctx.IsSet("aggr-interval") {
 			return fmt.Errorf("--result-kind=recording does not use --aggr-interval")
 		}
-		if !nativeCPU || offCPU || ctx.String("output-format") != string(output.FormatRemoteStore) {
-			return fmt.Errorf("--result-kind=recording requires native on-CPU profiling with --output-format=remote-store")
+		mode := profiling.Mode(selectedMode(ctx, typ))
+		if !profiling.SupportsRecording(implementation, typ, mode) {
+			return fmt.Errorf("--result-kind=recording requires native on-CPU profiling")
+		}
+		if ctx.String("output-format") != string(output.FormatRemoteStore) {
+			return fmt.Errorf("--result-kind=recording requires --output-format=remote-store")
 		}
 		id, err := uuid.Parse(ctx.String("task-id"))
 		if err != nil || id.String() != ctx.String("task-id") {
