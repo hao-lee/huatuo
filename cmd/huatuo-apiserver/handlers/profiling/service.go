@@ -96,6 +96,7 @@ type RawProfilePage struct {
 type Service struct {
 	jobs             *job.Manager
 	profileStore     *profilingstore.Store
+	recordings       *recordingReader
 	dashboardBaseURL string
 }
 
@@ -103,17 +104,22 @@ type Service struct {
 func NewService(
 	jobs *job.Manager,
 	profileStore *profilingstore.Store,
+	recordings *profilingstore.RecordingStore,
 	config Config,
 ) (*Service, error) {
 	if jobs == nil {
 		return nil, errors.New("create profiling service: job manager is required")
 	}
 
-	return &Service{
+	service := &Service{
 		jobs:             jobs,
 		profileStore:     profileStore,
 		dashboardBaseURL: config.DashboardBaseURL,
-	}, nil
+	}
+	if recordings != nil {
+		service.recordings = newRecordingReader(recordings)
+	}
+	return service, nil
 }
 
 // Create validates and persists one independent Profiling Job.
@@ -124,6 +130,10 @@ func (s *Service) Create(
 ) (*job.Job, error) {
 	if err := validateCreateInput(input); err != nil {
 		return nil, fmt.Errorf("%w: %w", job.ErrInvalidQuery, err)
+	}
+	// A recording has no usable summary fallback when reads are disabled.
+	if input.Spec.ResultKind == profilingdomain.ResultRecording && s.recordings == nil {
+		return nil, ErrResultStoreUnavailable
 	}
 	return s.jobs.Create(ctx, &job.CreateRequest{
 		UserID:      principal.ID,
@@ -201,6 +211,9 @@ func (s *Service) RawProfiles(
 	currentJob, err := s.Get(ctx, principal, requestID)
 	if err != nil {
 		return nil, err
+	}
+	if spec := currentJob.Spec.Profiling; spec != nil && spec.ResultKind == profilingdomain.ResultRecording {
+		return nil, ErrResultNotFound
 	}
 	switch currentJob.Status {
 	case job.StatusPending, job.StatusRunning, job.StatusStopping:
@@ -283,9 +296,13 @@ func (s *Service) ResultURL(
 	if s.dashboardBaseURL == "" || resultJob == nil || resultJob.EndedAt.IsZero() {
 		return nil, nil
 	}
-	if resultJob.Status != job.StatusTerminal || resultJob.Terminal == nil ||
-		(resultJob.Terminal.Outcome != job.OutcomeCompleted &&
-			resultJob.Terminal.Outcome != job.OutcomeUnknown) {
+	if resultJob.Status != job.StatusTerminal || resultJob.Terminal == nil {
+		return nil, nil
+	}
+	if spec := resultJob.Spec.Profiling; spec != nil && spec.ResultKind == profilingdomain.ResultRecording {
+		return s.recordingURL(ctx, resultJob), nil
+	}
+	if resultJob.Terminal.Outcome != job.OutcomeCompleted && resultJob.Terminal.Outcome != job.OutcomeUnknown {
 		return nil, nil
 	}
 	if s.profileStore == nil {
