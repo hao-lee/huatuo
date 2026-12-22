@@ -28,10 +28,10 @@ type Sample struct {
 	Value        int64
 }
 
-// OnCPUSample preserves the window's label order and frame boundaries.
-// Time and TID identify individual hits but do not split a stack.
-func OnCPUSample(hit *oncpu.Hit, weightNS int64) Sample {
-	return Sample{
+// AddOnCPUHit groups by the original window labels, excluding time and TID.
+// Consume the sample here so the temporary label slice stays on the stack.
+func AddOnCPUHit(agg *Aggregator, hit *oncpu.Hit, weightNS int64) error {
+	return agg.Add(&Sample{
 		UserFrames:   hit.UserFrames,
 		KernelFrames: hit.KernelFrames,
 		Value:        weightNS,
@@ -40,5 +40,5 @@ func OnCPUSample(hit *oncpu.Hit, weightNS int64) Sample {
 			types.ProfileCPULabel(hit.CPU),
 			types.ProfilePIDLabel(hit.PID),
 		},
-	}
+	})
 }

@@ -3129,9 +3129,16 @@ func TestSelectOnCPUStackIdentity(t *testing.T) {
 	if len(a.Samples) != 2 {
 		t.Fatalf("merged unavailable stack with named frame: %+v", a)
 	}
+	wantLabels := []types.ProfileLabel{
+		types.ProfileStringLabel(types.ProfileLabelComm, "decode"),
+		types.ProfileCPULabel(0), types.ProfilePIDLabel(10),
+	}
 	var empty, resolved int
 	for i := range a.Samples {
 		s := &a.Samples[i]
+		if got := window.Labels(a, s); !slices.Equal(got, wantLabels) {
+			t.Fatalf("labels=%v, want %v", got, wantLabels)
+		}
 		frames, split := window.AppendFrames(nil, a, s)
 		if s.Value != 40_000_000 || split != len(frames) {
 			t.Fatalf("bad weight or frame type: %+v", s)

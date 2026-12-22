@@ -89,8 +89,7 @@ func aggregateOnCPU(ctx context.Context, aggregator *aggregation.Aggregator, bat
 		if err != nil {
 			return fmt.Errorf("scale OnCPU hit %d: %w", i, err)
 		}
-		sample := aggregation.OnCPUSample(hit, weight)
-		if err := aggregator.Add(&sample); err != nil {
+		if err := aggregation.AddOnCPUHit(aggregator, hit, weight); err != nil {
 			return fmt.Errorf("aggregate OnCPU hit %d: %w", i, err)
 		}
 	}

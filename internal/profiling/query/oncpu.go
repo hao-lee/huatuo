@@ -171,8 +171,7 @@ func aggregateOnCPUSelection(
 		if err != nil {
 			return nil, err
 		}
-		sample := aggregation.OnCPUSample(&hit.Hit, hit.WeightNS)
-		if err := agg.Add(&sample); err != nil {
+		if err := aggregation.AddOnCPUHit(agg, &hit.Hit, hit.WeightNS); err != nil {
 			return nil, err
 		}
 	}
