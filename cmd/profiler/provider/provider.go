@@ -43,23 +43,31 @@ func New(implementation profiling.Implementation, config *Config) (*profile.Prof
 	switch {
 	case implementation == profiling.ImplementationNative && cfg.Type == profiling.TypeCPU:
 		meta.Description = "Native CPU profiler using eBPF"
-		meta.Impl = &cpuNativeProfiler{config: cfg}
+		cpu := &cpuNativeProfiler{config: cfg}
+		if cfg.Mode == profiling.ModeOffCPU {
+			meta.Impl = profile.Samples(&offCPUProfiler{cpu})
+		} else if cfg.ResultKind == profiling.ResultRecording {
+			cpu.clock = &profile.CaptureClock{}
+			meta.Impl = profile.OnCPURecording(&onCPUProfiler{cpu}, cfg.Freq, cpu.clock)
+		} else {
+			meta.Impl = profile.OnCPU(&onCPUProfiler{cpu})
+		}
 	case implementation == profiling.ImplementationNative && cfg.Type == profiling.TypeMemory:
 		if _, err := resolveMemMode(cfg.Mode); err != nil {
 			return nil, err
 		}
 
 		meta.Description = "Native memory profiler using eBPF"
-		meta.Impl = &memNativeProfiler{config: cfg}
+		meta.Impl = profile.Samples(&memNativeProfiler{config: cfg})
 	case implementation == profiling.ImplementationJava && cfg.Type == profiling.TypeCPU:
 		meta.Description = "Java CPU profiler using async-profiler"
-		meta.Impl = &javaProfiler{config: cfg}
+		meta.Impl = profile.Samples(&javaProfiler{config: cfg})
 	case implementation == profiling.ImplementationJava && cfg.Type == profiling.TypeMemory:
 		meta.Description = "Java memory profiler using async-profiler"
-		meta.Impl = &javaProfiler{config: cfg}
+		meta.Impl = profile.Samples(&javaProfiler{config: cfg})
 	case implementation == profiling.ImplementationPython && cfg.Type == profiling.TypeCPU:
 		meta.Description = "Python CPU profiler using py-spy"
-		meta.Impl = &pythonCPUProfiler{config: cfg}
+		meta.Impl = profile.Samples(&pythonCPUProfiler{config: cfg})
 		meta.AggregationMode = pipeline.AggregationModeOneShot
 	default:
 		return nil, fmt.Errorf("no profiler for implementation=%q type=%q", implementation, cfg.Type)

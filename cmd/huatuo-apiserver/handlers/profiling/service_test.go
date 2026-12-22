@@ -27,10 +27,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ccfos/huatuo/internal/httpserver/auth"
 	"github.com/ccfos/huatuo/internal/job"
+	"github.com/ccfos/huatuo/internal/profiling/perfetto"
 	"github.com/ccfos/huatuo/internal/storage/driver"
 	_ "github.com/ccfos/huatuo/internal/storage/elasticsearch"
 	"github.com/ccfos/huatuo/pkg/observation"
@@ -110,7 +112,7 @@ func TestValidateCreateInput(t *testing.T) {
 }
 
 func TestCreateRejectsInvalidDurationAtServiceBoundary(t *testing.T) {
-	service, err := NewService(&job.Manager{}, nil, Config{})
+	service, err := NewService(&job.Manager{}, nil, nil, Config{})
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -130,9 +132,22 @@ func TestCreateRejectsInvalidDurationAtServiceBoundary(t *testing.T) {
 	}
 }
 
+func TestPublishedResultsMissingMarker(t *testing.T) {
+	for _, status := range []job.Status{job.StatusPending, job.StatusRunning, job.StatusStopping, job.StatusTerminal} {
+		want := ErrResultNotReady
+		if status == job.StatusTerminal {
+			want = ErrResultNotFound
+		}
+		if err := missingPublication(&job.Job{ID: "job-1", Status: status}); !errors.Is(err, want) {
+			t.Errorf("%s: missing publication = %v, want %v", status, err, want)
+		}
+	}
+}
+
 func TestResultURLRequiresPublishedCompleteResult(t *testing.T) {
 	service, err := NewService(
 		&job.Manager{},
+		nil,
 		nil,
 		Config{DashboardBaseURL: "https://grafana.example/d"},
 	)
@@ -304,7 +319,7 @@ func TestNormalizePage(t *testing.T) {
 }
 
 func TestNewServiceRequiresJobManager(t *testing.T) {
-	_, err := NewService(nil, nil, Config{})
+	_, err := NewService(nil, nil, nil, Config{})
 	if err == nil || !strings.Contains(err.Error(), "job manager is required") {
 		t.Fatalf("NewService() error = %v", err)
 	}
@@ -422,7 +437,7 @@ func TestResultURLHidesStorageFailures(t *testing.T) {
 						t.Error(err)
 					}
 				})
-				service, err := NewService(&job.Manager{}, store, Config{DashboardBaseURL: "https://profiles.example/d"})
+				service, err := NewService(&job.Manager{}, store, nil, Config{DashboardBaseURL: "https://profiles.example/d"})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -443,4 +458,309 @@ func TestResultURLHidesStorageFailures(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestRecordingURL(t *testing.T) {
+	task := &job.Job{
+		ID: "task", CreatedAt: time.Unix(100, 0), EndedAt: time.Unix(103, 0),
+		Status: job.StatusTerminal, Terminal: &job.TerminalResult{},
+		Spec: job.Spec{Profiling: &profilingdomain.Spec{ResultKind: profilingdomain.ResultRecording}},
+	}
+	var published bool
+	var readErr error
+	var checks int
+	source := recordingReadFunc(func(_ context.Context, id string) ([]byte, error) {
+		checks++
+		if id != task.ID {
+			t.Fatalf("unexpected task %q", id)
+		}
+		if !published {
+			return nil, readErr
+		}
+		return []byte("marker"), readErr
+	})
+	s := &Service{dashboardBaseURL: "https://grafana.example/team/d", recordings: newRecordingReader(source)}
+	for _, outcome := range []job.Outcome{job.OutcomeCompleted, job.OutcomeFailed, job.OutcomeStopped, job.OutcomeUnknown} {
+		task.Terminal.Outcome = outcome
+		for _, published = range []bool{false, true} {
+			got, err := s.ResultURL(t.Context(), task)
+			if err != nil || (got != nil) != published || (got != nil && *got != "https://grafana.example/team/d/huatuo-oncpu-recording?from=99000&to=104000&var-task_id=task") {
+				t.Fatalf("outcome=%s published=%v, URL=%v, err=%v", outcome, published, got, err)
+			}
+		}
+	}
+	readErr = context.DeadlineExceeded
+	if got, err := s.ResultURL(t.Context(), task); err != nil || got != nil {
+		t.Fatalf("publication unavailable: %v, %v", got, err)
+	}
+	task.EndedAt = time.Time{}
+	if got, err := s.ResultURL(t.Context(), task); err != nil || got != nil || checks != 9 {
+		t.Fatalf("unfinished task: %v, %v, checks=%d", got, err, checks)
+	}
+}
+
+// Hold reads and calculations independently so overlaps do not depend on timing.
+type recordingReadFunc func(context.Context, string) ([]byte, error)
+
+func (f recordingReadFunc) OnCPUPublished(ctx context.Context, taskID string) (bool, error) {
+	data, err := f(ctx, taskID)
+	return data != nil, err
+}
+
+func (f recordingReadFunc) ReadOnCPULimited(ctx context.Context, taskID string, maxBytes int64) ([]byte, error) {
+	if maxBytes != profilingdomain.MaxRecordingBytes {
+		return nil, fmt.Errorf("unexpected read limit %d", maxBytes)
+	}
+	return f(ctx, taskID)
+}
+
+func emptyRecording(id string) ([]byte, error) {
+	meta := perfetto.Metadata{TaskID: id, HostID: "node", BootID: "boot", EndNS: 10}
+	return meta.MarshalFooter(100, 0, 0)
+}
+
+func TestRecordingSharesLoadUntilLastSelection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := make(chan struct{})
+		var reads int
+		reader := newRecordingReader(recordingReadFunc(func(ctx context.Context, id string) ([]byte, error) {
+			reads++
+			select {
+			case <-start:
+				return emptyRecording(id)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}))
+		first, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 3)
+		entered := make(chan *perfetto.Recording, 3)
+		finish := make(chan struct{})
+		hold := func(_ context.Context, rec *perfetto.Recording) error {
+			entered <- rec
+			<-finish
+			return nil
+		}
+		go func() { done <- reader.selectHits(first, "job", hold) }()
+		synctest.Wait()
+		go func() { done <- reader.selectHits(t.Context(), "job", hold) }()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("first caller got %v", err)
+		}
+		close(start)
+		rec := <-entered
+		// Join after decoding, while the first selection still uses the data.
+		go func() { done <- reader.selectHits(t.Context(), "job", hold) }()
+		if next := <-entered; next != rec || reads != 1 {
+			t.Fatalf("overlap decoded another recording, reads=%d", reads)
+		}
+		close(finish)
+		for range 2 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := reader.selectHits(t.Context(), "job", hold); err != nil {
+			t.Fatal(err)
+		}
+		if <-entered == rec || reads != 2 || len(reader.loads) != 0 {
+			t.Fatalf("unexpected reuse after both selections ended, reads=%d", reads)
+		}
+	})
+}
+
+func TestRecordingAbandonedLoadKeepsBudgetUntilStopped(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stopped := make(chan struct{})
+		exit := make(chan struct{})
+		reader := newRecordingReader(recordingReadFunc(func(ctx context.Context, id string) ([]byte, error) {
+			if id == "abandoned" {
+				<-ctx.Done()
+				close(stopped)
+				<-exit
+				return nil, ctx.Err()
+			}
+			return emptyRecording(id)
+		}))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 2)
+		consume := func(context.Context, *perfetto.Recording) error { return nil }
+		for range 2 {
+			go func() { done <- reader.selectHits(ctx, "abandoned", consume) }()
+		}
+		synctest.Wait()
+		cancel()
+		for range 2 {
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled selection got %v", err)
+			}
+		}
+		<-stopped
+		if !reader.reserve() {
+			t.Fatal("missing second slot for a download")
+		}
+		err := reader.selectHits(t.Context(), "other", consume)
+		if !errors.Is(err, ErrResultStoreUnavailable) {
+			t.Fatalf("abandoned read still running, got %v", err)
+		}
+		close(exit)
+		synctest.Wait()
+		if err := reader.selectHits(t.Context(), "other", consume); err != nil {
+			t.Fatal(err)
+		}
+		<-reader.loads
+		if len(reader.active) != 0 || len(reader.loads) != 0 {
+			t.Fatal("abandoned read retained after completion")
+		}
+	})
+}
+
+func TestRecordingSelectionLimits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader := newRecordingReader(recordingReadFunc(func(_ context.Context, id string) ([]byte, error) {
+			return emptyRecording(id)
+		}))
+		done := make(chan error, maxRecordingUsers)
+		finish := make(chan struct{})
+		var entered atomic.Int32
+		hold := func(context.Context, *perfetto.Recording) error {
+			entered.Add(1)
+			<-finish
+			return nil
+		}
+		for range maxRecordingUsers - 1 {
+			go func() { done <- reader.selectHits(t.Context(), "job", hold) }()
+		}
+		synctest.Wait()
+		waiter, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() { done <- reader.selectHits(waiter, "job", hold) }()
+		synctest.Wait()
+		if got := entered.Load(); got != maxRecordingReads {
+			t.Fatalf("running %d selections", got)
+		}
+		if err := reader.selectHits(t.Context(), "job", hold); !errors.Is(err, ErrResultStoreUnavailable) {
+			t.Fatalf("excess selection got %v", err)
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled waiter got %v", err)
+		}
+		close(finish)
+		for range maxRecordingUsers - 1 {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := entered.Load(); got != maxRecordingUsers-1 {
+			t.Fatalf("completed %d selections", got)
+		}
+	})
+}
+
+func TestRecordingFailureAndTimeoutAllowRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		reader := newRecordingReader(recordingReadFunc(func(ctx context.Context, id string) ([]byte, error) {
+			calls++
+			switch calls {
+			case 1:
+				<-ctx.Done()
+				return nil, ctx.Err()
+			case 2:
+				return nil, profilingstore.ErrRecordingNotPublished
+			default:
+				return emptyRecording(id)
+			}
+		}))
+		consume := func(context.Context, *perfetto.Recording) error { return nil }
+		for _, want := range []error{context.DeadlineExceeded, profilingstore.ErrRecordingNotPublished, nil} {
+			if err := reader.selectHits(t.Context(), "job", consume); !errors.Is(err, want) {
+				t.Fatalf("read %d got %v, want %v", calls, err, want)
+			}
+		}
+	})
+}
+
+func TestRecordingWaitSharesSlotAndCancels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var reads atomic.Int32
+		reader := newRecordingReader(recordingReadFunc(func(_ context.Context, id string) ([]byte, error) {
+			reads.Add(1)
+			return emptyRecording(id)
+		}))
+		// Keep both slots occupied until the two dashboards are waiting.
+		reader.reserve()
+		reader.reserve()
+		selectHits := func(context.Context, *perfetto.Recording) error { return nil }
+		first, cancelFirst := context.WithCancel(t.Context())
+		defer cancelFirst()
+		other, cancelOther := context.WithCancel(t.Context())
+		defer cancelOther()
+		done := make(chan error, 3)
+		go func() { done <- reader.selectHits(first, "shared", selectHits) }()
+		synctest.Wait()
+		go func() { done <- reader.selectHits(t.Context(), "shared", selectHits) }()
+		go func() { done <- reader.selectHits(other, "abandoned", selectHits) }()
+		synctest.Wait()
+		start := time.Now()
+		err := reader.selectHits(t.Context(), "overflow", selectHits)
+		if !errors.Is(err, ErrResultStoreUnavailable) || !time.Now().Equal(start) {
+			t.Fatalf("full queue got %v after %s", err, time.Since(start))
+		}
+		cancelFirst()
+		cancelOther()
+		for range 2 {
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled waiter got %v", err)
+			}
+		}
+		synctest.Wait()
+		if reader.waiting != 1 || reads.Load() != 0 {
+			t.Fatalf("waiting=%d reads=%d", reader.waiting, reads.Load())
+		}
+		<-reader.loads
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if reader.waiting != 0 || len(reader.loads) != 1 || reads.Load() != 1 {
+			t.Fatalf("waiting=%d slots=%d reads=%d", reader.waiting, len(reader.loads), reads.Load())
+		}
+		<-reader.loads
+	})
+}
+
+func TestRecordingWaitDeadlineIsShared(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader := newRecordingReader(recordingReadFunc(func(_ context.Context, id string) ([]byte, error) {
+			return emptyRecording(id)
+		}))
+		reader.reserve()
+		reader.reserve()
+		selectHits := func(context.Context, *perfetto.Recording) error { return nil }
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() { done <- reader.selectHits(t.Context(), "job", selectHits) }()
+		synctest.Wait()
+		time.Sleep(recordingWaitTimeout / 2)
+		second := reader.selectHits(t.Context(), "job", selectHits)
+		if first := <-done; !errors.Is(first, ErrResultStoreUnavailable) || !errors.Is(second, ErrResultStoreUnavailable) {
+			t.Fatalf("first=%v second=%v", first, second)
+		}
+		if elapsed := time.Since(start); elapsed != recordingWaitTimeout {
+			t.Fatalf("late join changed wait to %s", elapsed)
+		}
+		if reader.waiting != 0 || len(reader.active) != 0 || len(reader.loads) != maxRecordingReads {
+			t.Fatal("timed out job retained a wait or released another load's slot")
+		}
+		<-reader.loads
+		if err := reader.selectHits(t.Context(), "job", selectHits); err != nil {
+			t.Fatalf("retry after timeout: %v", err)
+		}
+		<-reader.loads
+	})
 }

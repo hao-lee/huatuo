@@ -45,6 +45,7 @@ type ServerOptions struct {
 	PromReg             *prometheus.Registry
 	JobManager          *job.Manager
 	ProfileStorage      *profilingstore.Store
+	RecordingStorage    *profilingstore.RecordingStore
 	TracingStorage      *tracingstore.Store
 	ProfileQueryService *profilequery.ProfileQueryService
 	ProfilingConfig     profiling.Config
@@ -69,7 +70,7 @@ func Start(opts *ServerOptions) (*httpserver.Server, error) {
 	profilingService, err := profiling.NewService(
 		opts.JobManager,
 		opts.ProfileStorage,
-
+		opts.RecordingStorage,
 		opts.ProfilingConfig,
 	)
 	if err != nil {

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -37,6 +38,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
 
+	"github.com/ccfos/huatuo/internal/profiling/perfetto"
 	"github.com/ccfos/huatuo/internal/profiling/window"
 	"github.com/ccfos/huatuo/internal/storage/driver"
 	"github.com/ccfos/huatuo/internal/timeutil"
@@ -3012,5 +3014,220 @@ func TestProfileQueryErrorContract(t *testing.T) {
 	err = normalizeQueryError(t.Context(), fmt.Errorf("private diagnostics: %w", context.DeadlineExceeded))
 	if !errors.Is(err, ErrQueryTimeout) || errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("backend deadline misclassified as caller deadline: %v", err)
+	}
+}
+
+func TestSelectOnCPUBoundaries(t *testing.T) {
+	const (
+		start  = 119_000_000
+		period = 1_000_000_000 / 99
+	)
+	r := &perfetto.Recording{
+		Metadata:    perfetto.Metadata{StartNS: start, EndNS: 160_000_000},
+		FrequencyHz: 99, DroppedSamples: 7,
+	}
+	// Arrival order must not determine which side of a boundary a hit is on.
+	for _, ts := range []uint64{160_000_000, 120_000_000, 119_999_999, 131_000_000, 140_000_000, 159_999_999, 139_999_999} {
+		r.Hits = append(r.Hits, perfetto.Hit{
+			KernelObservedNS: ts, PID: 42, Comm: "worker", Count: 1, WeightNS: period,
+			UserFrames: []types.ProfileFrame{{Name: "main"}},
+		})
+	}
+	for _, tc := range []struct{ from, to, hits int64 }{
+		{120_000_000, 140_000_000, 3},
+		{140_000_000, 160_000_000, 2},
+		{120_000_000, 160_000_000, 5},
+		{120_000_000, 161_000_000, 6},
+		{131_000_000, 131_000_001, 1},
+		{131_000_001, 139_999_999, 0},
+		{160_000_000, 160_000_001, 1},
+		{start, 161_000_000, 7},
+	} {
+		sel := OnCPUSelection{TimeBasis: "elapsed_ns", Start: tc.from - start, End: tc.to - start}
+		result, err := SelectOnCPU(t.Context(), r, sel)
+		if err != nil || result.Flamegraph == nil || result.Flamegraph.Total != tc.hits*period {
+			t.Fatalf("[%d,%d): got %v, %v, want weight %d", tc.from, tc.to, result, err, tc.hits*period)
+		}
+	}
+	if r.Hits[0].KernelObservedNS != r.EndNS || len(r.Hits) != 7 {
+		t.Fatal("query changed recording")
+	}
+}
+
+func TestSelectOnCPUAttribution(t *testing.T) {
+	const period = 10_000_000
+	base := perfetto.Hit{
+		KernelObservedNS: 20, Comm: "worker,main", PID: 42, TID: 101, CPU: 1,
+		UserFrames: []types.ProfileFrame{{Name: "main"}, {Name: "worker"}},
+		Count:      1, WeightNS: period,
+	}
+	interrupt := base
+	interrupt.CPU, interrupt.TID = 2, 102
+	interrupt.KernelFrames = []types.ProfileFrame{{Name: "irq"}}
+	interrupt.Count, interrupt.WeightNS = 2, 2*period
+	missing := base
+	missing.UserFrames = nil
+	missing.Comm = "renamed"
+	r := &perfetto.Recording{Metadata: perfetto.Metadata{StartNS: 10, EndNS: 30}, FrequencyHz: 100, Hits: []perfetto.Hit{base, interrupt, missing}}
+	sel := OnCPUSelection{TimeBasis: "elapsed_ns", Start: 10, End: 11}
+	result, err := SelectOnCPU(t.Context(), r, sel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := result.Flamegraph
+	if graph.Total != 4*period || len(graph.Levels) != 5 {
+		t.Fatalf("unexpected tree: %v", graph)
+	}
+	for level, want := range []map[string]int64{
+		{"total": 4 * period},
+		{`[comm="worker,main",pid=42]`: 3 * period, "[comm=renamed,pid=42]": period},
+		{"main": 3 * period, "[stack unavailable]": period},
+		{"worker": 3 * period},
+		{"irq_[k]": 2 * period},
+	} {
+		got := make(map[string]int64)
+		values := graph.Levels[level].Values
+		for i := 0; i < len(values); i += 4 {
+			got[graph.Names[values[i+3]]] += values[i+1]
+		}
+		if !maps.Equal(got, want) {
+			t.Fatalf("level %d: got %v, want %v", level, got, want)
+		}
+	}
+	sel.MaxNodes = 1
+	result, err = SelectOnCPU(t.Context(), r, sel)
+	if err != nil || result.Flamegraph.Total != 4*period || !slices.Contains(result.Flamegraph.Names, "other") {
+		t.Fatalf("trimmed graph: %v, %v", result, err)
+	}
+}
+
+func TestSelectOnCPUClock(t *testing.T) {
+	const (
+		wallMS = 1_735_732_800_000
+		wall   = wallMS * 1_000_000
+		start  = 116_998_226_919
+	)
+	a := perfetto.ClockSnapshot{MonotonicNS: start, RealtimeBeforeNS: wall - 10, RealtimeAfterNS: wall + 10}
+	b := perfetto.ClockSnapshot{MonotonicNS: start + 50_000_000, RealtimeBeforeNS: wall + 49_999_995, RealtimeAfterNS: wall + 50_000_005}
+	r := &perfetto.Recording{
+		Metadata:    perfetto.Metadata{StartNS: start, EndNS: b.MonotonicNS, Clocks: []perfetto.ClockSnapshot{a, b}},
+		FrequencyHz: 100, Hits: []perfetto.Hit{{KernelObservedNS: start + 20_000_000, Count: 1, WeightNS: 10_000_000}},
+	}
+	sel := OnCPUSelection{TimeBasis: "unix_ms", Start: wallMS + 19, End: wallMS + 21}
+	result, err := SelectOnCPU(t.Context(), r, sel)
+	if err != nil || result.Flamegraph.Total != 10_000_000 {
+		t.Fatalf("stable offset: %v, %v", result, err)
+	}
+	for _, bounds := range [][2]int64{{10, 20}, {20, 21}, {50, 51}} {
+		query := OnCPUSelection{TimeBasis: "unix_ms", Start: wallMS + bounds[0], End: wallMS + bounds[1]}
+		if got, err := SelectOnCPU(t.Context(), r, query); !errors.Is(err, ErrClockUncertain) || got != nil {
+			t.Fatalf("uncertain boundary %v: %v, %v", bounds, got, err)
+		}
+	}
+	// An exact intermediate reading resolves the same boundary without
+	// duplicating the hit. An incompatible one invalidates the alignment.
+	anchor := perfetto.ClockSnapshot{MonotonicNS: start + 10_000_000, RealtimeBeforeNS: wall + 10_000_000, RealtimeAfterNS: wall + 10_000_000}
+	r.Clocks = []perfetto.ClockSnapshot{a, anchor, b}
+	for _, tc := range []struct{ from, to, weight int64 }{
+		{10, 20, 0},
+		{20, 21, 10_000_000},
+	} {
+		q := OnCPUSelection{TimeBasis: "unix_ms", Start: wallMS + tc.from, End: wallMS + tc.to}
+		if got, err := SelectOnCPU(t.Context(), r, q); err != nil || got.Flamegraph.Total != tc.weight {
+			t.Fatalf("exact boundary %+v: %v, %v", tc, got, err)
+		}
+	}
+	anchor.RealtimeBeforeNS += 1000
+	anchor.RealtimeAfterNS += 1000
+	jump, backward := b, b
+	jump.RealtimeBeforeNS += 1_000_000
+	jump.RealtimeAfterNS += 1_000_000
+	backward.RealtimeAfterNS = backward.RealtimeBeforeNS - 1
+	for _, clocks := range [][]perfetto.ClockSnapshot{nil, {a}, {a, jump}, {a, backward}, {a, anchor, b}} {
+		r.Clocks = clocks
+		if got, err := SelectOnCPU(t.Context(), r, sel); !errors.Is(err, ErrClockUncertain) || got != nil {
+			t.Fatalf("unusable clocks %v: %v, %v", clocks, got, err)
+		}
+		elapsed := OnCPUSelection{TimeBasis: "elapsed_ns", Start: 20_000_000, End: 20_000_001}
+		if got, err := SelectOnCPU(t.Context(), r, elapsed); err != nil || got.Flamegraph.Total != 10_000_000 {
+			t.Fatalf("elapsed time depends on wall clock: %v, %v", got, err)
+		}
+	}
+}
+
+func TestSelectOnCPUInvalidRanges(t *testing.T) {
+	r := &perfetto.Recording{Metadata: perfetto.Metadata{StartNS: 40, EndNS: 60}, FrequencyHz: 100}
+	for _, q := range []OnCPUSelection{
+		{TimeBasis: "elapsed_ns", Start: -1, End: 2},
+		{TimeBasis: "elapsed_ns", Start: 2, End: 2},
+		{TimeBasis: "elapsed_ns", Start: 2, End: 1},
+		{TimeBasis: "elapsed_ns", End: 1, MaxNodes: -1},
+		{TimeBasis: "unix_ms", End: math.MaxInt64},
+		{TimeBasis: "unknown", End: 1},
+	} {
+		if got, err := SelectOnCPU(t.Context(), r, q); !errors.Is(err, ErrInvalidQuery) || got != nil {
+			t.Fatalf("invalid selection %+v: %v, %v", q, got, err)
+		}
+	}
+	q := OnCPUSelection{TimeBasis: "elapsed_ns", Start: 21, End: 22}
+	if got, err := SelectOnCPU(t.Context(), r, q); !errors.Is(err, ErrOutsideRecording) || got != nil {
+		t.Fatalf("outside capture: %v, %v", got, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	q.Start = 0
+	if got, err := SelectOnCPU(ctx, r, q); !errors.Is(err, context.Canceled) || got != nil {
+		t.Fatalf("canceled: %v, %v", got, err)
+	}
+	r.Hits = []perfetto.Hit{{KernelObservedNS: 41, PID: 1, WeightNS: math.MaxInt64}, {KernelObservedNS: 42, PID: 2, WeightNS: 1}}
+	if got, err := SelectOnCPU(t.Context(), r, q); err == nil || got != nil {
+		t.Fatalf("overflow across stacks: %v, %v", got, err)
+	}
+}
+
+func TestSelectOnCPUSeries(t *testing.T) {
+	const ms = uint64(time.Millisecond)
+	const wall = uint64(1735732800000)
+	snapshot := func(at uint64) perfetto.ClockSnapshot {
+		return perfetto.ClockSnapshot{MonotonicNS: at * ms, RealtimeBeforeNS: (wall + at) * ms, RealtimeAfterNS: (wall + at) * ms}
+	}
+	recording := &perfetto.Recording{Metadata: perfetto.Metadata{
+		TaskID: "test", StartNS: 0, EndNS: 50 * ms, Clocks: []perfetto.ClockSnapshot{snapshot(0), snapshot(50)},
+	}}
+	for _, at := range []uint64{30, 19, 10, 24, 9, 10} {
+		recording.Hits = append(recording.Hits, perfetto.Hit{KernelObservedNS: at * ms, WeightNS: int64(ms), Count: 1})
+	}
+	selection := OnCPUSelection{TimeBasis: "unix_ms", Start: int64(wall) + 10, End: int64(wall) + 30}
+	result, err := SelectOnCPUSeries(t.Context(), recording, selection, .01)
+	if err != nil {
+		t.Fatal(err)
+	}
+	points := result.Series[0].Points
+	if len(points) != 2 || points[0].Timestamp != selection.Start || points[0].Value != 3e6 ||
+		points[1].Timestamp != selection.Start+10 || points[1].Value != 1e6 {
+		t.Fatalf("unexpected buckets: %v", points)
+	}
+	graph, err := SelectOnCPU(t.Context(), recording, selection)
+	if err != nil || graph.Flamegraph.Total != 4_000_000 {
+		t.Fatalf("graph = %v, %v", graph, err)
+	}
+	for _, step := range []float64{0, -1, math.NaN(), math.Inf(1)} {
+		if _, err := SelectOnCPUSeries(t.Context(), recording, selection, step); !errors.Is(err, ErrInvalidQuery) {
+			t.Fatalf("step %v: %v", step, err)
+		}
+	}
+	selection.Start += 1
+	selection.End = selection.Start + 1
+	result, err = SelectOnCPUSeries(t.Context(), recording, selection, .001)
+	if err != nil || len(result.Series[0].Points) != 0 {
+		t.Fatalf("empty range = %v, %v", result, err)
+	}
+	selection.Start--
+	for i := range recording.Clocks {
+		recording.Clocks[i].RealtimeBeforeNS--
+		recording.Clocks[i].RealtimeAfterNS++
+	}
+	if _, err := SelectOnCPUSeries(t.Context(), recording, selection, .01); !errors.Is(err, ErrClockUncertain) {
+		t.Fatalf("ambiguous boundary: %v", err)
 	}
 }
