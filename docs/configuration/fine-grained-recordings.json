@@ -9,7 +9,13 @@
       "payload":     { "type": "binary" },
       "block_count": { "type": "integer" },
       "total_bytes": { "type": "long" },
-      "sha256":      { "type": "keyword" }
+      "sha256":      { "type": "keyword" },
+      "time_range": {
+        "properties": {
+          "start_unix_ns": { "type": "long" },
+          "end_unix_ns":   { "type": "long" }
+        }
+      }
     }
   }
 }

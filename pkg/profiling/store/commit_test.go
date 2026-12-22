@@ -252,7 +252,44 @@ func writeRecording(t *testing.T, s *RecordingStore, data []byte) error {
 			return err
 		}
 	}
-	return w.Commit(t.Context(), int64(len(data)), fmt.Sprintf("%x", sha256.Sum256(data)))
+	return w.Commit(t.Context(), profiling.RecordingCommit{TotalBytes: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data))})
+}
+
+func TestRecordingPublicationRange(t *testing.T) {
+	ctx := t.Context()
+	s, _ := testRecordings(t)
+	body := []byte("recording")
+	publish := func(bounds *profiling.RecordingTimeRange) error {
+		w, err := s.NewOnCPUWriter(recordingTask)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Append(ctx, body); err != nil {
+			t.Fatal(err)
+		}
+		return w.Commit(ctx, profiling.RecordingCommit{
+			TotalBytes: int64(len(body)), SHA256: fmt.Sprintf("%x", sha256.Sum256(body)), TimeRange: bounds,
+		})
+	}
+	if err := publish(&profiling.RecordingTimeRange{StartUnixNS: 10, EndUnixNS: 9}); err == nil {
+		t.Fatal("accepted inverted range")
+	}
+	if _, err := s.OnCPUTimeRange(ctx, recordingTask); !errors.Is(err, ErrRecordingNotPublished) {
+		t.Fatalf("expected missing publication, got %v", err)
+	}
+	want := profiling.RecordingTimeRange{StartUnixNS: 10, EndUnixNS: 20}
+	for range 2 {
+		if err := publish(&want); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := publish(nil); !errors.Is(err, driver.ErrConflict) {
+		t.Fatalf("reused publication without its range: %v", err)
+	}
+	got, err := s.OnCPUTimeRange(ctx, recordingTask)
+	if err != nil || got == nil || *got != want {
+		t.Fatalf("range=%+v, err=%v", got, err)
+	}
 }
 
 func TestRecordingWriterRejectsOversize(t *testing.T) {
@@ -269,7 +306,7 @@ func TestRecordingWriterRejectsOversize(t *testing.T) {
 	if err := w.Append(t.Context(), []byte{2}); !errors.Is(err, ErrRecordingTooLarge) {
 		t.Fatalf("extra byte: %v", err)
 	}
-	if err := w.Commit(t.Context(), w.total, fmt.Sprintf("%x", w.digest.Sum(nil))); err == nil || len(backend.records) != 0 {
+	if err := w.Commit(t.Context(), profiling.RecordingCommit{TotalBytes: w.total, SHA256: fmt.Sprintf("%x", w.digest.Sum(nil))}); err == nil || len(backend.records) != 0 {
 		t.Fatalf("committed truncated recording: %v, documents=%d", err, len(backend.records))
 	}
 }
@@ -328,7 +365,7 @@ func TestRecordingRequiresVerifiedBlocks(t *testing.T) {
 	if len(b.records) != 1 {
 		t.Fatalf("expected one pending block, got %d", len(b.records))
 	}
-	if err := w.Commit(ctx, int64(len(data)), "bad"); err == nil {
+	if err := w.Commit(ctx, profiling.RecordingCommit{TotalBytes: int64(len(data)), SHA256: "bad"}); err == nil {
 		t.Fatal("bad checksum accepted")
 	}
 	if _, err := s.ReadOnCPU(ctx, recordingTask); !errors.Is(err, driver.ErrNotFound) || !errors.Is(err, ErrRecordingNotPublished) {

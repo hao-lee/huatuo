@@ -61,5 +61,5 @@ func (r *recordingReceiver) handle(ctx context.Context, req *toolstream.Request[
 	if err := json.Unmarshal(*req.Data, &commit); err != nil {
 		return fmt.Errorf("decode recording commit: %w", err)
 	}
-	return r.writer.Commit(ctx, commit.TotalBytes, commit.SHA256)
+	return r.writer.Commit(ctx, commit)
 }

@@ -26,6 +26,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1625,6 +1626,9 @@ func TestRecordingPublication(t *testing.T) {
 			r, err := perfetto.DecodeOnCPU(data.Bytes())
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(commit.TimeRange, r.UnixTimeRange()) {
+				t.Fatalf("published range %+v disagrees with capture %+v", commit.TimeRange, r.UnixTimeRange())
 			}
 			if r.TaskID != id || r.FrequencyHz != 100 || len(r.Hits) != wantHits || r.DroppedSamples != wantLost {
 				t.Fatalf("recording task=%s frequency=%d hits=%d dropped=%d", r.TaskID, r.FrequencyHz, len(r.Hits), r.DroppedSamples)

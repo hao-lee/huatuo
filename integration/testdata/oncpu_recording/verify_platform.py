@@ -264,7 +264,12 @@ def verify_browser(page, item, foreign):
             page.screenshot(path=Path(directory) / (view + '.png'))
         return start, end, total, points[0]
 
+    # This range is independent of the dashboard URL and of the host wall clock.
+    full_path = f'/{job_id}/results/recording/flamegraph?time_basis=elapsed_ns&start=0&end=9223372036854775807'
+    full_weight = Reply.FromString(api(full_path)).graph.total
     start, end, total, stamps = inspect(lambda: page.goto(item['result_url']), 'full')
+    assert total == full_weight, (start, end, total, full_weight)
+    print('Full capture via elapsed_ns and Grafana agree, CPU ns', full_weight, flush=True)
 
     def drag(left, right):
         plot = page.locator('.u-over').first.bounding_box()

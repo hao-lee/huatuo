@@ -233,7 +233,11 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 			stopped: data, failed: encode(t, failed, 4),
 			wrongTask: data, invalid: []byte("invalid trace"),
 		} {
-			if err := sendRecording(ctx, id, body, true); err != nil {
+			var bounds *profiling.RecordingTimeRange
+			if id == stopped {
+				bounds = &profiling.RecordingTimeRange{StartUnixNS: epoch - 5, EndUnixNS: epoch + 160_000_005}
+			}
+			if err := sendRecording(ctx, id, body, true, bounds); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -271,12 +275,12 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 			t.Fatal(err)
 		}
 		link := result.Data.ResultURL
-		if (link != nil) != want || (link != nil && !strings.Contains(*link, "var-task_id="+id)) {
+		if (link != nil) != want || (link != nil && !strings.Contains(*link, "from=1735732799999&to=1735732800161&var-task_id="+id)) {
 			t.Fatalf("recording %s, want link=%t, got %+v", id, want, result.Data)
 		}
 	}
 	checkLink(stopped, true)
-	checkLink(failed, true)
+	checkLink(failed, false) // No clock snapshots. Both relative selections below remain readable.
 	get(t, "owner", unknown, recording, http.StatusNotFound)
 	// The only interrupt occurs at 130 ms. Both adjacent ranges weigh 20 ms.
 	for _, id := range []string{stopped, failed} {
@@ -308,7 +312,7 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 			settings := cfg.Addresses[0] + "/" + blocked + "/_settings"
 			es(t, http.MethodPut, settings, `{"index.blocks.read":true}`)
 			defer es(t, http.MethodPut, settings, `{"index.blocks.read":false}`)
-			checkLink(failed, blocked == cfg.Index)
+			checkLink(stopped, blocked == cfg.Index)
 			if blocked == cfg.Index {
 				get(t, "owner", stopped, recording, http.StatusOK)
 				checkSelection(t, get(t, "owner", stopped, first, http.StatusOK), 20_000_000, true)

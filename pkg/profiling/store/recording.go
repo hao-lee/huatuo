@@ -15,7 +15,6 @@
 package store
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,6 +23,7 @@ import (
 	"fmt"
 	"hash"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -96,8 +96,7 @@ type recordingDocument struct {
 	BlockNo    *int   `json:"block_no,omitempty"`
 	Payload    []byte `json:"payload,omitempty"`
 	BlockCount int    `json:"block_count,omitempty"`
-	TotalBytes int64  `json:"total_bytes,omitempty"`
-	SHA256     string `json:"sha256,omitempty"`
+	*profiling.RecordingCommit
 }
 
 func (d *recordingDocument) id() string {
@@ -124,10 +123,10 @@ func (recordingMapper) Decode(record driver.Record) (*recordingDocument, error) 
 	}
 	if d.BlockNo != nil {
 		if *d.BlockNo < 0 || len(d.Payload) == 0 || len(d.Payload) > recordingBlockSize ||
-			d.TotalBytes != 0 || d.BlockCount != 0 || d.SHA256 != "" {
+			d.RecordingCommit != nil || d.BlockCount != 0 {
 			return nil, fmt.Errorf("invalid recording block %s", record.ID)
 		}
-	} else if len(d.Payload) != 0 || d.TotalBytes <= 0 ||
+	} else if len(d.Payload) != 0 || d.RecordingCommit == nil || !validTimeRange(d.TimeRange) || d.TotalBytes <= 0 ||
 		int64(d.BlockCount) != (d.TotalBytes-1)/recordingBlockSize+1 || len(d.SHA256) != sha256.Size*2 {
 		return nil, fmt.Errorf("invalid recording publication %s", record.ID)
 	}
@@ -148,8 +147,7 @@ func (s *RecordingStore) create(ctx context.Context, d *recordingDocument) error
 	if readErr != nil {
 		return fmt.Errorf("verify recording %s after failed create: %w", d.id(), errors.Join(err, readErr))
 	}
-	if saved.recordingKey != d.recordingKey || saved.id() != d.id() || saved.BlockCount != d.BlockCount ||
-		saved.TotalBytes != d.TotalBytes || saved.SHA256 != d.SHA256 || !bytes.Equal(saved.Payload, d.Payload) {
+	if !reflect.DeepEqual(saved, d) {
 		return fmt.Errorf("different content for recording %s: %w", d.id(), driver.ErrConflict)
 	}
 	return nil
@@ -216,13 +214,20 @@ func (w *RecordingWriter) flush(ctx context.Context) error {
 	return nil
 }
 
-func (w *RecordingWriter) Commit(ctx context.Context, totalBytes int64, digest string) error {
+func validTimeRange(bounds *profiling.RecordingTimeRange) bool {
+	return bounds == nil || (bounds.StartUnixNS >= 0 && bounds.StartUnixNS <= bounds.EndUnixNS)
+}
+
+func (w *RecordingWriter) Commit(ctx context.Context, commit profiling.RecordingCommit) error {
 	if w.closed {
 		return errors.New("recording writer closed")
 	}
 	w.closed = true
-	if w.total == 0 || w.total != totalBytes || hex.EncodeToString(w.digest.Sum(nil)) != digest {
+	if w.total == 0 || w.total != commit.TotalBytes || hex.EncodeToString(w.digest.Sum(nil)) != commit.SHA256 {
 		return errors.New("recording length or SHA-256 mismatch")
+	}
+	if !validTimeRange(commit.TimeRange) {
+		return errors.New("invalid recording time range")
 	}
 	if len(w.pending) > 0 {
 		if err := w.flush(ctx); err != nil {
@@ -230,7 +235,7 @@ func (w *RecordingWriter) Commit(ctx context.Context, totalBytes int64, digest s
 		}
 	}
 	return w.store.create(ctx, &recordingDocument{
-		recordingKey: w.key, BlockCount: w.blocks, TotalBytes: w.total, SHA256: digest,
+		recordingKey: w.key, BlockCount: w.blocks, RecordingCommit: &commit,
 	})
 }
 
@@ -240,13 +245,14 @@ func (s *RecordingStore) ReadOnCPU(ctx context.Context, taskID string) ([]byte, 
 	return s.ReadOnCPULimited(ctx, taskID, math.MaxInt64)
 }
 
-// OnCPUPublished checks just the publication marker for task navigation.
-func (s *RecordingStore) OnCPUPublished(ctx context.Context, taskID string) (bool, error) {
-	_, err := s.onCPUPublication(ctx, taskID)
-	if errors.Is(err, ErrRecordingNotPublished) {
-		return false, nil
+// OnCPUTimeRange reads only the publication, never the recording blocks.
+// A published recording without usable wall time has a nil range.
+func (s *RecordingStore) OnCPUTimeRange(ctx context.Context, taskID string) (*profiling.RecordingTimeRange, error) {
+	publication, err := s.onCPUPublication(ctx, taskID)
+	if err != nil {
+		return nil, err
 	}
-	return err == nil, err
+	return publication.TimeRange, nil
 }
 
 func (s *RecordingStore) onCPUPublication(ctx context.Context, taskID string) (*recordingDocument, error) {

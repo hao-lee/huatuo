@@ -78,12 +78,16 @@ summary path retains blocking delivery.
    bytes. After `Finish`, use `Client.Send` with both `End` and `Commit` to
    send a JSON `profiling.RecordingCommit`. Its `total_bytes` and lowercase
    hex `sha256` cover all body frames including the footer. A capture with
-   only reported losses still has a body.
+   only reported losses still has a body. If all clock snapshots allow a
+   common offset, `time_range` stores the earliest possible `start_unix_ns`
+   and latest possible `end_unix_ns` (inclusive). These bounds are for
+   navigation only. Selections use the clocks in the verified original.
 3. The Agent creates blocks at `<uuid>:native.oncpu:1:block:<n>` starting
    at zero. Each block holds 1 MiB before Base64 encoding except for a
    possible short tail. On successful verification the Agent creates
    `<uuid>:native.oncpu:1:published` with the block count, byte count and
-   digest, then acknowledges the commit. A duplicate ID requires matching
+   digest plus the optional time range, then acknowledges the commit.
+   A duplicate ID requires matching
    stored content. A missing acknowledgement leaves publication uncertain.
 4. Use `store.NewRecordingStore` and `ReadOnCPU` to retrieve the publication
    and its blocks by ID. No summary or index refresh is required. Abandoned

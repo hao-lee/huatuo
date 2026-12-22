@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"sync"
@@ -142,19 +143,25 @@ func (s *Service) recordingURL(ctx context.Context, j *job.Job) *string {
 	if err != nil || base == nil {
 		return nil
 	}
-	published, err := s.recordings.source.OnCPUPublished(ctx, j.ID)
+	bounds, err := s.recordings.source.OnCPUTimeRange(ctx, j.ID)
+	if errors.Is(err, profilingstore.ErrRecordingNotPublished) {
+		return nil
+	}
 	if err != nil {
 		// Keep task status available during a transient storage outage.
 		log.WithError(err).WithField("request_id", j.ID).Warn("check OnCPU recording publication")
 		return nil
 	}
-	if !published {
+	// A query uses a half-open millisecond range. Include an exact end hit
+	// without overflowing the nanosecond conversion in the query layer.
+	const ms = int64(time.Millisecond)
+	if bounds == nil || bounds.EndUnixNS/ms >= math.MaxInt64/ms {
 		return nil
 	}
 	view := grafana.DashboardURL(base, "huatuo-oncpu-recording", url.Values{
 		"var-task_id": {j.ID},
-		"from":        {strconv.FormatInt(j.CreatedAt.Add(-time.Second).UnixMilli(), 10)},
-		"to":          {strconv.FormatInt(j.EndedAt.Add(time.Second).UnixMilli(), 10)},
+		"from":        {strconv.FormatInt(bounds.StartUnixNS/ms, 10)},
+		"to":          {strconv.FormatInt(bounds.EndUnixNS/ms+1, 10)},
 	})
 	return &view
 }
@@ -196,7 +203,7 @@ func recordingError(ctx context.Context, currentJob *job.Job, err error) error {
 }
 
 type recordingSource interface {
-	OnCPUPublished(ctx context.Context, taskID string) (bool, error)
+	OnCPUTimeRange(ctx context.Context, taskID string) (*profilingdomain.RecordingTimeRange, error)
 	ReadOnCPULimited(ctx context.Context, taskID string, maxBytes int64) ([]byte, error)
 }
 

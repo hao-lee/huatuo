@@ -204,6 +204,10 @@ consume:
 	if err := w.flush(); err != nil {
 		return err
 	}
-	commit := profiling.RecordingCommit{TotalBytes: w.total, SHA256: hex.EncodeToString(w.digest.Sum(nil))}
+	commit := profiling.RecordingCommit{
+		TotalBytes: w.total,
+		SHA256:     hex.EncodeToString(w.digest.Sum(nil)),
+		TimeRange:  meta.UnixTimeRange(),
+	}
 	return r.client.Send(ctx, commit, toolstream.SendOptions{End: true, Commit: true})
 }
