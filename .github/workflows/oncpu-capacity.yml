@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [live, long, wide, depth, limits]
+        group: [grouped, burst, spread, duration, repeat]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:

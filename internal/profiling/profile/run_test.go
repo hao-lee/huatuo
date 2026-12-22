@@ -1775,6 +1775,7 @@ func BenchmarkOnCPUResult(b *testing.B) {
 type capacityInput struct {
 	cpus, hz, seconds, stacks, depth int
 	grouped, paced                   bool
+	stride                           int
 	sent, batches                    int
 }
 
@@ -1817,7 +1818,7 @@ func (c *capacityInput) ReadDataLoop(ctx context.Context, enqueue func(*pipeline
 					tick, cpu = lo+i%(hi-lo), i/(hi-lo)
 				}
 				at := capacityStart + uint64(2*tick+1)*500_000_000/uint64(c.hz)
-				hits[j] = oncpu.Hit{Count: 1, KernelObservedNS: at, CPU: uint32(cpu), PID: 100, TID: uint32(100 + cpu), Comm: "worker", UserFrames: paths[(cpu+tick)%c.stacks]}
+				hits[j] = oncpu.Hit{Count: 1, KernelObservedNS: at, CPU: uint32(cpu), PID: 100, TID: uint32(100 + cpu), Comm: "worker", UserFrames: paths[(cpu*c.stride+tick)%c.stacks]}
 				i++
 			}
 			if err := enqueue(&pipeline.OnCPUBatch{FrequencyHz: c.hz, Hits: hits}); err != nil {
@@ -1866,7 +1867,18 @@ func TestCapacity(t *testing.T) {
 	if _, err := fmt.Sscan(os.Getenv("SHAPE"), &c.cpus, &c.hz, &c.seconds, &c.stacks, &c.depth, &order); err != nil {
 		t.Fatal(err)
 	}
-	c.grouped = order == "cpu"
+	c.stride = 1
+	switch order {
+	case "tick":
+	case "cpu":
+		c.grouped = true
+	case "spread":
+		// Drain the same CPU rings but change the path offset between CPUs.
+		c.grouped = true
+		c.stride = 11
+	default:
+		t.Fatal("unknown order", order)
+	}
 	id := os.Getenv("CAPTURE_ID")
 	end := capacityStart + uint64(c.seconds)*1_000_000_000
 	var clocks []oncpu.ClockSnapshot
