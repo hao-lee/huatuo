@@ -20,6 +20,10 @@ from capacity_sizes import size
 
 GROUP = sys.argv[1]
 CASES = {
+    'disk': [(256,99,10,512,32,'spread'), (512,99,10,1,8,'cpu'),
+             (256,99,10,512,32,'spread'), (512,99,10,1,8,'cpu')],
+    'disklive': [(0,99,5,0,0,'live'), (0,99,30,0,0,'live'), (256,99,10,128,32,'cpu')],
+    'diskwide': [(512,99,10,128,32,'cpu'), (256,99,30,128,8,'cpu'), (400,100,26,1,8,'cpu')],
     'read': [(64,99,10,128,8,'cpu'), (256,99,10,128,8,'cpu'), (256,99,10,128,32,'cpu')],
     'large': [(256,99,30,128,8,'cpu'), (400,100,25,1,8,'cpu')],
     'grouped': [(256,99,30,1,8,'cpu'), (256,99,30,128,8,'cpu'),
@@ -58,6 +62,25 @@ def hwm_kib(proc):
 
 def stats():
     return v.http(v.ES+v.RECORDINGS+'/_stats/docs,store,get')['_all']['primaries']
+
+def segment_stats():
+    shards=v.http(v.ES+v.RECORDINGS+'/_segments')['indices'][v.RECORDINGS]['shards']
+    shard,=shards['0']
+    segments=list(shard['segments'].values())
+    return dict(documents=sum(s['num_docs'] for s in segments),
+                bytes=sum(s['size_in_bytes'] for s in segments),count=len(segments))
+
+def verify_storage(first):
+    # A flush can leave the initially reported store size behind the segments.
+    # Take a second sample without changing any documents.
+    initial=segment_stats()
+    time.sleep(12)
+    st=stats()
+    final=segment_stats()
+    log('storage',initial=initial,final=final,stored=st['store']['size_in_bytes'])
+    assert initial['documents']==final['documents']==first['docs']['count']==st['docs']['count']
+    if final['documents']:
+        assert final['bytes']>0
 
 def command(name,test,**opts):
     cmd = [v.BINS/name,'-test.run=^'+test+'$', '-test.v','-test.timeout=4m']
@@ -128,6 +151,8 @@ def send(work):
     v.http(url+'/_refresh','POST')
     v.http(url+'/_flush','POST')
     st=stats()
+    if GROUP.startswith('disk'):
+        verify_storage(st)
     published=err=='<nil>'
     meta=v.http(url+'/_doc/'+task+':native.oncpu:1:published', status=200 if published else 404)
     doc=meta.get('_source',{})
