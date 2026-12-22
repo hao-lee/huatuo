@@ -661,3 +661,82 @@ func TestRecordingFailureAndTimeoutAllowRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestRecordingWaitSharesSlotAndCancels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var reads atomic.Int32
+		reader := newRecordingReader(recordingReadFunc(func(_ context.Context, id string) ([]byte, error) {
+			reads.Add(1)
+			return emptyRecording(id)
+		}))
+		// Keep both slots occupied until the two dashboards are waiting.
+		reader.reserve()
+		reader.reserve()
+		selectHits := func(context.Context, *perfetto.Recording) error { return nil }
+		first, cancelFirst := context.WithCancel(t.Context())
+		defer cancelFirst()
+		other, cancelOther := context.WithCancel(t.Context())
+		defer cancelOther()
+		done := make(chan error, 3)
+		go func() { done <- reader.selectHits(first, "shared", selectHits) }()
+		synctest.Wait()
+		go func() { done <- reader.selectHits(t.Context(), "shared", selectHits) }()
+		go func() { done <- reader.selectHits(other, "abandoned", selectHits) }()
+		synctest.Wait()
+		start := time.Now()
+		err := reader.selectHits(t.Context(), "overflow", selectHits)
+		if !errors.Is(err, ErrResultStoreUnavailable) || !time.Now().Equal(start) {
+			t.Fatalf("full queue got %v after %s", err, time.Since(start))
+		}
+		cancelFirst()
+		cancelOther()
+		for range 2 {
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled waiter got %v", err)
+			}
+		}
+		synctest.Wait()
+		if reader.waiting != 1 || reads.Load() != 0 {
+			t.Fatalf("waiting=%d reads=%d", reader.waiting, reads.Load())
+		}
+		<-reader.loads
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if reader.waiting != 0 || len(reader.loads) != 1 || reads.Load() != 1 {
+			t.Fatalf("waiting=%d slots=%d reads=%d", reader.waiting, len(reader.loads), reads.Load())
+		}
+		<-reader.loads
+	})
+}
+
+func TestRecordingWaitDeadlineIsShared(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader := newRecordingReader(recordingReadFunc(func(_ context.Context, id string) ([]byte, error) {
+			return emptyRecording(id)
+		}))
+		reader.reserve()
+		reader.reserve()
+		selectHits := func(context.Context, *perfetto.Recording) error { return nil }
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() { done <- reader.selectHits(t.Context(), "job", selectHits) }()
+		synctest.Wait()
+		time.Sleep(recordingWaitTimeout / 2)
+		second := reader.selectHits(t.Context(), "job", selectHits)
+		if first := <-done; !errors.Is(first, ErrResultStoreUnavailable) || !errors.Is(second, ErrResultStoreUnavailable) {
+			t.Fatalf("first=%v second=%v", first, second)
+		}
+		if elapsed := time.Since(start); elapsed != recordingWaitTimeout {
+			t.Fatalf("late join changed wait to %s", elapsed)
+		}
+		if reader.waiting != 0 || len(reader.active) != 0 || len(reader.loads) != maxRecordingReads {
+			t.Fatal("timed out job retained a wait or released another load's slot")
+		}
+		<-reader.loads
+		if err := reader.selectHits(t.Context(), "job", selectHits); err != nil {
+			t.Fatalf("retry after timeout: %v", err)
+		}
+		<-reader.loads
+	})
+}

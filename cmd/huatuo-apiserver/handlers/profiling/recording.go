@@ -36,6 +36,9 @@ import (
 // Bound concurrent reads and decoded hits as well as encoded trace size.
 const (
 	maxRecordingReads = 2
+	// Allow one more pair of jobs to absorb a brief dashboard refresh burst.
+	maxWaitingRecordings = 2
+	recordingWaitTimeout = 500 * time.Millisecond
 	// Bound pending requests as well as the two active calculations. Four
 	// dashboards can each request a series and a flame graph for one task.
 	maxRecordingUsers    = 8
@@ -191,8 +194,9 @@ type recordingReader struct {
 	loads      chan struct{}
 	selections chan struct{}
 
-	mu     sync.Mutex
-	active map[string]*recordingLoad
+	mu      sync.Mutex
+	active  map[string]*recordingLoad
+	waiting int
 }
 
 type recordingLoad struct {
@@ -280,30 +284,57 @@ func (r *recordingReader) join(ctx context.Context, id string) *recordingLoad {
 		load.users++
 		return load
 	}
-	if !r.reserve() {
-		return nil
+	reserved := r.reserve()
+	if !reserved {
+		if r.waiting >= maxWaitingRecordings {
+			return nil
+		}
+		r.waiting++
 	}
 
 	// The first caller can disconnect while another panel still needs the load.
 	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordingReadTimeout)
 	load := &recordingLoad{users: 1, ready: make(chan struct{}), cancel: cancel}
 	r.active[id] = load
-	go func() {
-		defer cancel()
-		_, load.recording, load.err = r.read(loadCtx, id)
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		close(load.ready)
-		if load.users == 0 {
-			// All callers left before the canceled read returned.
-			<-r.loads
-		} else if load.err != nil {
-			// A retry need not wait for callers to observe the failure.
-			delete(r.active, id)
-			<-r.loads
-		}
-	}()
+	go r.load(loadCtx, id, load, reserved)
 	return load
+}
+
+func (r *recordingReader) load(ctx context.Context, id string, load *recordingLoad, reserved bool) {
+	defer load.cancel()
+	if !reserved {
+		// Both panels share this wait and its deadline. Leave the mutex free
+		// so other selections can finish and release their slots.
+		select {
+		case r.loads <- struct{}{}:
+			reserved = true
+		case <-ctx.Done():
+		case <-time.After(recordingWaitTimeout):
+		}
+		r.mu.Lock()
+		r.waiting--
+		r.mu.Unlock()
+	}
+
+	switch {
+	case !reserved:
+		load.err = ErrResultStoreUnavailable
+	case ctx.Err() != nil:
+		load.err = ctx.Err()
+	default:
+		_, load.recording, load.err = r.read(ctx, id)
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	close(load.ready)
+	if load.users > 0 && load.err != nil {
+		// A retry need not wait for callers to observe the failure.
+		delete(r.active, id)
+	}
+	if reserved && (load.users == 0 || load.err != nil) {
+		<-r.loads
+	}
 }
 
 func (r *recordingReader) leave(id string, load *recordingLoad) {

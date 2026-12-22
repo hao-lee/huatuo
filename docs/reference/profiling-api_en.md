@@ -319,7 +319,7 @@ rules remain unchanged.
 - Recording reads verify the blocks, length, SHA-256, encoding and embedded Job ID.
   Validation failure, unavailable storage or a read timeout returns 503 without partial data.
 - Recordings exceeding 64 MiB or 1,000,000 hits return 413. Each service instance
-  allows two concurrent loads with validation and returns 503 when busy.
+  allows two concurrent loads with validation. Downloads return 503 if both slots are busy.
   Reading and decoding share a 30-second timeout.
 
 ### Query a flame graph by hit time
@@ -355,7 +355,7 @@ graph. Capture-wide losses cannot be assigned to individual intervals.
   incompatible offsets or ambiguous boundaries return
   `409 recording_clock_uncertain`. The `elapsed_ns` basis remains available.
 - Each query has 30 seconds to load, decode and select hits, including
-  any wait for a calculation slot. Even a narrow selection requires the
+  any wait for a load or calculation slot. Even a narrow selection requires the
   complete recording to pass validation.
 
 ### Select a time range in Grafana
@@ -397,9 +397,12 @@ releases the recording, so a later query loads it again. Downloads load
 separately and use the same two load slots.
 
 Each server runs up to two selection calculations at a time. Up to eight
-requests can share a recording, including requests waiting to calculate.
-A new load without a free slot or a ninth request for one recording returns
-503. Use short captures to keep load and selection costs down.
+requests can share a recording, including those waiting to load or calculate.
+When both load slots are busy, up to two more jobs can wait up to 500 ms
+for a slot. Panels for one job share a wait and its original deadline.
+Canceling the last request removes the wait. A full queue, an expired wait
+or a ninth request for the same recording returns 503. Use short captures
+to keep load and selection costs down.
 
 ## Stop a Task
 
