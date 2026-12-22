@@ -25,6 +25,8 @@ from urllib.request import Request, urlopen
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
 from playwright.sync_api import sync_playwright
 
+# Summary links filter by the host name recorded by the Agent.
+NODE = os.uname().nodename
 API = 'http://127.0.0.1:12740/v1/profiling'
 ES = 'http://127.0.0.1:19200/'
 MAIN = 'profiles-' + str(uuid.uuid4())
@@ -90,7 +92,7 @@ FineGrainedRecordingIndex = "{RECORDINGS}"
 '''
     (work / 'huatuo-bamai.conf').write_text(f'''EnabledModules = ["tracing_status"]
 [HTTPServer]
-ListenAddress = "127.0.0.1:19704"
+ListenAddress = "{NODE}:19704"
 [HTTPServer.Auth]
 BearerToken = "node"
 [Profiling]
@@ -128,7 +130,7 @@ Permissions = ["/v1/profiling", "/v1/profiling/**"]
 
 
 def job(kind='recording', stop=False, outcome='completed', owner='owner'):
-    body = dict(hostname='127.0.0.1', duration_seconds=30 if stop else 5,
+    body = dict(hostname=NODE, duration_seconds=30 if stop else 5,
                 scope='host', type='cpu', language='c', mode='oncpu')
     if kind is not None:
         body['result_kind'] = kind
@@ -263,7 +265,8 @@ def verify_summary(page, item):
         page.goto(item['result_url'])
     result = graph.value
     assert item['request_id'] in result.request.post_data_json['queries'][0]['labelSelector']
-    assert result.ok and result.json()['results']['A']['frames'], result.text()[:900]
+    assert result.ok, result.text()[:900]
+    assert result.json()['results']['A']['frames'][0]['data']['values'][1][0] > 0
     assert not any('huatuo-oncpu-recordings' in body for body in seen)
     print('Summary loaded on Continuous Profiling without recording queries', flush=True)
 
@@ -353,11 +356,11 @@ def run(work):
         print('apiserver ready', flush=True)
         with process(BINS / 'huatuo-bamai', '--config-dir', work, '--disable-kubelet', '--region', 'test',
                      '--tools-bin-dir', BINS, '--bpf-dir', BINS.parent / 'bpf', cwd=BINS.parent), process('yes'):
-            wait_ready('http://127.0.0.1:19704/readyz', status=204)
-            api('', 'POST', dict(hostname='127.0.0.1', duration_seconds=5, scope='host',
+            wait_ready(f'http://{NODE}:19704/readyz', status=204)
+            api('', 'POST', dict(hostname=NODE, duration_seconds=5, scope='host',
                                  type='cpu', language='c', mode='offcpu', result_kind='recording'), status=400)
             for invalid in ('both', 'unknown', ''):
-                api('', 'POST', dict(hostname='127.0.0.1', duration_seconds=5, scope='host',
+                api('', 'POST', dict(hostname=NODE, duration_seconds=5, scope='host',
                                      type='cpu', language='c', mode='oncpu', result_kind=invalid), status=400)
             with blocked(MAIN, 'write'):
                 only_trace = job()
@@ -390,6 +393,7 @@ def run(work):
                     check_access(only_trace)
                     verify_browser(page, only_trace, foreign)
             except Exception:
+                print('Dashboard:', page.url, flush=True)
                 if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
                     page.screenshot(path=Path(directory) / 'failure.png')
                 raise
