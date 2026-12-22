@@ -43,6 +43,8 @@ import (
 	"github.com/ccfos/huatuo/internal/httpserver"
 	"github.com/ccfos/huatuo/internal/job"
 	"github.com/ccfos/huatuo/internal/profiling/oncpu"
+	"github.com/ccfos/huatuo/internal/profiling/perfetto"
+	"github.com/ccfos/huatuo/internal/profiling/query"
 	"github.com/ccfos/huatuo/internal/toolstream"
 	"github.com/ccfos/huatuo/pkg/observation"
 	"github.com/ccfos/huatuo/pkg/profiling"
@@ -404,4 +406,71 @@ func TestCapacityJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	fmt.Println("JOB", task.ID)
+}
+
+// TestCapacityRead separates ES retrieval from decoding and subsequent
+// selections. This process starts after the independent HTTP measurements.
+func TestCapacityRead(t *testing.T) {
+	id := os.Getenv("CAPACITY_TASK")
+	if id == "" {
+		t.Skip("isolated CI only")
+	}
+	ctx := t.Context()
+	cfg := store.Config{
+		Addresses: []string{"http://127.0.0.1:19200"}, Username: "integration", Password: "integration",
+		Index: os.Getenv("CAPACITY_MAIN"),
+	}
+	s, err := store.NewRecordingStore(ctx, cfg, os.Getenv("CAPACITY_INDEX"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(ctx)
+	var start, end, middle int64
+	if _, err := fmt.Sscan(os.Getenv("CAPACITY_TIMES"), &start, &end, &middle); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		begin := time.Now()
+		data, err := s.ReadOnCPULimited(ctx, id, profiling.MaxRecordingBytes)
+		read := time.Since(begin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		begin = time.Now()
+		rec, err := perfetto.DecodeOnCPULimited(ctx, data, profiling.MaxRecordingHits)
+		decode := time.Since(begin)
+		if err != nil || rec.TaskID != id {
+			t.Fatalf("decoding %s: %v", id, err)
+		}
+		// Each selection uses the same verified input. Measure the two
+		// calculations separately instead of summing concurrent RPC times.
+		for _, sel := range []query.OnCPUSelection{
+			{TimeBasis: "unix_ms", Start: start, End: end},
+			{TimeBasis: "unix_ms", Start: middle, End: middle + 20},
+		} {
+			begin = time.Now()
+			points, err := query.SelectOnCPUSeries(ctx, rec, sel, 0.01)
+			series := time.Since(begin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			begin = time.Now()
+			resp, err := query.SelectOnCPU(ctx, rec, sel)
+			graph := time.Since(begin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var total int64
+			for _, line := range points.Series {
+				for _, point := range line.Points {
+					total += int64(point.Value)
+				}
+			}
+			if total != resp.Flamegraph.Total {
+				t.Fatalf("series %d != flame graph %d", total, resp.Flamegraph.Total)
+			}
+			fmt.Printf("PHASE %d %d %d %d %d %d %d %d %d %d\n", i, len(data), len(rec.Hits),
+				sel.Start, sel.End, total, read.Microseconds(), decode.Microseconds(), series.Microseconds(), graph.Microseconds())
+		}
+	}
 }

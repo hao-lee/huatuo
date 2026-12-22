@@ -20,6 +20,8 @@ from capacity_sizes import size
 
 GROUP = sys.argv[1]
 CASES = {
+    'read': [(64,99,10,128,8,'cpu'), (256,99,10,128,8,'cpu'), (256,99,10,128,32,'cpu')],
+    'large': [(256,99,30,128,8,'cpu'), (400,100,25,1,8,'cpu')],
     'grouped': [(256,99,30,1,8,'cpu'), (256,99,30,128,8,'cpu'),
                 (256,99,10,128,32,'cpu'), (256,99,10,512,32,'cpu')],
     'burst': [(512,99,10,1,8,'cpu'), (512,99,10,128,32,'cpu'),
@@ -211,6 +213,22 @@ def queries(work,task,doc):
             assert key==task and int(weight)==full
             log('trace',hits=int(hits),lost=int(dropped),total=int(weight),cpus=int(active),stacks=int(paths),hz=int(freq))
 
+def measure_read(task,doc):
+    lower=doc['time_range']['start_unix_ns']//1_000_000
+    upper=doc['time_range']['end_unix_ns']//1_000_000+1
+    middle=lower+shape[2]*500
+    before=stats()['get']['total']
+    result=command('seed','TestCapacityRead',CAPACITY_INDEX=v.RECORDINGS,CAPACITY_MAIN=v.MAIN,
+                   CAPACITY_TASK=task,CAPACITY_TIMES=f'{lower} {upper} {middle}')
+    assert stats()['get']['total']-before==3*(doc['block_count']+1)
+    lines=re.findall(r'^PHASE (.+)$',result,re.M)
+    assert len(lines)==6,result
+    for line in lines:
+        i,raw,hits,start,end,weight,read,decode,series,graph=map(int,line.split())
+        assert raw==doc['total_bytes'] and hits==shape[0]*shape[1]*shape[2]
+        log('phase',trial=i,start=start,end=end,weight_ns=weight,read_us=read,decode_us=decode,
+            series_us=series,graph_us=graph)
+
 def run():
     v.RECORDINGS='capacity-'+str(uuid.uuid4())
     v.MAIN='main-'+str(uuid.uuid4())
@@ -226,6 +244,10 @@ def run():
         if task:
             with v.blocked(v.MAIN,'read'):
                 queries(work,task,doc)
+                if GROUP in ('read','large'):
+                    measure_read(task,doc)
+        elif GROUP in ('read','large'):
+            raise RuntimeError('phase input did not reach ES')
 
 if __name__=='__main__':
     for i,shape in enumerate(CASES[GROUP]):
