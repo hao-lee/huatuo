@@ -365,10 +365,12 @@ GET /v1/profiling/{request_id}/results/recording/flamegraph?time_basis=elapsed_n
    `POST /v1/profiling/recordings/**` 权限。把该用户的令牌作为 Grafana 的
    `HUATUO_RECORDING_TOKEN` 环境变量。所有能查询此数据源的人都使用这一身份。
    不要使用共享管理员令牌，也不要把 Dashboard 变量当作身份。多用户隔离部署仍需可信的逐用户身份传递。
-2. 从 `build/docker/grafana/recording/` 将 `datasource.yaml` 放入 Grafana 数据源配置目录，
-   将 `oncpu.json` 放入现有文件型 Dashboard 提供器的目录。按部署调整 apiserver 地址，
-   设置 apiserver 的 `Grafana.DashboardBaseURL`。这套配置独立于旧的汇总 Dashboard。
-3. 打开终态任务详情的 `result_url`。链接携带任务 ID，初始范围按采集节点的时钟快照覆盖整段录制，包括首尾无命中的时段。
+2. 使用 `build/docker/grafana/dashboards/continuous-profiling.json` 和原有汇总数据源。
+   启用录制时，额外将 `build/docker/grafana/recording/datasource.yaml` 放入数据源配置目录。
+   按部署调整 apiserver 地址和 `Grafana.DashboardBaseURL`。
+3. 打开终态任务详情的 `result_url`，展开 **OnCPU recording**。
+   链接填写独立的 **Recording ID**，初始范围按采集节点的时钟快照覆盖整段录制，包括首尾无命中的时段。
+   两区共享看板时间范围。原有 **Task ID** 和标签筛选仅作用于汇总区。
    详情只读取发布记录，不加载数据块或查询主索引。发布记录缺失、查询失败或无法确定绝对时间范围时，保留任务状态并省略链接。
    已发布的有效录制仍可下载或用 `elapsed_ns` 查询。列表不查链接。
    在上方散点图横向拖选，下方火焰图按选区重新计算。

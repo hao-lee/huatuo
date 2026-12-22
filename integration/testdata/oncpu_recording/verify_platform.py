@@ -112,6 +112,10 @@ StatusPollIntervalSeconds = 1
 [Grafana]
 DashboardBaseURL = "{GRAFANA}/d"
 [[Auth.Users]]
+ID = "summary"
+BearerToken = "summary"
+Admin = true
+[[Auth.Users]]
 ID = "owner"
 BearerToken = "owner"
 Permissions = ["/v1/profiling", "/v1/profiling/**"]
@@ -191,7 +195,8 @@ Query, Reply = wire()
 def check_access(item):
     job_id = item['request_id']
     params = parse_qs(urlparse(item['result_url']).query)
-    assert params['var-task_id'] == [job_id]
+    assert urlparse(item['result_url']).path == '/d/continuous-profiling'
+    assert params['var-recording_id'] == [job_id] and 'var-task_id' not in params
     api('/' + job_id + '/results/recording', token='other', status=403)
     for rpc in ('SelectMergeStacktraces', 'SelectSeries'):
         req = Query(profile=PROFILE, selector='{id="' + job_id + '"}',
@@ -212,19 +217,27 @@ def grafana(work):
     prov = work / 'provisioning'
     boards = prov / 'dashboards'
     boards.mkdir(parents=True)
-    (prov / 'datasources').mkdir()
+    sources = prov / 'datasources'
+    sources.mkdir()
     work.chmod(0o755)
     shutil.copy(BOARDS / 'dashboards/dashboad.yaml', boards)
-    shutil.copy(BOARDS / 'recording/oncpu.json', boards)
-    shutil.copy(BOARDS / 'recording/datasource.yaml', prov / 'datasources')
+    shutil.copy(BOARDS / 'dashboards/continuous-profiling.json', boards)
+    shutil.copy(BOARDS / 'recording/datasource.yaml', sources)
+    # The original summary panels use their own data sources and identity.
+    summary = (BOARDS / 'datasources/pyroscope.yaml').read_text()
+    (sources / 'pyroscope.yaml').write_text(summary.replace('REPLACE_WITH_RANDOM_HEX', 'summary'))
+    es = (BOARDS / 'datasources/elasticsearch.yaml').read_text()
+    (sources / 'elasticsearch.yaml').write_text(
+        es.replace('http://localhost:9200', ES.rstrip('/')).replace('huatuo_bamai*', MAIN))
     container = subprocess.check_output([
         'docker', 'run', '-d', '--network=host', '-v', f'{prov}:/etc/grafana/provisioning:ro',
         '-e', 'GF_SERVER_HTTP_ADDR=127.0.0.1', '-e', 'GF_SERVER_HTTP_PORT=13000',
         '-e', 'GF_AUTH_ANONYMOUS_ENABLED=true', '-e', 'GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer',
+        '-e', 'GF_INSTALL_PLUGINS=yesoreyeram-infinity-datasource 3.4.1,volkovlabs-echarts-panel 7.2.2',
         '-e', 'GF_PLUGINS_PREINSTALL_DISABLED=true', '-e', 'HUATUO_RECORDING_TOKEN=owner',
         'grafana/grafana-oss:12.0.3'], text=True).strip()
     try:
-        wait_ready(GRAFANA + '/api/dashboards/uid/huatuo-oncpu-recording')
+        wait_ready(GRAFANA + '/api/dashboards/uid/continuous-profiling')
         yield
     except Exception:
         subprocess.run(['docker', 'logs', '--tail', '30', container], check=False)
@@ -233,13 +246,40 @@ def grafana(work):
         subprocess.run(['docker', 'rm', '-f', container], check=True)
 
 
+def panel_query(uid, kind):
+    def matches(response):
+        if '/api/ds/query' not in response.url:
+            return False
+        query = response.request.post_data_json['queries'][0]
+        return query.get('datasource', {}).get('uid') == uid and query.get('queryType') == kind
+    return matches
+
+
+def verify_summary(page, item):
+    assert urlparse(item['result_url']).path == '/d/continuous-profiling'
+    seen = []
+    page.on('request', lambda r: seen.append(r.post_data) if '/api/ds/query' in r.url else None)
+    with page.expect_response(panel_query('huatuo-apiserver-pyroscope', 'profile')) as graph:
+        page.goto(item['result_url'])
+    result = graph.value
+    assert item['request_id'] in result.request.post_data_json['queries'][0]['labelSelector']
+    assert result.ok and result.json()['results']['A']['frames'], result.text()[:900]
+    assert not any('huatuo-oncpu-recordings' in body for body in seen)
+    print('Summary loaded on Continuous Profiling without recording queries', flush=True)
+
+
 def verify_browser(page, item, foreign):
     job_id = item['request_id']
     page.set_default_timeout(20000)
 
     def query(kind):
-        return lambda r: ('/api/ds/query' in r.url and
-                          r.request.post_data_json['queries'][0].get('queryType') == kind)
+        return panel_query('huatuo-oncpu-recordings', kind)
+
+    def open_recording(recording):
+        page.goto(recording['result_url'])
+        page.get_by_text('OnCPU recording', exact=True).first.click()
+
+    plot_area = page.locator('[data-griditem-key="grid-item-7"] .u-over').first
 
     def inspect(action, view):
         with page.expect_response(query('profile')) as fg, page.expect_response(query('metrics')) as ts:
@@ -256,8 +296,8 @@ def verify_browser(page, item, foreign):
         path = f'/{job_id}/results/recording/flamegraph?time_basis=unix_ms&start={start}&end={end}'
         total = Reply.FromString(api(path)).graph.total
         assert total == values[1][0] == sum(values[2]) == sum(points[1]) > 0
-        page.locator('.u-over').first.wait_for()
-        page.get_by_text('OnCPU / ' + job_id, exact=True).first.wait_for()
+        plot_area.wait_for()
+        page.get_by_text('OnCPU recording / ' + job_id, exact=True).first.wait_for()
         page.wait_for_timeout(700)
         print('Grafana', start, end, 'buckets', len(points[0]), 'CPU ns', total, flush=True)
         if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
@@ -267,12 +307,12 @@ def verify_browser(page, item, foreign):
     # This range is independent of the dashboard URL and of the host wall clock.
     full_path = f'/{job_id}/results/recording/flamegraph?time_basis=elapsed_ns&start=0&end=9223372036854775807'
     full_weight = Reply.FromString(api(full_path)).graph.total
-    start, end, total, stamps = inspect(lambda: page.goto(item['result_url']), 'full')
+    start, end, total, stamps = inspect(lambda: open_recording(item), 'full')
     assert total == full_weight, (start, end, total, full_weight)
     print('Full capture via elapsed_ns and Grafana agree, CPU ns', full_weight, flush=True)
 
     def drag(left, right):
-        plot = page.locator('.u-over').first.bounding_box()
+        plot = plot_area.bounding_box()
         y = plot['y'] + plot['height'] / 2
 
         def x(ms):
@@ -292,13 +332,13 @@ def verify_browser(page, item, foreign):
             left, right = middle - 20, middle + 20
         lo, hi, selected, stamps = inspect(lambda: drag(left, right), view)
         assert start < lo < hi < end and 0 < selected < total
-        assert parse_qs(urlparse(page.url).query)['var-task_id'] == [job_id]
+        assert parse_qs(urlparse(page.url).query)['var-recording_id'] == [job_id]
         start, end, total = lo, hi, selected
     assert 25 <= end - start <= 55, (start, end)
 
     # A valid link for another owner must not grant this data source access.
     with page.expect_response(query('profile')) as fg, page.expect_response(query('metrics')) as ts:
-        page.goto(foreign['result_url'])
+        open_recording(foreign)
     for result in (fg.value, ts.value):
         assert foreign['request_id'] in result.request.post_data_json['queries'][0]['labelSelector']
         reply = result.json()['results']['A']
@@ -338,15 +378,23 @@ def run(work):
             # Stopping an active 30 s capture cancels it before publication.
             verify_recording(stopped, published=False)
         print('Agent offline', flush=True)
-        with blocked(MAIN, 'read'):
-            assert api('/' + only_trace['request_id'])['data']['result_url'] == only_trace['result_url']
-            check_access(only_trace)
-            with grafana(work), sync_playwright() as pw:
-                browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), args=['--no-sandbox'])
-                try:
-                    verify_browser(browser.new_page(viewport={'width': 1500, 'height': 1050}), only_trace, foreign)
-                finally:
-                    browser.close()
+        http(ES + MAIN + '/_refresh', 'POST')
+        legacy = api('/' + legacy['request_id'])['data']
+        with grafana(work), sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), args=['--no-sandbox'])
+            page = browser.new_page(viewport={'width': 1500, 'height': 1050})
+            try:
+                verify_summary(page, legacy)
+                with blocked(MAIN, 'read'):
+                    assert api('/' + only_trace['request_id'])['data']['result_url'] == only_trace['result_url']
+                    check_access(only_trace)
+                    verify_browser(page, only_trace, foreign)
+            except Exception:
+                if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
+                    page.screenshot(path=Path(directory) / 'failure.png')
+                raise
+            finally:
+                browser.close()
 
 
 if __name__ == '__main__':
