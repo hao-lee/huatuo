@@ -28,6 +28,9 @@ import (
 	"github.com/ccfos/huatuo/pkg/types"
 )
 
+// MissingStack marks a hit without resolved frames in a rendered profile.
+const MissingStack = pb.MissingStack
+
 // ClockSnapshot brackets a monotonic reading with two realtime readings.
 // Keep both endpoints even if the wall clock moved backwards.
 type ClockSnapshot struct {
