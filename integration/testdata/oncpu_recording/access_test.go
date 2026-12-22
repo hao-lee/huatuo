@@ -275,7 +275,7 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 			t.Fatal(err)
 		}
 		link := result.Data.ResultURL
-		if (link != nil) != want || (link != nil && !strings.Contains(*link, "from=1735732799999&to=1735732800161&var-task_id="+id)) {
+		if (link != nil) != want || (link != nil && !strings.Contains(*link, "from=1735732799999&to=1735732800161&var-recording_id="+id)) {
 			t.Fatalf("recording %s, want link=%t, got %+v", id, want, result.Data)
 		}
 	}

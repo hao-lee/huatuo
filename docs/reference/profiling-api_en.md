@@ -360,11 +360,14 @@ graph. Capture-wide losses cannot be assigned to individual intervals.
    `HUATUO_RECORDING_TOKEN` to their token. Every viewer uses that identity.
    Avoid shared admin tokens. Dashboard variables cannot authenticate users.
    Multi-user deployments need trusted per-user identity forwarding.
-2. From `build/docker/grafana/recording/`, provision `datasource.yaml` in
-   Grafana's data source directory and `oncpu.json` in the file dashboard
-   provider's directory. Adjust the apiserver address and set the apiserver's
-   `Grafana.DashboardBaseURL`. The existing summary dashboard is independent.
-3. Open `result_url` from the terminal Job detail. The apiserver checks the
+2. Use `build/docker/grafana/dashboards/continuous-profiling.json` with the
+   existing summary data sources. To enable recordings, also provision
+   `build/docker/grafana/recording/datasource.yaml` in the data source directory.
+   Adjust the apiserver address and set its `Grafana.DashboardBaseURL`.
+3. Open `result_url` from the terminal Job detail and expand **OnCPU recording**.
+   The link sets **Recording ID**. Both sections share the dashboard time
+   range. **Task ID** and sample label filters apply only to the summary.
+   The apiserver checks the
    recording publication marker without loading blocks or querying the main
    index. The initial range covers the entire recording on the capture
    host's clock, including intervals without hits at either end. An absent
