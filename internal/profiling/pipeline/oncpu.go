@@ -89,18 +89,7 @@ func aggregateOnCPU(ctx context.Context, aggregator *aggregation.Aggregator, bat
 		if err != nil {
 			return fmt.Errorf("scale OnCPU hit %d: %w", i, err)
 		}
-		// Keep the original canonical label order. Neither TID nor time
-		// should split a stack that previously occupied a single row.
-		sample := aggregation.Sample{
-			UserFrames:   hit.UserFrames,
-			KernelFrames: hit.KernelFrames,
-			Value:        weight,
-			Labels: []types.ProfileLabel{
-				types.ProfileStringLabel(types.ProfileLabelComm, hit.Comm),
-				types.ProfileCPULabel(hit.CPU),
-				types.ProfilePIDLabel(hit.PID),
-			},
-		}
+		sample := aggregation.OnCPUSample(hit, weight)
 		if err := aggregator.Add(&sample); err != nil {
 			return fmt.Errorf("aggregate OnCPU hit %d: %w", i, err)
 		}

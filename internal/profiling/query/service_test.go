@@ -3107,6 +3107,63 @@ func TestSelectOnCPUAttribution(t *testing.T) {
 	}
 }
 
+func TestSelectOnCPUStackIdentity(t *testing.T) {
+	// An unavailable stack and a real frame with the same display name
+	// must remain distinct even though they look alike in the flame graph.
+	missing := oncpu.RecordedHit{
+		Hit:      oncpu.Hit{KernelObservedNS: 100, Comm: "decode", PID: 10, TID: 17, Count: 2},
+		WeightNS: 40_000_000,
+	}
+	named := missing
+	named.UserFrames = []types.ProfileFrame{{Name: "[stack unavailable]"}}
+	r := &oncpu.Recording{
+		Metadata: oncpu.Metadata{StartNS: 90, EndNS: 200}, FrequencyHz: 50,
+		Hits: []oncpu.RecordedHit{missing, named},
+	}
+	sel := OnCPUSelection{TimeBasis: "elapsed_ns", Start: 10, End: 11}
+	w, err := aggregateOnCPUSelection(t.Context(), r, sel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &w.Aggregated
+	if len(a.Samples) != 2 {
+		t.Fatalf("merged unavailable stack with named frame: %+v", a)
+	}
+	var empty, resolved int
+	for i := range a.Samples {
+		s := &a.Samples[i]
+		frames, split := window.AppendFrames(nil, a, s)
+		if s.Value != 40_000_000 || split != len(frames) {
+			t.Fatalf("bad weight or frame type: %+v", s)
+		}
+		switch {
+		case len(frames) == 0:
+			empty++
+		case slices.Equal(frames, named.UserFrames):
+			resolved++
+		default:
+			t.Fatalf("unexpected frames: %v", frames)
+		}
+	}
+	if empty != 1 || resolved != 1 {
+		t.Fatalf("empty=%d resolved=%d", empty, resolved)
+	}
+	// Both views use the same pprof data. Only the recording view includes
+	// the missing stack in its total.
+	p, err := window.BuildProfile(t.Context(), w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	summary, err := buildFlameGraph(t.Context(), p, 0, 0, flameGraphGroupingForType(w.ProfileType))
+	if err != nil || summary.Total != 40_000_000 {
+		t.Fatalf("summary graph: %v, %v", summary, err)
+	}
+	result, err := SelectOnCPU(t.Context(), r, sel)
+	if err != nil || result.Flamegraph.Total != 80_000_000 || len(r.Hits[0].UserFrames) != 0 {
+		t.Fatalf("recording graph: %v, %v", result, err)
+	}
+}
+
 func TestSelectOnCPUClock(t *testing.T) {
 	const (
 		wallMS = 1_735_732_800_000

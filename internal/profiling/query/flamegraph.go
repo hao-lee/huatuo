@@ -86,8 +86,13 @@ func buildFlameGraph(
 			stack = append(stack, funcName)
 		}
 
+		// Give a genuinely missing stack a display name only after aggregation.
+		// Invalid location references must never acquire a synthetic frame.
 		if len(stack) == 0 {
-			continue
+			if len(sample.LocationId) != 0 || grouping.missingStack == "" {
+				continue
+			}
+			stack = append(stack, grouping.missingStack)
 		}
 
 		if len(grouping.keys) != 0 {
