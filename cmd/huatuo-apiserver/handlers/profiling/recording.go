@@ -27,6 +27,7 @@ import (
 	"github.com/ccfos/huatuo/internal/httpserver/auth"
 	"github.com/ccfos/huatuo/internal/job"
 	"github.com/ccfos/huatuo/internal/log"
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/perfetto"
 	profilequery "github.com/ccfos/huatuo/internal/profiling/query"
 	profilingdomain "github.com/ccfos/huatuo/pkg/profiling"
@@ -99,7 +100,7 @@ func (s *Service) RecordingFlameGraph(
 		return nil, err
 	}
 	var result *querierv1.SelectMergeStacktracesResponse
-	selectHits := func(readCtx context.Context, recording *perfetto.Recording) error {
+	selectHits := func(readCtx context.Context, recording *oncpu.Recording) error {
 		var err error
 		result, err = profilequery.SelectOnCPU(readCtx, recording, selection)
 		return err
@@ -123,7 +124,7 @@ func (s *Service) RecordingSeries(
 		return nil, err
 	}
 	var result *querierv1.SelectSeriesResponse
-	selectHits := func(readCtx context.Context, recording *perfetto.Recording) error {
+	selectHits := func(readCtx context.Context, recording *oncpu.Recording) error {
 		var err error
 		result, err = profilequery.SelectOnCPUSeries(readCtx, recording, selection, step)
 		return err
@@ -162,7 +163,7 @@ func (s *Service) withRecordingSelection(
 	ctx context.Context,
 	principal auth.Principal,
 	requestID string,
-	selectHits func(context.Context, *perfetto.Recording) error,
+	selectHits func(context.Context, *oncpu.Recording) error,
 ) error {
 	// Check the current Job even when a different caller already loaded it.
 	currentJob, err := s.recordingJob(ctx, principal, requestID)
@@ -215,7 +216,7 @@ type recordingLoad struct {
 	ready  chan struct{}
 
 	// Immutable after ready closes.
-	recording *perfetto.Recording
+	recording *oncpu.Recording
 	err       error
 }
 
@@ -237,7 +238,7 @@ func (r *recordingReader) reserve() bool {
 	}
 }
 
-func (r *recordingReader) read(ctx context.Context, id string) ([]byte, *perfetto.Recording, error) {
+func (r *recordingReader) read(ctx context.Context, id string) ([]byte, *oncpu.Recording, error) {
 	data, err := r.source.ReadOnCPULimited(ctx, id, profilingdomain.MaxRecordingBytes)
 	if err != nil {
 		return nil, nil, err
@@ -252,7 +253,7 @@ func (r *recordingReader) read(ctx context.Context, id string) ([]byte, *perfett
 	return data, recording, nil
 }
 
-func (r *recordingReader) selectHits(ctx context.Context, id string, selectHits func(context.Context, *perfetto.Recording) error) error {
+func (r *recordingReader) selectHits(ctx context.Context, id string, selectHits func(context.Context, *oncpu.Recording) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

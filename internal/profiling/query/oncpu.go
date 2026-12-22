@@ -24,7 +24,7 @@ import (
 	"time"
 
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
-	"github.com/ccfos/huatuo/internal/profiling/perfetto"
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/window"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
@@ -70,7 +70,7 @@ type hitInterval struct {
 	lower, upper int64
 }
 
-func (selection OnCPUSelection) interval(ctx context.Context, recording *perfetto.Recording) (hitInterval, error) {
+func (selection OnCPUSelection) interval(ctx context.Context, recording *oncpu.Recording) (hitInterval, error) {
 	if err := ctx.Err(); err != nil {
 		return hitInterval{}, err
 	}
@@ -121,7 +121,7 @@ func (r hitInterval) contains(ts int64) (bool, error) {
 // All hit times are relative to the same boot, even across out-of-order batches.
 func SelectOnCPU(
 	ctx context.Context,
-	recording *perfetto.Recording,
+	recording *oncpu.Recording,
 	selection OnCPUSelection,
 ) (*querierv1.SelectMergeStacktracesResponse, error) {
 	interval, err := selection.interval(ctx, recording)
@@ -160,7 +160,7 @@ func SelectOnCPU(
 		// The pprof renderer skips empty stacks. Preserve their sampled weight
 		// using the same explicit placeholder as the Perfetto viewer.
 		if len(sample.UserFrames) == 0 && len(sample.KernelFrames) == 0 {
-			sample.UserFrames = []types.ProfileFrame{{Name: perfetto.MissingStack}}
+			sample.UserFrames = []types.ProfileFrame{{Name: "[stack unavailable]"}}
 		}
 		if err := agg.Add(&sample); err != nil {
 			return nil, err
@@ -183,7 +183,7 @@ func SelectOnCPU(
 // A stable realtime-minus-monotonic offset must satisfy every bracket.
 // Requiring snapshots around the capture avoids extrapolation and keeps
 // adding either offset to a validated hit within the signed timestamp range.
-func clockOffsetRange(meta *perfetto.Metadata) (int64, int64, error) {
+func clockOffsetRange(meta *oncpu.Metadata) (int64, int64, error) {
 	clocks := meta.Clocks
 	if len(clocks) < 2 || clocks[0].MonotonicNS > meta.StartNS || clocks[len(clocks)-1].MonotonicNS < meta.EndNS {
 		return 0, 0, ErrClockUncertain
@@ -214,7 +214,7 @@ func ValidateSeriesStep(stepSeconds float64) error {
 // A drag always selects the underlying hits again, independently of this step.
 func SelectOnCPUSeries(
 	ctx context.Context,
-	recording *perfetto.Recording,
+	recording *oncpu.Recording,
 	selection OnCPUSelection,
 	stepSeconds float64,
 ) (*querierv1.SelectSeriesResponse, error) {

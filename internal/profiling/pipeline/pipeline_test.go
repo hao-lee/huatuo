@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 
 	output "github.com/ccfos/huatuo/internal/profiling/formatter"
 	"github.com/ccfos/huatuo/internal/profiling/formatter/factory"
@@ -643,16 +644,16 @@ func TestNativeOnCPUBatchValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hit := OnCPUHit{PID: 12345, CPU: 0, Comm: "worker", Count: 1}
-	cpu := &OnCPUBatch{FrequencyHz: 99, Hits: []OnCPUHit{hit}}
+	hit := oncpu.Hit{PID: 12345, CPU: 0, Comm: "worker", Count: 1}
+	cpu := &OnCPUBatch{FrequencyHz: 99, Hits: []oncpu.Hit{hit}}
 	for name, batch := range map[string]*OnCPUBatch{
 		"nil":               nil,
 		"invalid drop":      {DroppedSamples: map[string]uint64{"unknown": 2}},
 		"zero frequency":    {Hits: cpu.Hits},
 		"invalid frequency": {FrequencyHz: 1_000_000_001, Hits: cpu.Hits},
-		"too many hits":     {FrequencyHz: 99, Hits: make([]OnCPUHit, MaxBatchSamples+1)},
-		"too many frames":   {FrequencyHz: 99, Hits: []OnCPUHit{{UserFrames: make([]types.ProfileFrame, MaxSampleFrames+1)}}},
-		"too much text":     {FrequencyHz: 99, Hits: []OnCPUHit{{Comm: strings.Repeat("x", MaxBatchTextBytes/2)}, {Comm: strings.Repeat("y", MaxBatchTextBytes/2)}}},
+		"too many hits":     {FrequencyHz: 99, Hits: make([]oncpu.Hit, MaxBatchSamples+1)},
+		"too many frames":   {FrequencyHz: 99, Hits: []oncpu.Hit{{UserFrames: make([]types.ProfileFrame, MaxSampleFrames+1)}}},
+		"too much text":     {FrequencyHz: 99, Hits: []oncpu.Hit{{Comm: strings.Repeat("x", MaxBatchTextBytes/2)}, {Comm: strings.Repeat("y", MaxBatchTextBytes/2)}}},
 	} {
 		if err := p.Enqueue(t.Context(), batch); err == nil {
 			t.Fatalf("accepted %s", name)
@@ -680,7 +681,7 @@ func TestNativeOnCPUBatchValidation(t *testing.T) {
 }
 
 func TestOnCPUHitTextSize(t *testing.T) {
-	hit := OnCPUHit{
+	hit := oncpu.Hit{
 		Comm: "worker", PID: 12345, CPU: 0,
 		UserFrames:   []types.ProfileFrame{{Name: "main", File: "work.c"}},
 		KernelFrames: []types.ProfileFrame{{Name: "sys_read"}},
@@ -697,14 +698,14 @@ func TestOnCPUHitTextSize(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, err := hit.TextSize(); err != nil || got != want {
+		if got, err := OnCPUHitTextSize(&hit); err != nil || got != want {
 			t.Fatalf("CPU %d: bytes=%d want %d err=%v", cpu, got, want, err)
 		}
 	}
 }
 
 func TestOnCPUWeightOverflow(t *testing.T) {
-	for _, hits := range [][]OnCPUHit{
+	for _, hits := range [][]oncpu.Hit{
 		{{Count: math.MaxInt64}},
 		{{Count: math.MaxInt64 / 2}, {Count: 1}},
 	} {

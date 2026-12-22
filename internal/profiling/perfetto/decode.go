@@ -19,11 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"time"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	pb "github.com/ccfos/huatuo/internal/profiling/perfetto/internal/tracepb"
 	"github.com/ccfos/huatuo/internal/profiling/window"
 	"github.com/ccfos/huatuo/pkg/types"
@@ -31,7 +31,7 @@ import (
 
 // DecodeOnCPU accepts a complete Huatuo capture, not arbitrary Perfetto traces.
 // Resolve references in packet order before a query reorders hits by timestamp.
-func DecodeOnCPU(data []byte) (*Recording, error) {
+func DecodeOnCPU(data []byte) (*oncpu.Recording, error) {
 	return DecodeOnCPULimited(context.Background(), data, math.MaxInt)
 }
 
@@ -40,9 +40,9 @@ var ErrTooManyHits = errors.New("OnCPU capture exceeds the hit limit")
 
 // DecodeOnCPULimited stops at the first excess hit or request cancellation.
 // A failed decode never returns a partially populated recording.
-func DecodeOnCPULimited(ctx context.Context, data []byte, maxHits int) (*Recording, error) {
-	var r Recording
-	var batch *dictionary
+func DecodeOnCPULimited(ctx context.Context, data []byte, maxHits int) (*oncpu.Recording, error) {
+	var r oncpu.Recording
+	var batch *decodingDictionary
 	var clocks []*pb.ClockSnapshot
 	defaults := pb.OnCPUDefaults()
 	for len(data) != 0 {
@@ -68,10 +68,10 @@ func DecodeOnCPULimited(ctx context.Context, data []byte, maxHits int) (*Recordi
 			if len(data) != 0 {
 				return nil, fmt.Errorf("unexpected data after OnCPU footer")
 			}
-			if err := r.readFooter(clocks, attrs); err != nil {
+			if err := readFooter(&r, clocks, attrs); err != nil {
 				return nil, err
 			}
-			if err := r.validateHits(); err != nil {
+			if err := validateHits(&r); err != nil {
 				return nil, err
 			}
 			return &r, nil
@@ -88,7 +88,7 @@ func DecodeOnCPULimited(ctx context.Context, data []byte, maxHits int) (*Recordi
 				return nil, fmt.Errorf("invalid OnCPU dictionary or sampling defaults")
 			}
 			var err error
-			batch, err = newDictionary(packet.InternedData)
+			batch, err = newDecodingDictionary(packet.InternedData)
 			if err != nil {
 				return nil, err
 			}
@@ -119,8 +119,11 @@ func DecodeOnCPULimited(ctx context.Context, data []byte, maxHits int) (*Recordi
 	return nil, fmt.Errorf("missing OnCPU recording footer")
 }
 
-func (r *Recording) validateHits() error {
-	period := int64(time.Second) / int64(r.FrequencyHz)
+func validateHits(r *oncpu.Recording) error {
+	period, err := oncpu.PeriodNS(r.FrequencyHz)
+	if err != nil {
+		return err
+	}
 	for i := range r.Hits {
 		h := &r.Hits[i]
 		if h.KernelObservedNS < r.StartNS || h.KernelObservedNS > r.EndNS {
@@ -139,15 +142,15 @@ type (
 	stack    struct{ user, kernel []types.ProfileFrame }
 )
 
-type dictionary struct {
+type decodingDictionary struct {
 	names   map[threadID]string
 	threads []threadID
 	cpus    []uint32
 	stacks  []stack
 }
 
-func newDictionary(data *pb.InternedData) (*dictionary, error) {
-	d := &dictionary{names: make(map[threadID]string)}
+func newDecodingDictionary(data *pb.InternedData) (*decodingDictionary, error) {
+	d := &decodingDictionary{names: make(map[threadID]string)}
 	for i, task := range data.StackSampleTaskContexts {
 		if task.Iid != uint64(i+1) {
 			return nil, fmt.Errorf("invalid task context ID %d", task.Iid)
@@ -212,23 +215,26 @@ func newDictionary(data *pb.InternedData) (*dictionary, error) {
 	return d, nil
 }
 
-func (d *dictionary) hit(s *pb.StackSample, ns uint64) (Hit, error) {
+func (d *decodingDictionary) hit(s *pb.StackSample, ns uint64) (oncpu.RecordedHit, error) {
 	if s == nil || s.TaskContextIid == 0 || s.TaskContextIid > uint64(len(d.threads)) ||
 		s.ExecutionContextIid == 0 || s.ExecutionContextIid > uint64(len(d.cpus)) ||
 		s.CallstackIid == 0 || s.CallstackIid > uint64(len(d.stacks)) {
-		return Hit{}, fmt.Errorf("missing thread, CPU or stack reference")
+		return oncpu.RecordedHit{}, fmt.Errorf("missing thread, CPU or stack reference")
 	}
 	if len(s.FollowerWeights) != 1 || s.FollowerWeights[0] == 0 || s.FollowerWeights[0] > math.MaxInt64 || s.PrimaryWeight > math.MaxInt64 {
-		return Hit{}, fmt.Errorf("invalid count or weight")
+		return oncpu.RecordedHit{}, fmt.Errorf("invalid count or weight")
 	}
 	task := d.threads[s.TaskContextIid-1]
 	name, ok := d.names[task]
 	if !ok {
-		return Hit{}, fmt.Errorf("missing thread name for PID %d TID %d", task.pid, task.tid)
+		return oncpu.RecordedHit{}, fmt.Errorf("missing thread name for PID %d TID %d", task.pid, task.tid)
 	}
 	path := &d.stacks[s.CallstackIid-1]
-	return Hit{
-		KernelObservedNS: ns, CPU: d.cpus[s.ExecutionContextIid-1], PID: task.pid, TID: task.tid, Comm: name,
-		UserFrames: path.user, KernelFrames: path.kernel, Count: int64(s.FollowerWeights[0]), WeightNS: int64(s.PrimaryWeight),
+	return oncpu.RecordedHit{
+		Hit: oncpu.Hit{
+			KernelObservedNS: ns, CPU: d.cpus[s.ExecutionContextIid-1], PID: task.pid, TID: task.tid, Comm: name,
+			UserFrames: path.user, KernelFrames: path.kernel, Count: int64(s.FollowerWeights[0]),
+		},
+		WeightNS: int64(s.PrimaryWeight),
 	}, nil
 }

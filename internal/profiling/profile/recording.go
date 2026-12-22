@@ -24,10 +24,11 @@ import (
 	"time"
 
 	output "github.com/ccfos/huatuo/internal/profiling/formatter"
-	"github.com/ccfos/huatuo/internal/profiling/perfetto/oncpu"
+	"github.com/ccfos/huatuo/internal/profiling/perfetto"
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	"github.com/ccfos/huatuo/internal/toolstream"
 	"github.com/ccfos/huatuo/pkg/profiling"
+	"github.com/ccfos/huatuo/pkg/types"
 )
 
 // At 512 busy CPUs and 99 Hz a 100 ms burst takes about 20 full batches.
@@ -90,6 +91,9 @@ func (r *recordingOutput) enqueue(ctx context.Context, batch *pipeline.OnCPUBatc
 	}
 	if err := batch.Validate(); err != nil {
 		return err
+	}
+	if len(batch.Hits) != 0 && batch.FrequencyHz != r.task.frequencyHz {
+		return fmt.Errorf("OnCPU frequency changed from %d to %d Hz", r.task.frequencyHz, batch.FrequencyHz)
 	}
 	if len(batch.Hits) > profiling.MaxRecordingHits-r.hits {
 		return fmt.Errorf("OnCPU recording exceeds %d hits", profiling.MaxRecordingHits)
@@ -163,7 +167,7 @@ func (r *recordingOutput) record(ctx context.Context) error {
 		ctx: ctx, client: r.client, digest: sha256.New(),
 		pending: make([]byte, 0, profiling.MaxRecordingFrameBytes),
 	}
-	encoder, err := oncpu.NewEncoder(w, r.task.frequencyHz)
+	encoder, err := perfetto.NewOnCPUEncoder(w, r.task.frequencyHz)
 	if err != nil {
 		return err
 	}
@@ -180,7 +184,7 @@ consume:
 			if !ok {
 				break consume
 			}
-			if err := encoder.WriteBatch(batch); err != nil {
+			if err := encoder.WriteBatch(batch.Hits, batch.DroppedSamples[types.DropReasonCollection]); err != nil {
 				return fmt.Errorf("encode OnCPU batch: %w", err)
 			}
 		}

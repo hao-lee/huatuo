@@ -12,31 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package oncpu adapts native profiling batches to Perfetto packets.
-package oncpu
+package perfetto
 
 import (
 	"fmt"
 	"io"
 	"math"
 	"slices"
-	"time"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/ccfos/huatuo/internal/profiling/perfetto"
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	pb "github.com/ccfos/huatuo/internal/profiling/perfetto/internal/tracepb"
-	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	"github.com/ccfos/huatuo/internal/profiling/window"
 	"github.com/ccfos/huatuo/pkg/types"
 )
 
-// Encoder writes one capture. It never owns the destination or the input batches.
+// OnCPUEncoder writes one capture. It never owns the destination or the input batches.
 // After an error the producer must discard the partial stream.
-type Encoder struct {
+type OnCPUEncoder struct {
 	dst             io.Writer
+	periodNS        int64
 	frequencyHz     int
 	hits, dropped   uint64
 	firstNS, lastNS uint64
@@ -44,41 +42,38 @@ type Encoder struct {
 	err             error
 }
 
-func NewEncoder(dst io.Writer, frequencyHz int) (*Encoder, error) {
-	if dst == nil || frequencyHz <= 0 || frequencyHz > int(time.Second) {
-		return nil, fmt.Errorf("OnCPU encoder requires a writer and a sampling frequency in [1, 1000000000] Hz")
+func NewOnCPUEncoder(dst io.Writer, frequencyHz int) (*OnCPUEncoder, error) {
+	if dst == nil {
+		return nil, fmt.Errorf("OnCPU encoder requires a writer")
 	}
-	return &Encoder{dst: dst, frequencyHz: frequencyHz, firstNS: math.MaxUint64}, nil
+	periodNS, err := oncpu.PeriodNS(frequencyHz)
+	if err != nil {
+		return nil, err
+	}
+	return &OnCPUEncoder{dst: dst, frequencyHz: frequencyHz, periodNS: periodNS, firstNS: math.MaxUint64}, nil
 }
 
-func (e *Encoder) WriteBatch(batch *pipeline.OnCPUBatch) error {
+// WriteBatch borrows one bounded slice of hits. A loss report may arrive
+// by itself, including after the last non-empty batch.
+func (e *OnCPUEncoder) WriteBatch(hits []oncpu.Hit, dropped uint64) error {
 	if e.err != nil {
 		return e.err
 	}
-	e.err = e.writeBatch(batch)
+	if dropped > math.MaxUint64-e.dropped {
+		e.err = fmt.Errorf("OnCPU loss count overflow")
+		return e.err
+	}
+	e.dropped += dropped
+	if len(hits) != 0 {
+		e.err = e.writeHits(hits)
+	}
 	return e.err
 }
 
-func (e *Encoder) writeBatch(batch *pipeline.OnCPUBatch) error {
-	if batch == nil || len(batch.Hits) > pipeline.MaxBatchSamples {
-		return fmt.Errorf("missing or oversized OnCPU batch")
-	}
-	for reason, n := range batch.DroppedSamples {
-		if reason != types.DropReasonCollection || n > math.MaxUint64-e.dropped {
-			return fmt.Errorf("invalid OnCPU loss report %q: %d", reason, n)
-		}
-		e.dropped += n
-	}
-	if len(batch.Hits) == 0 {
-		return nil
-	}
-	if batch.FrequencyHz != e.frequencyHz {
-		return fmt.Errorf("OnCPU frequency changed from %d to %d Hz", e.frequencyHz, batch.FrequencyHz)
-	}
-
+func (e *OnCPUEncoder) writeHits(hits []oncpu.Hit) error {
 	// Reset Perfetto incremental state at the batch boundary. IDs and buffers
 	// cannot accumulate across a long capture or refer to a released batch.
-	d := dictionary{
+	d := encodingDictionary{
 		frames: make(map[frameKey]uint64), stacks: make(map[string]uint64),
 		threads: make(map[threadID]uint64), cpus: make(map[uint32]uint64),
 	}
@@ -90,18 +85,14 @@ func (e *Encoder) writeBatch(batch *pipeline.OnCPUBatch) error {
 	payload := &pb.TracePacket_StackSample{StackSample: sample}
 	marshal := proto.MarshalOptions{}
 	// Most packets carry only a timestamp, three IDs and two weights.
-	e.buf = slices.Grow(e.buf[:0], len(batch.Hits)*32)
+	e.buf = slices.Grow(e.buf[:0], len(hits)*32)
 	names := make(map[threadID]string)
-	period := int64(time.Second) / int64(e.frequencyHz)
-	for i := range batch.Hits {
-		h := &batch.Hits[i]
-		if len(h.UserFrames) > pipeline.MaxSampleFrames || len(h.KernelFrames) > pipeline.MaxSampleFrames {
-			return fmt.Errorf("OnCPU stack at hit %d exceeds %d frames", i, pipeline.MaxSampleFrames)
-		}
+	for i := range hits {
+		h := &hits[i]
 		if h.Count <= 0 || h.PID > math.MaxInt32 || h.TID > math.MaxInt32 || !utf8.ValidString(h.Comm) {
 			return fmt.Errorf("invalid OnCPU identity, name or count at hit %d", i)
 		}
-		weight, err := window.ScaleValue(h.Count, period)
+		weight, err := window.ScaleValue(h.Count, e.periodNS)
 		if err != nil {
 			return fmt.Errorf("scale OnCPU hit %d: %w", i, err)
 		}
@@ -134,7 +125,7 @@ func (e *Encoder) writeBatch(batch *pipeline.OnCPUBatch) error {
 		e.firstNS = min(e.firstNS, h.KernelObservedNS)
 		e.lastNS = max(e.lastNS, h.KernelObservedNS)
 	}
-	e.hits += uint64(len(batch.Hits))
+	e.hits += uint64(len(hits))
 	trace.Packet[0] = &pb.TracePacket{
 		TrustedPacketSequenceId: 1, SequenceFlags: pb.ResetState,
 		TracePacketDefaults: pb.OnCPUDefaults(), InternedData: &d.data,
@@ -150,7 +141,7 @@ func (e *Encoder) writeBatch(batch *pipeline.OnCPUBatch) error {
 }
 
 // Finish writes the actual capture bounds, not the first and last hit times.
-func (e *Encoder) Finish(m *perfetto.Metadata) error {
+func (e *OnCPUEncoder) Finish(m *oncpu.Metadata) error {
 	if e.err != nil {
 		return e.err
 	}
@@ -158,14 +149,18 @@ func (e *Encoder) Finish(m *perfetto.Metadata) error {
 	if m == nil || (e.hits != 0 && (m.StartNS > e.firstNS || m.EndNS < e.lastNS)) {
 		return fmt.Errorf("missing OnCPU metadata or hits outside capture range")
 	}
-	end, err := m.MarshalFooter(e.frequencyHz, e.hits, e.dropped)
+	trace, err := footer(m, e.frequencyHz, e.hits, e.dropped)
+	if err != nil {
+		return err
+	}
+	end, err := proto.Marshal(trace)
 	if err != nil {
 		return err
 	}
 	return e.write(end)
 }
 
-func (e *Encoder) write(data []byte) error {
+func (e *OnCPUEncoder) write(data []byte) error {
 	n, err := e.dst.Write(data)
 	if err != nil {
 		return fmt.Errorf("write OnCPU trace: %w", err)
@@ -176,15 +171,12 @@ func (e *Encoder) write(data []byte) error {
 	return nil
 }
 
-type (
-	threadID struct{ pid, tid uint32 }
-	frameKey struct {
-		frame types.ProfileFrame
-		kind  uint32
-	}
-)
+type frameKey struct {
+	frame types.ProfileFrame
+	kind  uint32
+}
 
-type dictionary struct {
+type encodingDictionary struct {
 	data    pb.InternedData
 	frames  map[frameKey]uint64
 	stacks  map[string]uint64
@@ -194,7 +186,7 @@ type dictionary struct {
 	key     []byte
 }
 
-func (d *dictionary) thread(t threadID) uint64 {
+func (d *encodingDictionary) thread(t threadID) uint64 {
 	if id := d.threads[t]; id != 0 {
 		return id
 	}
@@ -204,7 +196,7 @@ func (d *dictionary) thread(t threadID) uint64 {
 	return id
 }
 
-func (d *dictionary) cpu(cpu uint32) uint64 {
+func (d *encodingDictionary) cpu(cpu uint32) uint64 {
 	if id := d.cpus[cpu]; id != 0 {
 		return id
 	}
@@ -214,7 +206,7 @@ func (d *dictionary) cpu(cpu uint32) uint64 {
 	return id
 }
 
-func (d *dictionary) stack(h *pipeline.OnCPUHit) (uint64, error) {
+func (d *encodingDictionary) stack(h *oncpu.Hit) (uint64, error) {
 	d.ids = d.ids[:0]
 	d.key = d.key[:0]
 	for part, frames := range [2][]types.ProfileFrame{h.UserFrames, h.KernelFrames} {
