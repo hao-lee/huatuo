@@ -133,6 +133,7 @@ func setContinuousProfilingViewParams(values url.Values, selector *Selector) boo
 		return false
 	}
 	values.Del("var-sample_filters")
+	values.Del("var-recording_id")
 	values.Set("orgId", "1")
 	values.Set("from", strconv.FormatInt(filter.StartTime.UnixMilli(), 10))
 	values.Set("to", strconv.FormatInt(filter.EndTime.UnixMilli(), 10))

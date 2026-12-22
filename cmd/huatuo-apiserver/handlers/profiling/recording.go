@@ -158,10 +158,10 @@ func (s *Service) recordingURL(ctx context.Context, j *job.Job) *string {
 	if bounds == nil || bounds.EndUnixNS/ms >= math.MaxInt64/ms {
 		return nil
 	}
-	view := grafana.DashboardURL(base, "huatuo-oncpu-recording", url.Values{
-		"var-task_id": {j.ID},
-		"from":        {strconv.FormatInt(bounds.StartUnixNS/ms, 10)},
-		"to":          {strconv.FormatInt(bounds.EndUnixNS/ms+1, 10)},
+	view := grafana.DashboardURL(base, string(profilequery.ViewPanelContinuousProfiling), url.Values{
+		"var-recording_id": {j.ID},
+		"from":             {strconv.FormatInt(bounds.StartUnixNS/ms, 10)},
+		"to":               {strconv.FormatInt(bounds.EndUnixNS/ms+1, 10)},
 	})
 	return &view
 }

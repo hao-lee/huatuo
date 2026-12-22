@@ -494,7 +494,7 @@ func TestRecordingURL(t *testing.T) {
 			source.checked = ""
 			got, err := s.ResultURL(t.Context(), task)
 			if err != nil || source.checked != task.ID || (got != nil) != published ||
-				(got != nil && *got != "https://grafana.example/team/d/huatuo-oncpu-recording?from=14000&to=17001&var-task_id=task") {
+				(got != nil && *got != "https://grafana.example/team/d/continuous-profiling?from=14000&to=17001&var-recording_id=task") {
 				t.Fatalf("outcome=%s published=%v, URL=%v, err=%v", outcome, published, got, err)
 			}
 		}

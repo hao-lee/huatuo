@@ -2883,12 +2883,12 @@ func TestViewURLPreservesSelectionAndOmitsUnsupportedConditions(t *testing.T) {
 		t.Fatalf("view URL changed selection or escaped label incorrectly: %s", raw)
 	}
 	selection.SampleMatchers = nil
-	raw, err = BuildViewURL("https://profiles.example/d?var-sample_filters=stale&var-task_id=old", ViewPanelContinuousProfiling, selection)
+	raw, err = BuildViewURL("https://profiles.example/d?var-sample_filters=stale&var-task_id=old&var-recording_id=unrelated", ViewPanelContinuousProfiling, selection)
 	if err != nil {
 		t.Fatal(err)
 	}
 	parsed, err = url.Parse(raw)
-	if err != nil || parsed.Query().Has("var-sample_filters") || parsed.Query().Get("var-task_id") != "task-a" {
+	if err != nil || parsed.Query().Has("var-sample_filters") || parsed.Query().Has("var-recording_id") || parsed.Query().Get("var-task_id") != "task-a" {
 		t.Fatalf("view URL retained stale selection parameters: %q, %v", raw, err)
 	}
 	selection.DocumentFilter.Window = &observation.TimeRange{
