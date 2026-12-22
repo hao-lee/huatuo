@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"math"
 	"strconv"
 	"strings"
 
@@ -35,6 +36,12 @@ import (
 // The block boundaries are part of the v1 retry contract, independent of
 // transport frame sizes. A retry must address the same bytes by the same ID.
 const recordingBlockSize = 1 << 20
+
+var (
+	// ErrRecordingNotPublished is distinct from a missing block of an existing publication.
+	ErrRecordingNotPublished = fmt.Errorf("recording publication: %w", driver.ErrNotFound)
+	ErrRecordingTooLarge     = errors.New("recording exceeds the read limit")
+)
 
 type RecordingStore struct {
 	documents *storage.Store[*recordingDocument]
@@ -225,17 +232,28 @@ func (w *RecordingWriter) Commit(ctx context.Context, totalBytes int64, digest s
 // ReadOnCPU returns the original bytes only after validating the publication
 // and every block. Direct GETs do not depend on index refresh or shard order.
 func (s *RecordingStore) ReadOnCPU(ctx context.Context, taskID string) ([]byte, error) {
+	return s.ReadOnCPULimited(ctx, taskID, math.MaxInt64)
+}
+
+// ReadOnCPULimited checks the size in the publication before fetching any blocks.
+func (s *RecordingStore) ReadOnCPULimited(ctx context.Context, taskID string, maxBytes int64) ([]byte, error) {
 	key, err := onCPUKey(taskID)
 	if err != nil {
 		return nil, err
 	}
 	prefix := key.prefix()
 	publication, err := s.documents.Get(ctx, prefix+"published")
+	if errors.Is(err, driver.ErrNotFound) {
+		return nil, ErrRecordingNotPublished
+	}
 	if err != nil {
 		return nil, fmt.Errorf("get recording publication: %w", err)
 	}
 	if publication.recordingKey != key || publication.BlockNo != nil {
 		return nil, errors.New("wrong recording publication")
+	}
+	if publication.TotalBytes > maxBytes {
+		return nil, ErrRecordingTooLarge
 	}
 	// Do not reserve memory from an unverified total in storage.
 	var data []byte

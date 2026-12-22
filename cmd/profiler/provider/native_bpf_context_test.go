@@ -1424,6 +1424,22 @@ func onCPURecording(t testing.TB, events []any, frequencyHz int, dropped uint64,
 	}
 }
 
+func TestNativeOnCPUPerfettoDecodeLimits(t *testing.T) {
+	var buf bytes.Buffer
+	onCPURecording(t, []any{onCPUEvent(100, 17), onCPUEvent(120, 17)}, 50, 0, &buf)
+	if r, err := perfetto.DecodeOnCPULimited(t.Context(), buf.Bytes(), 2); err != nil || len(r.Hits) != 2 {
+		t.Fatalf("exact limit: %v, %v", r, err)
+	}
+	if r, err := perfetto.DecodeOnCPULimited(t.Context(), buf.Bytes(), 1); r != nil || !errors.Is(err, perfetto.ErrTooManyHits) {
+		t.Fatalf("excess hit: %v, %v", r, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if r, err := perfetto.DecodeOnCPULimited(ctx, buf.Bytes(), 2); r != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled: %v, %v", r, err)
+	}
+}
+
 func TestNativeOnCPUPerfettoSelection(t *testing.T) {
 	for _, tids := range [][2]uint32{{17, 18}, {18, 17}} {
 		events := []any{onCPUEvent(120, tids[1]), onCPUEvent(100, tids[0])}
