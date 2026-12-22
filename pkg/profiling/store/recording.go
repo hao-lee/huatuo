@@ -31,6 +31,7 @@ import (
 
 	"github.com/ccfos/huatuo/internal/storage"
 	"github.com/ccfos/huatuo/internal/storage/driver"
+	"github.com/ccfos/huatuo/pkg/profiling"
 )
 
 // The block boundaries are part of the v1 retry contract, independent of
@@ -177,6 +178,10 @@ func (s *RecordingStore) NewOnCPUWriter(taskID string) (*RecordingWriter, error)
 func (w *RecordingWriter) Append(ctx context.Context, data []byte) error {
 	if w.closed {
 		return errors.New("recording writer closed")
+	}
+	if int64(len(data)) > profiling.MaxRecordingBytes-w.total {
+		w.closed = true
+		return ErrRecordingTooLarge
 	}
 	_, _ = w.digest.Write(data)
 	w.total += int64(len(data))
