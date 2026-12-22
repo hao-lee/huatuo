@@ -1,0 +1,29 @@
+name: OnCPU single result
+on:
+  push:
+    branches: [profiler-oncpu-single-ci]
+permissions:
+  contents: read
+jobs:
+  generate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+      - name: Generate API artifacts from the two specifications
+        run: |
+          make -f Makefile -f - apis-only <<'MAKE'
+          apis-only:
+          	@set -eu; $(call generate-openapi,.)
+          MAKE
+          git diff --stat -- apis
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apis
+          path: |
+            apis/v1/**/*.gen.go
+            apis/v1/**/*.gen.json
+          if-no-files-found: error
+          retention-days: 1
