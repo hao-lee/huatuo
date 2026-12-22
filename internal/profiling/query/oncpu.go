@@ -124,6 +124,28 @@ func SelectOnCPU(
 	recording *oncpu.Recording,
 	selection OnCPUSelection,
 ) (*querierv1.SelectMergeStacktracesResponse, error) {
+	selected, err := aggregateOnCPUSelection(ctx, recording, selection)
+	if err != nil {
+		return nil, err
+	}
+	profile, err := window.BuildProfile(ctx, selected)
+	if err != nil {
+		return nil, err
+	}
+	grouping := flameGraphGroupingForType(profiling.ProfileTypeCpuSample)
+	grouping.missingStack = "[stack unavailable]"
+	graph, err := buildFlameGraph(ctx, profile, 0, selection.MaxNodes, grouping)
+	if err != nil {
+		return nil, err
+	}
+	return &querierv1.SelectMergeStacktracesResponse{Flamegraph: graph}, nil
+}
+
+func aggregateOnCPUSelection(
+	ctx context.Context,
+	recording *oncpu.Recording,
+	selection OnCPUSelection,
+) (*types.AggregationWindow, error) {
 	interval, err := selection.interval(ctx, recording)
 	if err != nil {
 		return nil, err
@@ -149,35 +171,13 @@ func SelectOnCPU(
 		if err != nil {
 			return nil, err
 		}
-		sample := aggregation.Sample{
-			UserFrames: hit.UserFrames, KernelFrames: hit.KernelFrames, Value: hit.WeightNS,
-			Labels: []types.ProfileLabel{
-				types.ProfileStringLabel(types.ProfileLabelComm, hit.Comm),
-				types.ProfileCPULabel(hit.CPU),
-				types.ProfilePIDLabel(hit.PID),
-			},
-		}
-		// The pprof renderer skips empty stacks. Preserve their sampled weight
-		// using the same explicit placeholder as the Perfetto viewer.
-		if len(sample.UserFrames) == 0 && len(sample.KernelFrames) == 0 {
-			sample.UserFrames = []types.ProfileFrame{{Name: "[stack unavailable]"}}
-		}
-		if err := agg.Add(&sample); err != nil {
+		if err := aggregation.AddOnCPUHit(agg, &hit.Hit, hit.WeightNS); err != nil {
 			return nil, err
 		}
 	}
-	profile, err := window.BuildProfile(ctx, &types.AggregationWindow{
+	return &types.AggregationWindow{
 		ProfileType: profiling.ProfileTypeCpuSample, Aggregated: agg.Drain(),
-	})
-	if err != nil {
-		return nil, err
-	}
-	grouping := flameGraphGroupingForType(profiling.ProfileTypeCpuSample)
-	graph, err := buildFlameGraph(ctx, profile, 0, selection.MaxNodes, grouping)
-	if err != nil {
-		return nil, err
-	}
-	return &querierv1.SelectMergeStacktracesResponse{Flamegraph: graph}, nil
+	}, nil
 }
 
 // A stable realtime-minus-monotonic offset must satisfy every bracket.

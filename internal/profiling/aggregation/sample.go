@@ -14,7 +14,10 @@
 
 package aggregation
 
-import "github.com/ccfos/huatuo/pkg/types"
+import (
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
+	"github.com/ccfos/huatuo/pkg/types"
+)
 
 // Sample contains root-to-leaf frames and normalized labels. Value is already
 // expressed in the unit selected by the pipeline's fixed ProfileType.
@@ -23,4 +26,19 @@ type Sample struct {
 	KernelFrames []types.ProfileFrame
 	Labels       []types.ProfileLabel
 	Value        int64
+}
+
+// AddOnCPUHit groups by the original window labels, excluding time and TID.
+// Consume the sample here so the temporary label slice stays on the stack.
+func AddOnCPUHit(agg *Aggregator, hit *oncpu.Hit, weightNS int64) error {
+	return agg.Add(&Sample{
+		UserFrames:   hit.UserFrames,
+		KernelFrames: hit.KernelFrames,
+		Value:        weightNS,
+		Labels: []types.ProfileLabel{
+			types.ProfileStringLabel(types.ProfileLabelComm, hit.Comm),
+			types.ProfileCPULabel(hit.CPU),
+			types.ProfilePIDLabel(hit.PID),
+		},
+	})
 }
