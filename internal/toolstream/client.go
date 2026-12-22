@@ -29,6 +29,8 @@ import (
 const DefaultSendTimeout = 5 * time.Second
 
 var (
+	// ErrCommitUnconfirmed indicates a missing or invalid reply after a commit.
+	ErrCommitUnconfirmed = transport.ErrCommitUnconfirmed
 	// ErrOutputTimeout indicates output interrupted by an expired deadline.
 	ErrOutputTimeout = errors.New("toolstream: output timed out")
 	// ErrOutputCanceled indicates output interrupted by cancellation.
