@@ -19,9 +19,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -39,10 +41,13 @@ import (
 	"github.com/ccfos/huatuo/internal/httpserver"
 	"github.com/ccfos/huatuo/internal/job"
 	"github.com/ccfos/huatuo/internal/profiling/perfetto"
+	"github.com/ccfos/huatuo/internal/profiling/perfetto/oncpu"
+	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	"github.com/ccfos/huatuo/internal/toolstream"
 	"github.com/ccfos/huatuo/pkg/observation"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/profiling/store"
+	"github.com/ccfos/huatuo/pkg/types"
 )
 
 // Control only the Job lifecycle. A separate real Agent receives both streams.
@@ -351,5 +356,84 @@ func checkSelectionError(t *testing.T, body []byte, want apiv1.ErrorCode) {
 	var result apiv1.ErrorResponse
 	if err := json.Unmarshal(body, &result); err != nil || result.Error.Code != want {
 		t.Fatalf("expected %s, got %s (%v)", want, body, err)
+	}
+}
+
+// TestResourceFixtures seeds the private database before the API server starts.
+// Only the Job lifecycle is simulated. The actual Agent publishes every trace.
+func TestResourceFixtures(t *testing.T) {
+	dsn := os.Getenv("RESOURCE_WORK")
+	if dsn == "" {
+		t.Skip("requires isolated CI VM")
+	}
+	ctx := t.Context()
+	policy := job.Policy{MaxJobsPerHost: 10, MaxTotalJobs: 10}
+	jobs, err := job.NewManager(ctx, resultNode{}, &job.ManagerConfig{
+		StoreDSN: filepath.Join(dsn, "jobs.db"), ProfilingPolicy: policy, TracingPolicy: policy,
+		StatusPollInterval: 20 * time.Millisecond, PendingTimeout: time.Minute, CompletionGracePeriod: time.Minute,
+		NodeUnavailableGracePeriod: time.Second, JobRetentionPeriod: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := jobs.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	}()
+	const start = uint64(1_000_000_000)
+	const wall = uint64(1_735_732_800_000_000_000)
+	const duration = uint64(10 * time.Second)
+	for _, c := range []struct {
+		name         string
+		cpus, stacks int
+	}{
+		{"small", 1, 1}, {"simple", 64, 1}, {"medium0", 64, 128}, {"medium1", 64, 128},
+		{"medium2", 64, 128}, {"medium3", 64, 128}, {"large", 256, 128},
+	} {
+		task, err := jobs.Create(ctx, &job.CreateRequest{
+			UserID: "owner", Hostname: "synthetic", Duration: 10 * time.Second, Scope: observation.ScopeTypeHost,
+			Spec: job.Spec{Profiling: &profiling.Spec{Type: profiling.TypeCPU, Language: profiling.LanguageC,
+				Mode: profiling.ModeOnCPU, WithRecording: true}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitForJob(t, jobs, task.ID, job.StatusTerminal, job.OutcomeCompleted)
+		var buf bytes.Buffer
+		enc, err := oncpu.NewEncoder(&buf, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths := make([][]types.ProfileFrame, c.stacks)
+		for i := range paths {
+			for j := range 8 {
+				paths[i] = append(paths[i], types.ProfileFrame{Name: fmt.Sprintf("worker_%d_%03d", j, i>>(7-j))})
+			}
+		}
+		for i := 0; i < c.cpus*1000; {
+			b := pipeline.OnCPUBatch{FrequencyHz: 100}
+			for range min(256, c.cpus*1000-i) {
+				tick, cpu := i/c.cpus, i%c.cpus
+				b.Hits = append(b.Hits, pipeline.OnCPUHit{KernelObservedNS: start + uint64(5+tick*10)*1_000_000,
+					Count: 1, CPU: uint32(cpu), PID: 10, TID: uint32(100 + cpu), Comm: "worker",
+					UserFrames: paths[(tick+cpu)%c.stacks]})
+				i++
+			}
+			if err := enc.WriteBatch(&b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := enc.Finish(&perfetto.Metadata{TaskID: task.ID, HostID: "host", BootID: "boot", StartNS: start, EndNS: start + duration,
+			Clocks: []perfetto.ClockSnapshot{
+				{MonotonicNS: start, RealtimeBeforeNS: wall, RealtimeAfterNS: wall},
+				{MonotonicNS: start + duration, RealtimeBeforeNS: wall + duration, RealtimeAfterNS: wall + duration},
+			}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := sendRecording(ctx, task.ID, buf.Bytes(), true); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Printf("FIXTURE %s %s %d %d %d\n", c.name, task.ID, c.cpus, c.stacks, buf.Len())
 	}
 }

@@ -1,0 +1,34 @@
+diff --git a/cmd/huatuo-apiserver/handlers/profiling/recording.go b/cmd/huatuo-apiserver/handlers/profiling/recording.go
+index 3148ab17..d94adc29 100644
+--- a/cmd/huatuo-apiserver/handlers/profiling/recording.go
++++ b/cmd/huatuo-apiserver/handlers/profiling/recording.go
+@@ -21,0 +22 @@ import (
++	"os"
+@@ -226,0 +228 @@ func (r *recordingReader) read(ctx context.Context, id string) ([]byte, *perfett
++	start := time.Now()
+@@ -230,0 +233 @@ func (r *recordingReader) read(ctx context.Context, id string) ([]byte, *perfett
++	read := time.Now()
+@@ -237,0 +241 @@ func (r *recordingReader) read(ctx context.Context, id string) ([]byte, *perfett
++	fmt.Fprintln(os.Stderr, "LOADED", id, len(data), read.Sub(start).Microseconds(), time.Since(read).Microseconds())
+@@ -246,0 +251 @@ func (r *recordingReader) selectHits(ctx context.Context, id string, selectHits
++		fmt.Fprintln(os.Stderr, "BUSY", id)
+@@ -268 +273,4 @@ func (r *recordingReader) selectHits(ctx context.Context, id string, selectHits
+-	return selectHits(ctx, load.recording)
++	start := time.Now()
++	err := selectHits(ctx, load.recording)
++	fmt.Fprintln(os.Stderr, "CALC", id, time.Since(start).Microseconds(), err == nil)
++	return err
+diff --git a/internal/storage/elasticsearch/elasticsearch.go b/internal/storage/elasticsearch/elasticsearch.go
+index 6bd5ec31..b327d681 100644
+--- a/internal/storage/elasticsearch/elasticsearch.go
++++ b/internal/storage/elasticsearch/elasticsearch.go
+@@ -25,0 +26 @@ import (
++	"os"
+@@ -256 +257,2 @@ func (s *Storage) Get(ctx context.Context, id string) (rec driver.Record, err er
+-	if err = json.NewDecoder(res.Body).Decode(&payload); err != nil {
++	decoder := json.NewDecoder(res.Body)
++	if err = decoder.Decode(&payload); err != nil {
+@@ -258,0 +261,3 @@ func (s *Storage) Get(ctx context.Context, id string) (rec driver.Record, err er
++	if strings.HasPrefix(s.index, "recordings-") {
++		fmt.Fprintln(os.Stderr, "ESJSON", decoder.InputOffset())
++	}

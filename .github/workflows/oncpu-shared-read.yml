@@ -1,0 +1,114 @@
+name: OnCPU shared reads
+on:
+  push:
+    branches: [profiler-oncpu-shared-read-ci]
+permissions:
+  contents: read
+jobs:
+  recording:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [unit, race, lint, es]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate Huatuo test prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+      - name: Verify API, job and profiling compatibility
+        if: matrix.check == 'unit'
+        run: |
+          go test -count=1 ./cmd/huatuo-apiserver/... ./internal/profiling/{aggregation,query,perfetto/...} ./pkg/profiling/store
+      - name: Race detection
+        if: matrix.check == 'race'
+        run: |
+          go test -race -count=3 -run 'TestSelectOnCPU|TestSelectMergeStacktracesUses|TestJobRequestContext|TestPublished|TestRecording|TestServerAPIError' ./cmd/huatuo-apiserver/handlers/... ./internal/profiling/query ./pkg/profiling/store
+      - name: Lint changed packages
+        if: matrix.check == 'lint'
+        run: |
+          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
+          golangci-lint run --config .golangci.yaml ./cmd/huatuo-apiserver/handlers/profiling
+      - name: Build the Agent and standalone integration test
+        if: matrix.check == 'es'
+        run: |
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          if [[ '${{ matrix.check }}' == 'es' ]]; then go test -race -c -o _output/bin/test-recording ./integration/testdata/oncpu_recording; fi
+      - name: Run Agent and selected Elasticsearch integration
+        if: matrix.check == 'es'
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          sudo env HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 5m
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+      - name: Build only the profiling experiment
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+          git apply --unidiff-zero integration/testdata/oncpu_recording/timing.patch
+          mkdir -p _output/{bin,bpf}
+          cp bpf/*.o _output/bpf/
+          go build -o _output/bin/ ./cmd/{huatuo-apiserver,huatuo-bamai,profiler}
+          go test -c -o _output/bin/fixtures ./integration/testdata/oncpu_recording
+          tar -cf "$RUNNER_TEMP/experiment.tar" _output/{bin,bpf}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: resource-tools
+          path: ${{ runner.temp }}/experiment.tar
+          retention-days: 1
+  measure:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [queries, browser, cancel]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: resource-tools
+      - name: Exercise installed programs in a disposable VM
+        run: |
+          tar -xf experiment.tar
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5 psutil==6.1.1
+          if [[ '${{ matrix.scenario }}' == browser ]]; then
+            google-chrome --version
+            docker pull grafana/grafana-oss:12.0.3
+          fi
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name resource-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms1g -Xmx1g' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker rm -f resource-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          sudo "$RUNNER_TEMP/browser/bin/python" -u integration/testdata/oncpu_recording/resources.py ${{ matrix.scenario }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resources-${{ matrix.scenario }}
+          path: measurements/
+          retention-days: 3
