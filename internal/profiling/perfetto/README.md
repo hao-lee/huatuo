@@ -49,3 +49,36 @@ Trace Processor when changing the projection or packet layout.
 The provider tests named `TestNativeOnCPUPerfetto*` check selection, stack
 ownership, clocks, losses and failures. Compare `BenchmarkNativeOnCPUHandoff`
 with `BenchmarkNativeOnCPUPerfetto` using the same batch size and Go version.
+
+## Agent delivery
+
+An optional [Elasticsearch recording index](../../../docs/configuration/huatuo-bamai-configuration_en.md#61-elasticsearchopensearch)
+enables the Toolstream receiver in `huatuo-bamai`. The current producer is
+the integration test. Production profiling tasks still send only windows.
+
+1. Connect to `profiling_recording_service` with tool `profiler`, business
+   version `1` and the platform task's canonical UUID.
+2. Send the encoded bytes with `Client.SendBytes` in frames of 1 to 65,536
+   bytes. After `Finish`, use `Client.Send` with both `End` and `Commit` to
+   send a JSON `profiling.RecordingCommit`. Its `total_bytes` and lowercase
+   hex `sha256` cover all body frames including the footer. A capture with
+   only reported losses still has a body.
+3. The Agent creates blocks at `<uuid>:native.oncpu:1:block:<n>` starting
+   at zero. Each block holds 1 MiB before Base64 encoding except for a
+   possible short tail. On successful verification the Agent creates
+   `<uuid>:native.oncpu:1:published` with the block count, byte count and
+   digest, then acknowledges the commit. A duplicate ID requires matching
+   stored content. A missing acknowledgement leaves publication uncertain.
+4. Use `store.NewRecordingStore` and `ReadOnCPU` to retrieve the publication
+   and its blocks by ID. No summary or index refresh is required. Abandoned
+   blocks without a publication are unreadable through this API. Plan for
+   their retention separately. The store verifies the bytes. Consumers
+   still need to decode the capture and check the embedded task identity.
+
+Run the [integration test](../../../integration/testdata/oncpu_recording/recording_test.go)
+in an isolated Linux CI runner with a disposable Elasticsearch node, an
+unused default Toolstream socket and the privileges needed by the Agent.
+Build the test binary explicitly for `./integration/testdata/oncpu_recording`
+and run it from the repository root with `HUATUO_TEST_AGENT` set to the
+absolute Agent binary path and `HUATUO_TEST_ES` set to the node URL.
+The test creates and removes its own indices on a node without authentication.
