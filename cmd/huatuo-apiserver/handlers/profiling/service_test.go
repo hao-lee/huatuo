@@ -466,45 +466,48 @@ func TestRecordingURL(t *testing.T) {
 		Status: job.StatusTerminal, Terminal: &job.TerminalResult{},
 		Spec: job.Spec{Profiling: &profilingdomain.Spec{ResultKind: profilingdomain.ResultRecording}},
 	}
-	var published bool
-	var readErr error
-	var checks int
-	source := recordingReadFunc(func(_ context.Context, id string) ([]byte, error) {
-		checks++
-		if id != task.ID {
-			t.Fatalf("unexpected task %q", id)
-		}
-		if !published {
-			return nil, readErr
-		}
-		return []byte("marker"), readErr
-	})
+	source := &publicationSource{}
 	s := &Service{dashboardBaseURL: "https://grafana.example/team/d", recordings: newRecordingReader(source)}
 	for _, outcome := range []job.Outcome{job.OutcomeCompleted, job.OutcomeFailed, job.OutcomeStopped, job.OutcomeUnknown} {
 		task.Terminal.Outcome = outcome
-		for _, published = range []bool{false, true} {
+		for _, published := range []bool{false, true} {
+			source.published = published
+			source.checked = ""
 			got, err := s.ResultURL(t.Context(), task)
-			if err != nil || (got != nil) != published || (got != nil && *got != "https://grafana.example/team/d/huatuo-oncpu-recording?from=99000&to=104000&var-task_id=task") {
+			if err != nil || source.checked != task.ID || (got != nil) != published ||
+				(got != nil && *got != "https://grafana.example/team/d/huatuo-oncpu-recording?from=99000&to=104000&var-task_id=task") {
 				t.Fatalf("outcome=%s published=%v, URL=%v, err=%v", outcome, published, got, err)
 			}
 		}
 	}
-	readErr = context.DeadlineExceeded
+	source.err = context.DeadlineExceeded
 	if got, err := s.ResultURL(t.Context(), task); err != nil || got != nil {
 		t.Fatalf("publication unavailable: %v, %v", got, err)
 	}
+	source.checked = ""
 	task.EndedAt = time.Time{}
-	if got, err := s.ResultURL(t.Context(), task); err != nil || got != nil || checks != 9 {
-		t.Fatalf("unfinished task: %v, %v, checks=%d", got, err, checks)
+	if got, err := s.ResultURL(t.Context(), task); err != nil || got != nil || source.checked != "" {
+		t.Fatalf("unfinished task: %v, %v, checked=%s", got, err, source.checked)
 	}
+}
+
+type publicationSource struct {
+	recordingReadFunc
+	checked   string
+	published bool
+	err       error
+}
+
+func (s *publicationSource) OnCPUPublished(_ context.Context, id string) (bool, error) {
+	s.checked = id
+	return s.published, s.err
 }
 
 // Hold reads and calculations independently so overlaps do not depend on timing.
 type recordingReadFunc func(context.Context, string) ([]byte, error)
 
-func (f recordingReadFunc) OnCPUPublished(ctx context.Context, taskID string) (bool, error) {
-	data, err := f(ctx, taskID)
-	return data != nil, err
+func (recordingReadFunc) OnCPUPublished(context.Context, string) (bool, error) {
+	panic("selection should load the recording directly")
 }
 
 func (f recordingReadFunc) ReadOnCPULimited(ctx context.Context, taskID string, maxBytes int64) ([]byte, error) {

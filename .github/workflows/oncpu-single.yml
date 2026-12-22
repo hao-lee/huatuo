@@ -14,6 +14,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 8
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25.14'
@@ -35,11 +37,46 @@ jobs:
         if: matrix.check == 'bench'
         run: |
           go test -run '^$' -bench '^BenchmarkNativeOnCPU(Handoff|Perfetto)$|^BenchmarkOnCPUResult$' -benchmem -count=3 -benchtime=500ms ./cmd/profiler/provider ./internal/profiling/profile
+      - name: Check upstream client compatibility with a new summary response
+        if: matrix.check == 'unit'
+        run: |
+          mkdir -p _output/oldserver
+          git archive d45006b6 apis/v1/server | tar -x -C _output/oldserver --strip-components=3
+          cat >_output/compat.go <<'GO'
+          package main
+
+          import (
+            "bytes"
+            "encoding/json"
+            "fmt"
+            "io"
+            "net/http"
+
+            old "github.com/ccfos/huatuo/_output/oldserver"
+            current "github.com/ccfos/huatuo/apis/v1/server"
+          )
+
+          func main() {
+            kind := current.ProfilingResultKindSummary
+            link := "https://grafana.example/d/summary"
+            job := current.ProfilingJob{RequestID:"job", ResultKind:&kind, ResultURL:&link}
+            data, err := json.Marshal(current.ProfilingJobResponse{Data:job})
+            if err != nil { panic(err) }
+            rsp := &http.Response{StatusCode:200, Body:io.NopCloser(bytes.NewReader(data)), Header:http.Header{"Content-Type":{"application/json"}}}
+            parsed, err := old.ParseGetProfilingJobResponse(rsp)
+            if err != nil || parsed.JSON200 == nil || parsed.JSON200.Data.RequestID != job.RequestID || parsed.JSON200.Data.ResultURL == nil || *parsed.JSON200.Data.ResultURL != link {
+              panic(fmt.Sprintf("unexpected client response %v %v", parsed, err))
+            }
+            fmt.Println("Upstream client preserved job ID and summary URL")
+          }
+          GO
+          go run _output/compat.go
       - name: Race detection
         if: matrix.check == 'race'
         run: |
           go test -race -count=3 -run 'TestSelectOnCPU|TestSelectMergeStacktracesUses|TestJobRequestContext|TestPublished|TestRecording|TestServerAPIError' ./cmd/huatuo-apiserver/handlers/... ./internal/profiling/query ./pkg/profiling/store ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers
           go test -race -count=3 -run 'TestRun|TestOnCPU|TestRecording|TestNativeOnCPU|TestCommit' ./internal/profiling/profile ./internal/profiling/pipeline ./cmd/profiler/provider ./internal/toolstream/...
+          go test -race -count=50 -run '^TestRecordingPublication$/(invalid|read|finalize|stop)$' ./internal/profiling/profile
       - name: Lint changed packages
         if: matrix.check == 'lint'
         run: |

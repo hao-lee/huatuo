@@ -1,8 +1,8 @@
 # Native OnCPU records
 
-This package encodes short OnCPU captures as Perfetto trace packets. It has no
-command-line entry point. The existing profiler still aggregates in memory and
-exports windows as before.
+This package encodes short OnCPU captures as Perfetto trace packets.
+The [profiler CLI](../../../docs/reference/profiler-cli_en.md#native-on-cpu-recordings)
+can deliver a recording for later selection and aggregation.
 
 The producer gives `oncpu.NewEncoder` an `io.Writer` and a fixed sampling rate.
 Call `WriteBatch` synchronously before releasing each batch, including a final
@@ -53,12 +53,24 @@ with `BenchmarkNativeOnCPUPerfetto` using the same batch size and Go version.
 ## Agent delivery
 
 An optional [Elasticsearch recording index](../../../docs/configuration/huatuo-bamai-configuration_en.md#61-elasticsearchopensearch)
-enables the Toolstream receiver in `huatuo-bamai`. The current producer is
-the integration test. Production profiling tasks still send only windows.
+enables the Toolstream receiver in `huatuo-bamai`. The profiler sends only
+windows unless explicitly invoked with `--result-kind recording`.
+
+The native collector bounds capture time immediately before the first attach
+attempt and after detach. Each CPU may be active for a shorter interval.
+The recording includes the hostname visible to the profiler, Linux boot ID,
+and realtime readings bracketing monotonic time at both ends and once per
+second when available. Hostnames alone do not uniquely identify hosts.
+
+A recording task queues at most 32 immutable batches, each holding up to
+256 hits and 1 MiB of accounted text. An overflowing queue, more than
+1,000,000 hits or over 64 MiB of encoded bytes including the footer fails
+the capture before commit. The final batch may contain just loss reports.
+The task drains its queue and commits after a clean stop. The original
+summary path retains blocking delivery.
 
 1. Connect to `profiling_recording_service` with tool `profiler`, business
-   version `1` and the platform task's canonical UUID. Use a separate
-   connection for JSON windows, even when both results share the task ID.
+   version `1` and the platform task's canonical UUID.
 2. Send the encoded bytes with `Client.SendBytes` in frames of 1 to 65,536
    bytes. After `Finish`, use `Client.Send` with both `End` and `Commit` to
    send a JSON `profiling.RecordingCommit`. Its `total_bytes` and lowercase
@@ -83,3 +95,17 @@ Build the test binary explicitly for `./integration/testdata/oncpu_recording`
 and run it from the repository root with `HUATUO_TEST_AGENT` set to the
 absolute Agent binary path and `HUATUO_TEST_ES` set to the node URL.
 The test creates and removes its own indices on a node without authentication.
+
+The [result access test](../../../integration/testdata/oncpu_recording/access_test.go)
+seeds SQLite Jobs with controlled Node outcomes, sends synthetic results through
+the real Agent, then reads them via the authenticated Apiserver HTTP routes
+after the Agent exits. It blocks reads on each index separately and checks
+missing, malformed and mismatched recordings. See the
+[API reference](../../../docs/reference/profiling-api_en.md#read-a-recording)
+for access rules.
+
+The [platform check](../../../integration/testdata/oncpu_recording/verify_platform.py)
+runs live captures through the API, blocks writes to each index in turn
+and checks both default and explicit summary jobs. After the Agent exits
+it opens the recording link in Grafana and selects progressively smaller
+time ranges while the summary index is unreadable.

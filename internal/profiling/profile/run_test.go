@@ -1537,6 +1537,7 @@ func TestRecordingPublication(t *testing.T) {
 			var commit profiling.RecordingCommit
 			var summaryConnections, recordingConnections, summaryCommits atomic.Int64
 			var recordingCommits int
+			connected := make(chan struct{})
 			release := make(chan struct{})
 			// Bind a per-connection handler even for the unused summary service.
 			toolstream.RegisterBytes(server, profiling.StoreServiceName, func() toolstream.ByteHandler {
@@ -1549,7 +1550,9 @@ func TestRecordingPublication(t *testing.T) {
 				}
 			})
 			toolstream.RegisterBytes(server, profiling.RecordingServiceName, func() toolstream.ByteHandler {
-				recordingConnections.Add(1)
+				if recordingConnections.Add(1) == 1 {
+					close(connected)
+				}
 				return func(_ context.Context, req *toolstream.Request[[]byte]) error {
 					if req.Data == nil || len(*req.Data) > profiling.MaxRecordingFrameBytes {
 						return errors.New("invalid frame")
@@ -1586,6 +1589,13 @@ func TestRecordingPublication(t *testing.T) {
 			const id = "8c82875e-d75a-487f-959b-29dbcb40400c"
 			err = run(t.Context(), RunConfig{ID: id, OutputFormat: output.FormatRemoteStore, OutputDestination: path}, meta, timeout)
 			close(release)
+			// Connect has no acknowledgement. An invalid first batch can
+			// end the run before the server has processed the handshake.
+			select {
+			case <-connected:
+			case <-time.After(2 * time.Second):
+				t.Error("recording handshake not received")
+			}
 			if closeErr := server.Close(); closeErr != nil {
 				t.Fatal(closeErr)
 			}

@@ -311,6 +311,9 @@ def run(work):
             wait_ready('http://127.0.0.1:19704/readyz', status=204)
             api('', 'POST', dict(hostname='127.0.0.1', duration_seconds=5, scope='host',
                                  type='cpu', language='c', mode='offcpu', result_kind='recording'), status=400)
+            for invalid in ('both', 'unknown', ''):
+                api('', 'POST', dict(hostname='127.0.0.1', duration_seconds=5, scope='host',
+                                     type='cpu', language='c', mode='oncpu', result_kind=invalid), status=400)
             with blocked(MAIN, 'write'):
                 only_trace = job()
             verify_recording(only_trace)

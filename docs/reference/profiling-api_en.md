@@ -10,7 +10,7 @@ This reference covers profiling task requests, responses, and states. For a firs
 
 huatuo-apiserver creates, supervises, and stops profiling tasks through `/v1/profiling`. Each HTTP creation request is an independent execution. Profiling tasks are persisted as Jobs in huatuo-apiserver; the node keeps only in-memory operations and profiling tool processes.
 
-Task control does not depend on Elasticsearch. Raw-result queries and dashboard links require it. huatuo-bamai and huatuo-apiserver must use the same index.
+Task control does not depend on Elasticsearch. Raw-result queries and dashboard links require it. Configure matching index names on huatuo-bamai and huatuo-apiserver for each result type.
 
 ## Request Conventions
 
@@ -27,7 +27,7 @@ Every request must supply the configured Bearer token in `Authorization`:
 Authorization: Bearer REPLACE_WITH_RANDOM_HEX
 ```
 
-Non-admin users need permissions for `/v1/profiling` and `/v1/profiling/**`. Permissions may include an HTTP method prefix, such as `GET /v1/profiling/**`. Successful responses contain only `data`:
+Non-admin users need permissions for `/v1/profiling` and `/v1/profiling/**`. Permissions may include an HTTP method prefix, such as `GET /v1/profiling/**`. Successful JSON responses contain only `data`:
 
 ```json
 {
@@ -91,6 +91,7 @@ JSON parameters for `POST /v1/profiling`:
 | `hostname` | Yes | Hostname of the node running the target process, used for scheduling |
 | `scope` | Yes | `host` or `container`, as allowed by the capability table |
 | `container_id` | For container scope | Target container ID |
+| `result_kind` | No | `summary` (default) or `recording` (native OnCPU only) |
 | `binary_match_path` | No | Executable-path match, when allowed by the capability table |
 | `host_cpu_list` | No | Target host logical CPU list, such as `"1,3-10"`; omitted or empty means all CPUs |
 
@@ -230,6 +231,7 @@ Task information is in `data`:
 | `updated_at` | Last task status update time |
 | `started_at` | Actual start time; omitted until execution is observed |
 | `ended_at` | Time of entering a terminal state; omitted while running |
+| `result_kind` | Requested result, including `summary` for older tasks. This field does not indicate publication. |
 | `result_url` | Dashboard link returned by the single-task detail endpoint when complete results are available |
 
 Task states:
@@ -247,7 +249,7 @@ Task states:
 
 ## Get Results
 
-`GET /v1/profiling/:request_id/raw` returns raw windows for tasks with `terminal.outcome` of `completed` or `unknown` only while the durable publication marker exists. A missing or expired marker returns `result_not_found`. Active states return `result_not_ready`; `failed` and `stopped` return `result_unavailable`.
+`GET /v1/profiling/:request_id/raw` returns raw windows for summary tasks with `terminal.outcome` of `completed` or `unknown` only while the durable publication marker exists. A missing or expired marker returns `result_not_found`. Active states return `result_not_ready`; `failed` and `stopped` return `result_unavailable`.
 
 Responses may be large; save them directly to a file:
 
@@ -273,6 +275,127 @@ A durably published empty result succeeds with an empty `items` array. Explicit 
 
 Each flame graph request can query at most 100000 windows, 1000000 samples, and 10000000 labels, counted before sample filtering. If a limit is exceeded, narrow the time range or add document filters. Query failures return no partial results. Raw Profile page limits do not cap flame graph aggregation.
 
+### Start a native OnCPU recording from the platform
+
+Create a separate index using `docs/configuration/fine-grained-recordings.json`.
+Set the same `FineGrainedRecordingIndex` under the Agent's
+`[Storage.Elasticsearch]` and the apiserver's `[Elasticsearch]`. Upgrade the
+profiler, Agent and read service before requesting recordings. Only
+`cpu` / `oncpu` with `c`, `c++` or `go` accepts this option. Omitting it or
+sending `"summary"` keeps the original Node request and profiler command.
+
+```http
+POST /v1/profiling
+Authorization: Bearer <owner-token>
+Content-Type: application/json
+
+{"hostname":"node-1","scope":"host","duration_seconds":10,"type":"cpu","language":"c","mode":"oncpu","result_kind":"recording"}
+```
+
+Use `data.request_id` to retrieve the task. The Agent publishes one recording.
+The apiserver derives full and selected flame graphs from it on demand.
+Delivery failure fails the task without a summary fallback. The producer
+rejects captures over 64 MiB or 1,000,000 hits before publication.
+
+### Read a recording
+
+`GET /v1/profiling/:request_id/results/recording` returns the original
+Perfetto bytes as `application/octet-stream`. The caller needs GET permission
+and ownership of the persisted recording Job, or administrator access.
+A valid publication remains readable even during collection or after a stop,
+failure or unknown outcome. A failed task may have lost its acknowledgement
+after the Agent published the recording.
+
+- A missing publication returns 409 for active Jobs and 404 for terminal Jobs.
+  Summary Jobs and removed Jobs return 404. Recording Jobs return 404 on `/raw`.
+- Recording reads verify the blocks, length, SHA-256, encoding and embedded Job ID.
+  Validation failure, unavailable storage or a read timeout returns 503 without partial data.
+- Recordings exceeding 64 MiB or 1,000,000 hits return 413. Each service instance
+  allows two concurrent loads with validation. Downloads return 503 if both slots are busy.
+  Reading and decoding share a 30-second timeout.
+
+### Query a flame graph by hit time
+
+`GET /v1/profiling/:request_id/results/recording/flamegraph` applies the Job
+permissions and recording limits above. A successful response contains a
+Pyroscope `querier.v1.SelectMergeStacktracesResponse` as `application/proto`.
+The server uses only the published recording. No download or summary is
+required. The administrator flame graph routes keep their existing behavior.
+
+| Parameter | Meaning |
+| --- | --- |
+| `time_basis` | Required. `elapsed_ns` measures monotonic nanoseconds from the capture start. `unix_ms` uses milliseconds since the Unix epoch. |
+| `start`, `end` | Required in the selected unit. The interval includes start and excludes end. Require `0 <= start < end`. |
+| `max_nodes` | Optional Pyroscope node trimming target. Omit or pass zero to disable trimming. |
+
+This request selects hits from 120 to 140 ms after the capture started.
+
+```http
+GET /v1/profiling/{request_id}/results/recording/flamegraph?time_basis=elapsed_ns&start=120000000&end=140000000
+```
+
+A hit at precisely 140 ms belongs to the next interval. Partial overlap
+includes only recorded hits. Weights represent estimated CPU nanoseconds.
+A one-nanosecond selection still includes the full weight of a matching hit.
+This does not measure function duration. Unresolved stacks contribute under
+`[stack unavailable]`. A covered interval without hits returns a zero-total
+graph. Capture-wide losses cannot be assigned to individual intervals.
+
+- A disjoint range returns `400 selection_outside_recording`.
+- Unix time requires clock snapshots spanning the capture and a common
+  offset consistent with all readings. Missing evidence, time reversal,
+  incompatible offsets or ambiguous boundaries return
+  `409 recording_clock_uncertain`. The `elapsed_ns` basis remains available.
+- Each query has 30 seconds to load, decode and select hits, including
+  any wait for a load or calculation slot. Even a narrow selection requires the
+  complete recording to pass validation.
+
+### Select a time range in Grafana
+
+1. Use an isolated Grafana deployment where everyone allowed to query the
+   data source can share one job owner. Grant that non-admin owner
+   `POST /v1/profiling/recordings/**` and set the Grafana environment variable
+   `HUATUO_RECORDING_TOKEN` to their token. Every viewer uses that identity.
+   Avoid shared admin tokens. Dashboard variables cannot authenticate users.
+   Multi-user deployments need trusted per-user identity forwarding.
+2. From `build/docker/grafana/recording/`, provision `datasource.yaml` in
+   Grafana's data source directory and `oncpu.json` in the file dashboard
+   provider's directory. Adjust the apiserver address and set the apiserver's
+   `Grafana.DashboardBaseURL`. The existing summary dashboard is independent.
+3. Open `result_url` from the terminal Job detail. The apiserver checks the
+   recording publication marker without loading blocks or querying the main
+   index. An absent or inaccessible marker leaves the status available
+   without a link. The list omits links. The initial range includes a second
+   before creation and after completion. Drag across the upper chart to
+   recalculate the flame graph. Expand the range if host clocks differ.
+
+The built-in Pyroscope data source posts `application/proto` to
+`SelectSeries` and `SelectMergeStacktraces` under
+`/v1/profiling/recordings/querier.v1.QuerierService/`. Both require job access,
+native CPU samples and one exact `{id="<job UUID>"}` matcher. General Pyroscope
+exploration and discovery are outside these two operations.
+
+Both panels use half-open Unix millisecond ranges. Each point sums sampled CPU
+nanoseconds in an occupied bucket at its left edge. The requested step in
+seconds rounds up to milliseconds with at most 10,000 buckets. Gaps do not
+establish idleness. The flame graph always reselects individual hits. Clock
+midpoints only position selected samples on the chart. An uncertain selection
+boundary fails both queries. Use the `elapsed_ns` endpoint to check the trace.
+
+Overlapping selections for one job on the same server share one verified
+recording. Each request checks access and calculates its own result.
+Canceling a panel leaves the load running for other callers. The last caller
+releases the recording, so a later query loads it again. Downloads load
+separately and use the same two load slots.
+
+Each server runs up to two selection calculations at a time. Up to eight
+requests can share a recording, including those waiting to load or calculate.
+When both load slots are busy, up to two more jobs can wait up to 500 ms
+for a slot. Panels for one job share a wait and its original deadline.
+Canceling the last request removes the wait. A full queue, an expired wait
+or a ninth request for the same recording returns 503. Use short captures
+to keep load and selection costs down.
+
 ## Stop a Task
 
 Stopping is an asynchronous intent accepted for tasks in `pending`, `running`, or `stopping`:
@@ -284,7 +407,7 @@ curl -sS \
   "${API_BASE}/v1/profiling/${JOB_ID}/stop"
 ```
 
-Success returns `200 OK` with the current task snapshot. Terminal tasks return `409 Conflict`. Because results may be incomplete, `stopped` tasks do not support result queries.
+Success returns `200 OK` with the current task snapshot. Terminal tasks return `409 Conflict`. The `/raw` endpoint remains unavailable for `stopped` tasks. A published recording remains accessible.
 
 ## Unified flame graph queries
 
@@ -391,6 +514,6 @@ Example request fields; encode as Protobuf before sending:
 
 Responses contain a `names` list, such as `{"names":["1234","5678"]}`. Sample-label results are sorted and deduplicated; unknown sample labels return an empty list. Without `matchers`, `LabelNames` returns the document-label list; with conditions, it returns that list plus observed sample labels. More than 1000 sample-label names or values for one sample label returns an error. Document-label queries return at most 100 values and reject sample filters. `scope` always returns `host` and `container`; unknown labels beginning with `__` are rejected.
 
-`result_url` includes the stored windows' Region and actual profile type. Results without windows do not provide a dashboard link.
+For summaries, `result_url` includes the stored windows' Region and profile type. Jobs without windows omit this summary link. For recordings, `result_url` uses the job ID and time range.
 
 For Grafana label-filter controls, see [View the Flame Graph](/docs/best-practice/continuous-profiling_en.md#5-view-the-flame-graph).
