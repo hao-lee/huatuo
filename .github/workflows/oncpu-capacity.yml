@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [size]
+        group: [live, long, wide, depth, limits]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -33,6 +33,19 @@ jobs:
       - name: Size the complete inputs
         if: matrix.group == 'size'
         run: python3 -u integration/testdata/oncpu_recording/capacity_sizes.py
+      - name: Run isolated transports and selections
+        if: matrix.group != 'size'
+        run: |
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          go build -o _output/bin/profiler ./cmd/profiler
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5 psutil
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms768m -Xmx768m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker logs --tail 10 recording-es; docker rm -f recording-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          sudo "$RUNNER_TEMP/tools/bin/python" -u integration/testdata/oncpu_recording/capacity.py '${{ matrix.group }}'
       - name: Archive measurements
         if: always()
         uses: actions/upload-artifact@v4
