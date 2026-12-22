@@ -16,3 +16,18 @@ package profiling
 
 // StoreServiceName routes profiling windows independently of their source tool.
 const StoreServiceName = "profiling_store_service"
+
+// Recording service v1 accepts one native OnCPU recording per connection.
+// Its business version is independent of the Toolstream and file formats.
+const (
+	RecordingServiceName    = "profiling_recording_service"
+	RecordingServiceVersion = "1"
+	MaxRecordingFrameBytes  = 64 << 10
+)
+
+// RecordingCommit is the final JSON control frame. Only the preceding raw
+// frames contribute to the byte count and lowercase hexadecimal SHA-256.
+type RecordingCommit struct {
+	TotalBytes int64  `json:"total_bytes"`
+	SHA256     string `json:"sha256"`
+}
