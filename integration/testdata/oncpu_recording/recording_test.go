@@ -178,6 +178,35 @@ func TestAgentRecording(t *testing.T) {
 	verifyRecording(t, reader, taskID, short, 4)
 	verifyRecording(t, reader, largeTask, large, 65536)
 	verifyRecording(t, reader, lossTask, loss, 0)
+
+	t.Run("published-results", func(t *testing.T) {
+		checkPublishedResults(t, agent, &cfg, recordingIndex, reader)
+	})
+}
+
+func sendSummaryWindow(t *testing.T, ctx context.Context, id string) *toolstream.Client {
+	t.Helper()
+	client, err := toolstream.NewClient(&toolstream.ClientOptions{
+		SockPath: toolstream.DefaultSockPath, ServiceName: profiling.StoreServiceName,
+		ToolName: "profiler", TaskID: id, Version: "3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	window := types.AggregationWindow{
+		ProfileType: profiling.ProfileTypeCpuSample,
+		Aggregated: types.AggregatedProfile{
+			TimeNanos: time.Now().UnixNano(),
+			Frames:    []types.ProfileFrame{{Name: "work"}},
+			Stacks:    [][]uint32{{0}},
+			Samples:   []types.AggregatedSample{{UserStack: 1, Value: 40000000}},
+		},
+	}
+	if err := client.Send(ctx, &window, toolstream.SendOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return client
 }
 
 func es(t *testing.T, method, url, body string) []byte {
@@ -237,6 +266,9 @@ FineGrainedRecordingIndex = %q
 			if err != nil {
 				t.Errorf("Agent exit: %v", err)
 			}
+			state := cmd.ProcessState
+			usage := state.SysUsage().(*syscall.Rusage)
+			t.Logf("Agent process cpu=%s maxrss_kib=%d", state.UserTime()+state.SystemTime(), usage.Maxrss)
 		case <-time.After(30 * time.Second):
 			_ = cmd.Process.Kill()
 			<-done
@@ -258,7 +290,7 @@ FineGrainedRecordingIndex = %q
 	}
 }
 
-func encode(t *testing.T, taskID string, count int) []byte {
+func encode(t *testing.T, taskID string, count int, clocks ...perfetto.ClockSnapshot) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	enc, err := oncpu.NewEncoder(&buf, 100)
@@ -287,7 +319,10 @@ func encode(t *testing.T, taskID string, count int) []byte {
 			t.Fatal(err)
 		}
 	}
-	if err := enc.Finish(&perfetto.Metadata{TaskID: taskID, HostID: "node", BootID: "boot", StartNS: 0, EndNS: uint64(120+10*count) * 1_000_000}); err != nil {
+	if err := enc.Finish(&perfetto.Metadata{
+		TaskID: taskID, HostID: "node", BootID: "boot",
+		EndNS: uint64(120+10*count) * 1_000_000, Clocks: clocks,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	return buf.Bytes()

@@ -13,7 +13,7 @@ huatuo-apiserver 通过 `/v1/profiling` 创建、监督和停止 Profiling Job�
 Operation 和采集工具进程。
 
 Job 控制不依赖 Elasticsearch；查询原始结果和生成 Dashboard 链接时才要求配置
-Elasticsearch。Node 和 Apiserver 必须使用同一索引。
+Elasticsearch。Node 和 Apiserver 对每类结果都需配置相同的索引名。
 
 ## 请求约定
 
@@ -31,7 +31,7 @@ Authorization: Bearer REPLACE_WITH_RANDOM_HEX
 ```
 
 非管理员用户需要配置 `/v1/profiling` 和 `/v1/profiling/**` 权限。权限可带
-HTTP 方法前缀，例如 `GET /v1/profiling/**`。成功响应仅包含 `data`：
+HTTP 方法前缀，例如 `GET /v1/profiling/**`。JSON 成功响应仅包含 `data`：
 
 ```json
 {
@@ -96,6 +96,7 @@ curl -sS \
 | `hostname` | 是 | 运行目标进程的节点主机名，用于任务调度 |
 | `scope` | 是 | 能力表允许的 `host` 或 `container` |
 | `container_id` | container 范围必需 | 目标容器 ID |
+| `result_kind` | 否 | `summary`（默认，窗口汇总）或 `recording`（仅原生 OnCPU 支持，逐次录制） |
 | `binary_match_path` | 否 | 能力表允许时使用的可执行文件路径匹配条件 |
 | `host_cpu_list` | 否 | 目标宿主机的逻辑 CPU 列表，如 `"1,3-10"`；省略或空字符串表示全部 CPU |
 
@@ -237,6 +238,7 @@ curl -sS \
 | `updated_at` | Job 状态最后更新时间 |
 | `started_at` | 实际开始执行时间；尚未观察到运行时不返回 |
 | `ended_at` | 进入终态的时间；运行期间不返回 |
+| `result_kind` | 请求交付的结果，旧任务返回 `summary`。是否已发布需另行核对 |
 | `result_url` | 完整结果可用时，由单任务详情接口返回的 Dashboard 链接 |
 
 任务状态如下：
@@ -260,7 +262,7 @@ Operation 最终状态，但持久发布的结果仍可能可用。
 
 ## 获取结果
 
-`GET /v1/profiling/:request_id/raw` 仅在持久发布标记仍存在时返回
+`GET /v1/profiling/:request_id/raw` 仅在汇总任务的持久发布标记仍存在时返回
 `terminal.outcome` 为 `completed` 或 `unknown` 的 Job 原始剖析窗口。发布标记
 不存在或已经过期时返回 `result_not_found`。活动状态返回 `result_not_ready`；
 `failed` 和 `stopped` 返回
@@ -293,6 +295,102 @@ curl -sS \
 10000000 个标签，按样本过滤前计数。超限需缩小时间范围或增加文档过滤条件；查询或
 合并失败不返回部分结果。原始 Profile 的分页上限不限制火焰图聚合数量。
 
+### 从平台发起原生 OnCPU 录制
+
+先按 `docs/configuration/fine-grained-recordings.json` 创建独立索引，在 Agent 的
+`[Storage.Elasticsearch]` 与 apiserver 的 `[Elasticsearch]` 配置相同的
+`FineGrainedRecordingIndex`。先更新 profiler、Agent 和读取服务，再显式请求明细。
+支持 `c`、`c++`、`go` 的 `cpu` / `oncpu` 组合。其他组合请求明细会被拒绝。
+省略字段或传 `"summary"` 时，Node 请求与 profiler 命令均不带新选项。
+
+```http
+POST /v1/profiling
+Authorization: Bearer <owner-token>
+Content-Type: application/json
+
+{"hostname":"node-1","scope":"host","duration_seconds":10,"type":"cpu","language":"c","mode":"oncpu","result_kind":"recording"}
+```
+
+apiserver 未启用录制读取时，创建录制任务直接返回 503。此检查不探测 Agent 或其 ES 写权限。
+用返回的 `data.request_id` 查任务。Agent 只发布录制，apiserver 按需从同一份录制生成整段和选区火焰图。
+交付明确失败时任务失败，不回退到汇总。超过 64 MiB 或 100 万条命中时，采集端在发布前拒绝交付。
+
+### 读取录制
+
+`GET /v1/profiling/:request_id/results/recording` 以 `application/octet-stream` 返回原生 Perfetto 字节。
+调用方须有 GET 权限并拥有持久化的录制任务，管理员也可读取。
+录制发布后，即使任务仍在运行、已经停止、失败或结果未知，校验通过后仍可读取。
+例如，Agent 已发布但应答丢失时，采集进程会报告失败。
+
+- 缺少发布记录时，活动任务返回 409，终态任务返回 404。汇总任务和已清理的 Job 返回 404。录制任务访问 `/raw` 返回 404。
+- 读取明细时校验分块、长度、SHA-256、编码和内嵌任务 ID。
+  校验失败、存储不可用或读取超时返回 503，响应不包含部分明细。
+- 明细上限为 64 MiB 和 100 万次命中，超过任一上限返回 413。
+  每个服务实例同时最多加载并校验两份明细。原文下载在名额已满时立即返回 503，读取和解码共用 30 秒超时。
+
+### 按实际命中时间查询火焰图
+
+`GET /v1/profiling/:request_id/results/recording/flamegraph` 使用上述任务权限和
+明细读取上限。成功时返回 `application/proto` 编码的 Pyroscope
+`querier.v1.SelectMergeStacktracesResponse`。此入口只查该任务已发布的明细，
+不查询汇总，也不会改变管理员火焰图接口。调用方无需先下载录制文件。
+
+| 参数 | 约定 |
+| --- | --- |
+| `time_basis` | 必填。`elapsed_ns` 表示从本次采集起点经过的单调时间，单位为纳秒。`unix_ms` 表示 Unix 时间，单位为毫秒 |
+| `start`、`end` | 必填。使用上面选择的同一种单位，要求 `0 <= start < end`。包含起点，不含终点 |
+| `max_nodes` | 可选。沿用 Pyroscope 的节点裁剪规则，省略或传 0 时不裁剪 |
+
+例如，查询从采集开始算起的第 120 到 140 毫秒。
+
+```http
+GET /v1/profiling/{request_id}/results/recording/flamegraph?time_basis=elapsed_ns&start=120000000&end=140000000
+```
+
+恰好位于第 140 毫秒的命中只计入下一段。部分重叠时只计算已采集的命中。
+权重为采样估计的 CPU 纳秒数。即使把选区缩小到 1 纳秒，命中仍保留完整权重，
+不能据此推断函数持续时间。无可解析栈帧的命中显示为 `[stack unavailable]`。
+覆盖内无命中返回总权重为零的图，整份记录的丢样数不能分摊给选区。
+
+- 选区与采集范围完全不相交时返回 `400 selection_outside_recording`。
+- Unix 时间查询要求首尾有时钟快照，且全部读数允许一个共同的时钟偏移。
+  缺少依据、时钟回拨、偏移不一致或边界归属不确定时返回
+  `409 recording_clock_uncertain`，仍可用 `elapsed_ns`。
+- 每个请求等待加载、读取、解码、等待计算和选区计算共用 30 秒超时。
+  缩小选区仍需整份明细通过校验。
+
+### 在 Grafana 拖选时间范围
+
+1. 仅在允许共享同一任务所有者身份的隔离 Grafana 中，给该普通用户授予
+   `POST /v1/profiling/recordings/**` 权限。把该用户的令牌作为 Grafana 的
+   `HUATUO_RECORDING_TOKEN` 环境变量。所有能查询此数据源的人都使用这一身份。
+   不要使用共享管理员令牌，也不要把 Dashboard 变量当作身份。多用户隔离部署仍需可信的逐用户身份传递。
+2. 从 `build/docker/grafana/recording/` 将 `datasource.yaml` 放入 Grafana 数据源配置目录，
+   将 `oncpu.json` 放入现有文件型 Dashboard 提供器的目录。按部署调整 apiserver 地址，
+   设置 apiserver 的 `Grafana.DashboardBaseURL`。这套配置独立于旧的汇总 Dashboard。
+3. 打开终态任务详情的 `result_url`。链接携带任务 ID 和从创建前一秒至结束后一秒的初始范围。
+   详情只检查录制发布记录，不加载数据块或查询主索引。发布记录缺失或查询失败时保留任务状态，省略链接。列表不查链接。
+   在上方散点图横向拖选，下方火焰图按选区重新计算。主机时钟有偏差时可用时间选择器扩大范围。
+
+内置 Pyroscope 数据源以 `application/proto` 向
+`/v1/profiling/recordings/querier.v1.QuerierService/` 下的 `SelectSeries` 和
+`SelectMergeStacktraces` 发送 POST。两者都只接受原生 CPU 样本和一个精确的
+`{id="<任务 UUID>"}` 条件，按任务归属校验。仅覆盖这两种查询，未实现通用 Pyroscope 浏览或发现接口。
+
+选区为 Unix 毫秒半开区间。上图将每个非空桶的采样 CPU 纳秒数相加，横坐标为桶起点。
+步长按请求的秒数向上取整到毫秒，每次至多一万个桶。空白无法证明 CPU 空闲。
+下图始终重新筛选原始命中。对时存在误差时，中点仅用于放置已选中的点。
+选区边界无法确定时两图都报错，可用上述 `elapsed_ns` 接口验证。
+
+同一服务实例上，同一任务同时进行的选区查询共享一份校验、解码后的明细。
+每个请求独立检查权限和计算结果。取消一幅图不会中断其他请求的加载。
+最后一个请求结束时释放明细，后续查询重新加载。原文下载单独读取，也占用上述两个加载名额之一。
+
+每个服务实例同时最多执行两次选区计算。每份明细最多由八个请求共享，包含等待加载或计算的请求。
+两个加载名额用满时，最多再允许两个任务各等 500 毫秒。同一任务的面板共用一个等待位置，
+后来的请求不延长等待时间。最后一个请求取消时停止等待。
+等待位置已满、等待超时或同一份明细的第九个请求会收到 503。建议使用短时采集来控制查询成本。
+
 ## 停止任务
 
 停止是异步意图，`pending`、`running` 或已经处于 `stopping` 的 Job 均可接收：
@@ -304,8 +402,7 @@ curl -sS \
   "${API_BASE}/v1/profiling/${JOB_ID}/stop"
 ```
 
-成功返回 `200 OK` 和当前 Job 快照。终态 Job 返回 `409 Conflict`。由于结果可能
-不完整，`stopped` Job 不提供结果查询。
+成功返回 `200 OK` 和当前 Job 快照。终态 Job 返回 `409 Conflict`。`stopped` Job 的 `/raw` 仍不可用。已发布的录制仍可读取。
 
 ## 统一火焰图查询
 
@@ -405,6 +502,6 @@ blocked/runqueue 各阶段均保留该值，即使唤醒或恢复运行时已迁
 样本标签名称或单标签取值超过 1000 个时报错；文档标签值最多返回 100 个，
 不接受样本过滤条件。`scope` 固定返回 `host`、`container`；未知的 `__` 前缀标签会被拒绝。
 
-`result_url` 包含从已存储窗口取得的 Region 和实际指标；没有窗口的结果不返回该链接。
+汇总任务的 `result_url` 包含已存储窗口的 Region 和实际指标，没有窗口时省略该链接。录制任务的 `result_url` 使用任务 ID 和时间范围。
 
 Grafana 标签过滤的操作说明见[查看火焰图](/docs/best-practice/continuous-profiling_zh.md#5-查看火焰图)。

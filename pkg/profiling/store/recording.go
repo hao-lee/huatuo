@@ -240,8 +240,16 @@ func (s *RecordingStore) ReadOnCPU(ctx context.Context, taskID string) ([]byte, 
 	return s.ReadOnCPULimited(ctx, taskID, math.MaxInt64)
 }
 
-// ReadOnCPULimited checks the size in the publication before fetching any blocks.
-func (s *RecordingStore) ReadOnCPULimited(ctx context.Context, taskID string, maxBytes int64) ([]byte, error) {
+// OnCPUPublished checks just the publication marker for task navigation.
+func (s *RecordingStore) OnCPUPublished(ctx context.Context, taskID string) (bool, error) {
+	_, err := s.onCPUPublication(ctx, taskID)
+	if errors.Is(err, ErrRecordingNotPublished) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *RecordingStore) onCPUPublication(ctx context.Context, taskID string) (*recordingDocument, error) {
 	key, err := onCPUKey(taskID)
 	if err != nil {
 		return nil, err
@@ -257,6 +265,17 @@ func (s *RecordingStore) ReadOnCPULimited(ctx context.Context, taskID string, ma
 	if publication.recordingKey != key || publication.BlockNo != nil {
 		return nil, errors.New("wrong recording publication")
 	}
+	return publication, nil
+}
+
+// ReadOnCPULimited checks the size in the publication before fetching any blocks.
+func (s *RecordingStore) ReadOnCPULimited(ctx context.Context, taskID string, maxBytes int64) ([]byte, error) {
+	publication, err := s.onCPUPublication(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	key := publication.recordingKey
+	prefix := key.prefix()
 	if publication.TotalBytes > maxBytes {
 		return nil, ErrRecordingTooLarge
 	}
