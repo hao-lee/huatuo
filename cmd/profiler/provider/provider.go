@@ -33,6 +33,21 @@ func New(implementation profiling.Implementation, config *Config) (*profile.Prof
 		Type:           cfg.Type,
 		Implementation: implementation,
 	}
+	// Resolve delivery first. Only a summary needs a window or sample type.
+	switch cfg.ResultKind {
+	case profiling.ResultRecording:
+		if !profiling.SupportsRecording(implementation, cfg.Type, cfg.Mode) {
+			return nil, fmt.Errorf("recording unavailable for implementation=%q type=%q mode=%q", implementation, cfg.Type, cfg.Mode)
+		}
+		meta.Description = "Native CPU recording using eBPF"
+		cpu := &cpuNativeProfiler{config: cfg, clock: &profile.CaptureClock{}}
+		meta.Impl = profile.OnCPURecording(&onCPUProfiler{cpu}, cfg.Freq, cpu.clock)
+		return meta, nil
+	case "", profiling.ResultSummary:
+	default:
+		return nil, fmt.Errorf("unknown profiling result %q", cfg.ResultKind)
+	}
+
 	var err error
 	meta.AggregationConfig.ContainerID = cfg.ContainerID
 	meta.AggregationConfig.ProfileType, err = sampleType(&cfg)
@@ -46,9 +61,6 @@ func New(implementation profiling.Implementation, config *Config) (*profile.Prof
 		cpu := &cpuNativeProfiler{config: cfg}
 		if cfg.Mode == profiling.ModeOffCPU {
 			meta.Impl = profile.Samples(&offCPUProfiler{cpu})
-		} else if cfg.ResultKind == profiling.ResultRecording {
-			cpu.clock = &profile.CaptureClock{}
-			meta.Impl = profile.OnCPURecording(&onCPUProfiler{cpu}, cfg.Freq, cpu.clock)
 		} else {
 			meta.Impl = profile.OnCPU(&onCPUProfiler{cpu})
 		}
