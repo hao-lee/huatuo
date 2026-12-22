@@ -311,7 +311,7 @@ func TestRecordingRequiresVerifiedBlocks(t *testing.T) {
 	if err := w.Commit(ctx, int64(len(data)), "bad"); err == nil {
 		t.Fatal("bad checksum accepted")
 	}
-	if _, err := s.ReadOnCPU(ctx, recordingTask); !errors.Is(err, driver.ErrNotFound) {
+	if _, err := s.ReadOnCPU(ctx, recordingTask); !errors.Is(err, driver.ErrNotFound) || !errors.Is(err, ErrRecordingNotPublished) {
 		t.Fatalf("read partial: %v", err)
 	}
 	if err := writeRecording(t, s, data); err != nil {
@@ -323,9 +323,15 @@ func TestRecordingRequiresVerifiedBlocks(t *testing.T) {
 	}
 	id := prefix + "block:1"
 	last := b.records[id]
+	if got, err := s.ReadOnCPULimited(ctx, recordingTask, int64(len(data))); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("exact limit: %v", err)
+	}
 	delete(b.records, id)
-	if got, err := s.ReadOnCPU(ctx, recordingTask); err == nil || got != nil {
-		t.Fatal("missing tail accepted")
+	if got, err := s.ReadOnCPULimited(ctx, recordingTask, int64(len(data)-1)); !errors.Is(err, ErrRecordingTooLarge) || got != nil {
+		t.Fatalf("size limit must be applied before reading blocks: %v", err)
+	}
+	if got, err := s.ReadOnCPU(ctx, recordingTask); err == nil || errors.Is(err, ErrRecordingNotPublished) || got != nil {
+		t.Fatalf("missing tail must be reported separately: %v", err)
 	}
 	for _, field := range []string{"block_no", "task_id", "source", "version", "payload"} {
 		var doc map[string]any

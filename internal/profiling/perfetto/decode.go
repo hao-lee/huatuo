@@ -15,6 +15,8 @@
 package perfetto
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
 	"time"
@@ -30,11 +32,23 @@ import (
 // DecodeOnCPU accepts a complete Huatuo capture, not arbitrary Perfetto traces.
 // Resolve references in packet order before a query reorders hits by timestamp.
 func DecodeOnCPU(data []byte) (*Recording, error) {
+	return DecodeOnCPULimited(context.Background(), data, math.MaxInt)
+}
+
+// ErrTooManyHits indicates a capture beyond the caller's decoding budget.
+var ErrTooManyHits = errors.New("OnCPU capture exceeds the hit limit")
+
+// DecodeOnCPULimited stops at the first excess hit or request cancellation.
+// A failed decode never returns a partially populated recording.
+func DecodeOnCPULimited(ctx context.Context, data []byte, maxHits int) (*Recording, error) {
 	var r Recording
 	var batch *dictionary
 	var clocks []*pb.ClockSnapshot
 	defaults := pb.OnCPUDefaults()
 	for len(data) != 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		// Decode one packet at a time so the decoded protobuf tree does not
 		// have to coexist with the query representation for the entire capture.
 		field, typ, n := protowire.ConsumeTag(data)
@@ -92,6 +106,9 @@ func DecodeOnCPU(data []byte) (*Recording, error) {
 				batch.names[threadID{uint32(thread.Tgid), uint32(thread.Tid)}] = *thread.Name
 			}
 			continue
+		}
+		if len(r.Hits) >= maxHits {
+			return nil, ErrTooManyHits
 		}
 		hit, err := batch.hit(packet.GetStackSample(), *packet.Timestamp)
 		if err != nil {
