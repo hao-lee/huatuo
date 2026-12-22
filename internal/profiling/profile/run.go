@@ -60,20 +60,25 @@ func run(
 
 	cfg.ID = randomid.NewIfEmpty(cfg.ID)
 
-	formatter, err := factory.NewFormatter(output.Config{
-		Format:      cfg.OutputFormat,
-		Destination: cfg.OutputDestination,
-		TaskID:      cfg.ID,
-		ToolName:    p.ToolName,
+	return p.Impl.run(ctx, cfg, p, finalizationTimeout)
+}
+
+func newFormatter(cfg RunConfig, toolName string) (output.Formatter, error) {
+	return factory.NewFormatter(output.Config{
+		Format: cfg.OutputFormat, Destination: cfg.OutputDestination, TaskID: cfg.ID, ToolName: toolName,
 	})
+}
+
+func (task *Collection[B]) run(ctx context.Context, cfg RunConfig, meta *ProfilerMeta, timeout time.Duration) error {
+	formatter, err := newFormatter(cfg, meta.ToolName)
 	if err != nil {
 		return fmt.Errorf("create profiling formatter: %w", err)
 	}
 
-	return executeProfiling(ctx, cfg, p, finalizationTimeout, formatter)
+	return task.executeProfiling(ctx, cfg, meta, timeout, formatter)
 }
 
-func executeProfiling(
+func (task *Collection[B]) executeProfiling(
 	ctx context.Context,
 	cfg RunConfig,
 	p *ProfilerMeta,
@@ -82,26 +87,76 @@ func executeProfiling(
 ) (returnErr error) {
 	defer func() { returnErr = errors.Join(returnErr, formatter.Close()) }()
 
-	pipelineConfig := pipeline.PipelineConfig{
+	pipelineConfig := p.pipelineConfig(cfg, formatter)
+	if err := pipelineConfig.Validate(); err != nil {
+		return err
+	}
+
+	pipe, err := task.newPipeline(pipelineConfig)
+	if err != nil {
+		return err
+	}
+	summary := &summaryOutput[B]{caller: ctx, pipe: pipe, formatter: formatter, done: make(chan error, 1)}
+	return runCollection(ctx, cfg, task.Collector, summary, finalizationTimeout)
+}
+
+func (p *ProfilerMeta) pipelineConfig(cfg RunConfig, formatter output.Formatter) *pipeline.PipelineConfig {
+	return &pipeline.PipelineConfig{
 		AggregationConfig:   p.AggregationConfig,
 		AggregationMode:     p.AggregationMode,
 		AggregationInterval: cfg.AggregationInterval,
 		TracerID:            cfg.ID,
 		Formatter:           formatter,
 	}
-	if err := pipelineConfig.Validate(); err != nil {
-		return err
-	}
-
-	return p.Impl.run(ctx, cfg, &pipelineConfig, finalizationTimeout)
 }
 
-func (task *Collection[B]) run(ctx context.Context, cfg RunConfig, config *pipeline.PipelineConfig, finalizationTimeout time.Duration) error {
-	pipe, err := task.newPipeline(config)
-	if err != nil {
+// The runner owns the collector and the overall stop deadline. The selected
+// delivery owns its queue and cancels collection on failure.
+type delivery[B pipeline.Batch] interface {
+	start(ctx context.Context, cancel context.CancelCauseFunc)
+	enqueue(ctx context.Context, batch B) error
+	finish(ctx context.Context, endFinalization func() error) error
+}
+
+type summaryOutput[B pipeline.Batch] struct {
+	caller    context.Context
+	pipe      *pipeline.Pipeline[B]
+	formatter output.Formatter
+	done      chan error
+}
+
+func (s *summaryOutput[B]) start(ctx context.Context, cancel context.CancelCauseFunc) {
+	go func() {
+		err := s.pipe.Run(ctx)
+		if err != nil {
+			cancel(err)
+		}
+		s.done <- err
+	}()
+	log.Info("aggregator started")
+}
+
+func (s *summaryOutput[B]) enqueue(ctx context.Context, batch B) error {
+	return s.pipe.Enqueue(ctx, batch)
+}
+
+func (s *summaryOutput[B]) finish(ctx context.Context, endFinalization func() error) error {
+	s.pipe.Close()
+	pipelineErr := <-s.done
+	if err := errors.Join(context.Cause(ctx), pipelineErr); err != nil {
 		return err
 	}
+	// Cancellation can arrive while the pipeline drains, before the
+	// asynchronous propagation callback has run.
+	if s.caller.Err() != nil && !IsNormalStop(s.caller) {
+		return context.Cause(s.caller)
+	}
+	return completeOutput(ctx, s.formatter, endFinalization)
+}
 
+func runCollection[B pipeline.Batch](
+	ctx context.Context, cfg RunConfig, task Collector[B], out delivery[B], finalizationTimeout time.Duration,
+) error {
 	// Collection stop must not cancel aggregation or publication.
 	processCtx, cancelProcess := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer cancelProcess(nil)
@@ -169,16 +224,7 @@ func (task *Collection[B]) run(ctx context.Context, cfg RunConfig, config *pipel
 		return fmt.Errorf("start profiler: %w", err)
 	}
 
-	pipelineDone := make(chan error, 1)
-	go func() {
-		err := pipe.Run(processCtx)
-		if err != nil {
-			cancelProcess(err)
-		}
-
-		pipelineDone <- err
-	}()
-	log.Info("aggregator started")
+	out.start(processCtx, cancelProcess)
 
 	var timer *time.Timer
 	if cfg.Duration > 0 {
@@ -190,7 +236,7 @@ func (task *Collection[B]) run(ctx context.Context, cfg RunConfig, config *pipel
 	// Integration workloads wait for this exact readiness barrier.
 	log.Info("data reading loop started")
 	enqueue := func(batch B) error {
-		return pipe.Enqueue(processCtx, batch)
+		return out.enqueue(processCtx, batch)
 	}
 	loopErr := task.ReadDataLoop(collectionCtx, enqueue)
 	if timer != nil {
@@ -223,25 +269,13 @@ func (task *Collection[B]) run(ctx context.Context, cfg RunConfig, config *pipel
 		cancelProcess(stopErr)
 	}
 
-	// The producer has exited, so closing input cannot race an enqueue.
-	pipe.Close()
-	pipelineErr := <-pipelineDone
+	// The producer has exited, so closing inputs cannot race an enqueue.
 	// Observe the caller directly as AfterFunc may not have run yet.
 	if ctx.Err() != nil && !IsNormalStop(ctx) {
 		cancelProcess(context.Cause(ctx))
 	}
-
-	if err := errors.Join(
-		context.Cause(processCtx),
-		loopErr,
-		finalErr,
-		stopErr,
-		pipelineErr,
-	); err != nil {
-		return err
-	}
-
-	return completeOutput(processCtx, config.Formatter, endFinalization)
+	outputErr := out.finish(processCtx, endFinalization)
+	return errors.Join(loopErr, finalErr, stopErr, outputErr)
 }
 
 // completeOutput keeps cancellation active through output preparation and stops

@@ -1397,8 +1397,8 @@ func TestRunViewerOutlivesFinalizationBudget(t *testing.T) {
 			}
 		},
 	}
-	err := executeProfiling(ctx, RunConfig{ID: "tui"}, &ProfilerMeta{
-		Impl: Samples(collector), AggregationConfig: testAggregationConfig(),
+	err := Samples(collector).executeProfiling(ctx, RunConfig{ID: "tui"}, &ProfilerMeta{
+		AggregationConfig: testAggregationConfig(),
 	}, budget, f)
 	if err != nil || !viewed {
 		t.Fatalf("viewed=%t error=%v", viewed, err)
