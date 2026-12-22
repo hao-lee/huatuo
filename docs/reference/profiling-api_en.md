@@ -354,9 +354,9 @@ graph. Capture-wide losses cannot be assigned to individual intervals.
   offset consistent with all readings. Missing evidence, time reversal,
   incompatible offsets or ambiguous boundaries return
   `409 recording_clock_uncertain`. The `elapsed_ns` basis remains available.
-- Each query reads and verifies the complete recording. Reading, decoding
-  and selection share the 30-second timeout and concurrency slots.
-  A narrower range cannot bypass recording limits.
+- Each query has 30 seconds to load, decode and select hits, including
+  any wait for a calculation slot. Even a narrow selection requires the
+  complete recording to pass validation.
 
 ### Select a time range in Grafana
 
@@ -389,7 +389,17 @@ seconds rounds up to milliseconds with at most 10,000 buckets. Gaps do not
 establish idleness. The flame graph always reselects individual hits. Clock
 midpoints only position selected samples on the chart. An uncertain selection
 boundary fails both queries. Use the `elapsed_ns` endpoint to check the trace.
-Each panel independently reads the recording, so use short captures.
+
+Overlapping selections for one job on the same server share one verified
+recording. Each request checks access and calculates its own result.
+Canceling a panel leaves the load running for other callers. The last caller
+releases the recording, so a later query loads it again. Downloads load
+separately and use the same two load slots.
+
+Each server runs up to two selection calculations at a time. Up to eight
+requests can share a recording, including requests waiting to calculate.
+A new load without a free slot or a ninth request for one recording returns
+503. Use short captures to keep load and selection costs down.
 
 ## Stop a Task
 

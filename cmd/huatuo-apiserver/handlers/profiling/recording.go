@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/ccfos/huatuo/internal/grafana"
@@ -34,7 +35,10 @@ import (
 
 // Bound concurrent reads and decoded hits as well as encoded trace size.
 const (
-	maxRecordingReads    = 2
+	maxRecordingReads = 2
+	// Bound pending requests as well as the two active calculations. Four
+	// dashboards can each request a series and a flame graph for one task.
+	maxRecordingUsers    = 8
 	maxRecordingBytes    = 64 << 20
 	maxRecordingHits     = 1_000_000
 	recordingReadTimeout = 30 * time.Second
@@ -65,12 +69,20 @@ func missingPublication(currentJob *job.Job) error {
 
 // PublishedRecording verifies a recording without consulting the summary store.
 func (s *Service) PublishedRecording(ctx context.Context, principal auth.Principal, requestID string) ([]byte, error) {
-	var raw []byte
-	err := s.withPublishedRecording(ctx, principal, requestID, func(_ context.Context, data []byte, _ *perfetto.Recording) error {
-		raw = data
-		return nil
-	})
-	return raw, err
+	currentJob, err := s.dualOutputJob(ctx, principal, requestID)
+	if err != nil {
+		return nil, err
+	}
+	// Downloads own their returned bytes. They count against the same load
+	// budget without retaining the encoded buffer for selection requests.
+	if s.recordings == nil || !s.recordings.reserve() {
+		return nil, ErrResultStoreUnavailable
+	}
+	defer func() { <-s.recordings.loads }()
+	readCtx, cancel := context.WithTimeout(ctx, recordingReadTimeout)
+	defer cancel()
+	data, _, err := s.recordings.read(readCtx, currentJob.ID)
+	return data, recordingError(ctx, currentJob, err)
 }
 
 // RecordingFlameGraph selects hits within the same read budget as the trace.
@@ -84,12 +96,12 @@ func (s *Service) RecordingFlameGraph(
 		return nil, err
 	}
 	var result *querierv1.SelectMergeStacktracesResponse
-	selectHits := func(readCtx context.Context, _ []byte, recording *perfetto.Recording) error {
+	selectHits := func(readCtx context.Context, recording *perfetto.Recording) error {
 		var err error
 		result, err = profilequery.SelectOnCPU(readCtx, recording, selection)
 		return err
 	}
-	err := s.withPublishedRecording(ctx, principal, requestID, selectHits)
+	err := s.withRecordingSelection(ctx, principal, requestID, selectHits)
 	return result, err
 }
 
@@ -108,12 +120,12 @@ func (s *Service) RecordingSeries(
 		return nil, err
 	}
 	var result *querierv1.SelectSeriesResponse
-	selectHits := func(readCtx context.Context, _ []byte, recording *perfetto.Recording) error {
+	selectHits := func(readCtx context.Context, recording *perfetto.Recording) error {
 		var err error
 		result, err = profilequery.SelectOnCPUSeries(readCtx, recording, selection, step)
 		return err
 	}
-	err := s.withPublishedRecording(ctx, principal, requestID, selectHits)
+	err := s.withRecordingSelection(ctx, principal, requestID, selectHits)
 	return result, err
 }
 
@@ -134,13 +146,13 @@ func (s *Service) RecordingURL(j *job.Job) *string {
 	return &view
 }
 
-// Keep the read slot and timeout until the consumer releases the decoded hits.
-func (s *Service) withPublishedRecording(
+func (s *Service) withRecordingSelection(
 	ctx context.Context,
 	principal auth.Principal,
 	requestID string,
-	consume func(context.Context, []byte, *perfetto.Recording) error,
+	selectHits func(context.Context, *perfetto.Recording) error,
 ) error {
+	// Check the current Job even when a different caller already loaded it.
 	currentJob, err := s.dualOutputJob(ctx, principal, requestID)
 	if err != nil {
 		return err
@@ -148,37 +160,166 @@ func (s *Service) withPublishedRecording(
 	if s.recordings == nil {
 		return ErrResultStoreUnavailable
 	}
-	select {
-	case s.recordingReads <- struct{}{}:
-		defer func() { <-s.recordingReads }()
-	default:
-		return ErrResultStoreUnavailable
-	}
-	readCtx, cancel := context.WithTimeout(ctx, recordingReadTimeout)
+	queryCtx, cancel := context.WithTimeout(ctx, recordingReadTimeout)
 	defer cancel()
-	data, err := s.recordings.ReadOnCPULimited(readCtx, currentJob.ID, maxRecordingBytes)
+	err = s.recordings.selectHits(queryCtx, currentJob.ID, selectHits)
+	return recordingError(ctx, currentJob, err)
+}
+
+func recordingError(ctx context.Context, currentJob *job.Job, err error) error {
 	switch {
+	case err == nil, errors.Is(err, profilequery.ErrOutsideRecording),
+		errors.Is(err, profilequery.ErrClockUncertain), errors.Is(err, profilequery.ErrInvalidQuery):
+		return err
+	case errors.Is(err, ErrResultStoreUnavailable):
+		return ErrResultStoreUnavailable
 	case errors.Is(err, profilingstore.ErrRecordingNotPublished):
 		return missingPublication(currentJob)
-	case errors.Is(err, profilingstore.ErrRecordingTooLarge):
+	case errors.Is(err, profilingstore.ErrRecordingTooLarge), errors.Is(err, perfetto.ErrTooManyHits):
 		return ErrRecordingTooLarge
-	case err != nil:
+	default:
 		return normalizeResultStoreError(ctx, currentJob.ID, err)
 	}
-	recording, err := perfetto.DecodeOnCPULimited(readCtx, data, maxRecordingHits)
-	if errors.Is(err, perfetto.ErrTooManyHits) {
-		return ErrRecordingTooLarge
+}
+
+type recordingSource interface {
+	ReadOnCPULimited(ctx context.Context, taskID string, maxBytes int64) ([]byte, error)
+}
+
+type recordingReader struct {
+	source     recordingSource
+	loads      chan struct{}
+	selections chan struct{}
+
+	mu     sync.Mutex
+	active map[string]*recordingLoad
+}
+
+type recordingLoad struct {
+	users  int // protected by recordingReader.mu
+	cancel context.CancelFunc
+	ready  chan struct{}
+
+	// Immutable after ready closes.
+	recording *perfetto.Recording
+	err       error
+}
+
+func newRecordingReader(source recordingSource) *recordingReader {
+	return &recordingReader{
+		source:     source,
+		loads:      make(chan struct{}, maxRecordingReads),
+		selections: make(chan struct{}, maxRecordingReads),
+		active:     make(map[string]*recordingLoad),
 	}
+}
+
+func (r *recordingReader) reserve() bool {
+	select {
+	case r.loads <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *recordingReader) read(ctx context.Context, id string) ([]byte, *perfetto.Recording, error) {
+	data, err := r.source.ReadOnCPULimited(ctx, id, maxRecordingBytes)
 	if err != nil {
-		return normalizeResultStoreError(ctx, currentJob.ID, err)
+		return nil, nil, err
 	}
-	if recording.TaskID != currentJob.ID {
-		return normalizeResultStoreError(ctx, currentJob.ID, errors.New("recording task ID mismatch"))
+	recording, err := perfetto.DecodeOnCPULimited(ctx, data, maxRecordingHits)
+	if err != nil {
+		return nil, nil, err
 	}
-	err = consume(readCtx, data, recording)
-	if err == nil || errors.Is(err, profilequery.ErrOutsideRecording) ||
-		errors.Is(err, profilequery.ErrClockUncertain) || errors.Is(err, profilequery.ErrInvalidQuery) {
+	if recording.TaskID != id {
+		return nil, nil, errors.New("recording task ID mismatch")
+	}
+	return data, recording, nil
+}
+
+func (r *recordingReader) selectHits(ctx context.Context, id string, selectHits func(context.Context, *perfetto.Recording) error) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return normalizeResultStoreError(ctx, requestID, err)
+	load := r.join(ctx, id)
+	if load == nil {
+		return ErrResultStoreUnavailable
+	}
+	defer r.leave(id, load)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-load.ready:
+		if load.err != nil {
+			return load.err
+		}
+	}
+	// Sharing the input must not allow unbounded concurrent aggregations.
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case r.selections <- struct{}{}:
+		defer func() { <-r.selections }()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return selectHits(ctx, load.recording)
+}
+
+func (r *recordingReader) join(ctx context.Context, id string) *recordingLoad {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// A Job has one create-only OnCPU publication in this store.
+	if load := r.active[id]; load != nil {
+		if load.users >= maxRecordingUsers {
+			return nil
+		}
+		load.users++
+		return load
+	}
+	if !r.reserve() {
+		return nil
+	}
+
+	// The first caller can disconnect while another panel still needs the load.
+	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordingReadTimeout)
+	load := &recordingLoad{users: 1, ready: make(chan struct{}), cancel: cancel}
+	r.active[id] = load
+	go func() {
+		defer cancel()
+		_, load.recording, load.err = r.read(loadCtx, id)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		close(load.ready)
+		if load.users == 0 {
+			// All callers left before the canceled read returned.
+			<-r.loads
+		} else if load.err != nil {
+			// A retry need not wait for callers to observe the failure.
+			delete(r.active, id)
+			<-r.loads
+		}
+	}()
+	return load
+}
+
+func (r *recordingReader) leave(id string, load *recordingLoad) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	load.users--
+	if load.users != 0 || r.active[id] != load {
+		return
+	}
+
+	delete(r.active, id)
+	select {
+	case <-load.ready:
+		<-r.loads
+	default:
+		// Keep the slot until the storage call or decoder has actually stopped.
+		load.cancel()
+	}
 }

@@ -96,8 +96,7 @@ type RawProfilePage struct {
 type Service struct {
 	jobs             *job.Manager
 	profileStore     *profilingstore.Store
-	recordings       *profilingstore.RecordingStore
-	recordingReads   chan struct{}
+	recordings       *recordingReader
 	dashboardBaseURL string
 }
 
@@ -112,13 +111,15 @@ func NewService(
 		return nil, errors.New("create profiling service: job manager is required")
 	}
 
-	return &Service{
+	service := &Service{
 		jobs:             jobs,
 		profileStore:     profileStore,
-		recordings:       recordings,
-		recordingReads:   make(chan struct{}, maxRecordingReads),
 		dashboardBaseURL: config.DashboardBaseURL,
-	}, nil
+	}
+	if recordings != nil {
+		service.recordings = newRecordingReader(recordings)
+	}
+	return service, nil
 }
 
 // Create validates and persists one independent Profiling Job.
