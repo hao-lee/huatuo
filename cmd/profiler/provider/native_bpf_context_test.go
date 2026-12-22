@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -240,8 +241,7 @@ func TestDrainFrozenRingBufferContinuesAfterSamplesLost(t *testing.T) {
 	}
 
 	var total int64
-	err := ringCtx.swapAndDrainRingBuffer(
-		func() any { return &abi.ProfilerEventBase{} },
+	err := ringCtx.swapAndDrainRingBuffer(memoryEvents(
 		func(batch *pipeline.SampleBatch) error {
 			for _, s := range batch.Samples {
 				total += s.Value
@@ -250,7 +250,7 @@ func TestDrainFrozenRingBufferContinuesAfterSamplesLost(t *testing.T) {
 			return nil
 		},
 		func(value int64) (int64, error) { return value, nil },
-	)
+	))
 	if err != nil {
 		t.Fatalf("swapAndDrainRingBuffer() error = %v", err)
 	}
@@ -458,7 +458,7 @@ func TestNativeBatchesHandleStackErrors(t *testing.T) {
 						err = r.enqueueOffCPUBatch([]any{&abi.ProfilerOffCPUEvent{Base: base}}, enqueue)
 					} else {
 						r.readerA = &frozenRingReaderStub{batches: []bpf.PerfEventBatch{{Events: []any{&base}}}}
-						err = r.swapAndDrainRingBuffer(func() any { return &abi.ProfilerEventBase{} }, enqueue, func(value int64) (int64, error) { return value, nil })
+						err = r.swapAndDrainRingBuffer(memoryEvents(enqueue, func(value int64) (int64, error) { return value, nil }))
 					}
 					if !errors.Is(err, tt.wantErr) {
 						t.Fatalf("error = %v, want %v", err, tt.wantErr)
@@ -513,33 +513,39 @@ func TestNativeFinalizationDrainsBothRings(t *testing.T) {
 						readerB:            b,
 						transferStateMapID: 1,
 					}
-					var p profile.Profiler
-					if memory {
-						p = &memNativeProfiler{
-							bpf:          obj,
-							ringCtx:      rings,
-							internalMode: profiling.ModeVirtualAlloc,
-						}
-					} else {
-						p = &cpuNativeProfiler{
-							bpf:     obj,
-							ringCtx: rings,
-							config:  Config{Freq: 1000000000},
-						}
-					}
-
 					var total int64
-					err := p.Finalize(t.Context(), func(batch *pipeline.SampleBatch) error {
+					var err error
+					var stop func() error
+					checkDelivery := func() {
+						t.Helper()
 						if !obj.detached || obj.closed || a.closed || b.closed {
 							t.Fatal("delivery outside detached, open resource lifetime")
 						}
-
-						for i := range batch.Samples {
-							total += batch.Samples[i].Value
-						}
-
-						return nil
-					})
+					}
+					if memory {
+						p := &memNativeProfiler{bpf: obj, ringCtx: rings, internalMode: profiling.ModeVirtualAlloc}
+						stop = p.Stop
+						err = p.Finalize(t.Context(), func(batch *pipeline.SampleBatch) error {
+							checkDelivery()
+							for i := range batch.Samples {
+								total += batch.Samples[i].Value
+							}
+							return nil
+						})
+					} else {
+						p := &onCPUProfiler{&cpuNativeProfiler{bpf: obj, ringCtx: rings, config: Config{Freq: 1_000_000_000}}}
+						stop = p.Stop
+						err = p.Finalize(t.Context(), func(batch *pipeline.OnCPUBatch) error {
+							checkDelivery()
+							if batch.FrequencyHz != 1_000_000_000 {
+								t.Fatalf("unexpected frequency %d", batch.FrequencyHz)
+							}
+							for i := range batch.Hits {
+								total += batch.Hits[i].Count
+							}
+							return nil
+						})
+					}
 					if err != nil || total != 5 || a.reads != 1 || b.reads != 1 {
 						t.Fatalf(
 							"error=%v total=%d reads=%d/%d",
@@ -554,7 +560,7 @@ func TestNativeFinalizationDrainsBothRings(t *testing.T) {
 						t.Fatal("final samples left unaccounted")
 					}
 
-					if err := p.Stop(); err != nil {
+					if err := stop(); err != nil {
 						t.Fatal(err)
 					}
 
@@ -595,7 +601,7 @@ func TestNativeFinalizationFailure(t *testing.T) {
 				cancel()
 			}
 
-			err := p.Finalize(ctx, func(*pipeline.SampleBatch) error { t.Fatal("delivered after failure"); return nil })
+			err := (&onCPUProfiler{p}).Finalize(ctx, func(*pipeline.OnCPUBatch) error { t.Fatal("delivered after failure"); return nil })
 			want := tc.detachErr
 			if tc.cancel {
 				want = context.Canceled
@@ -634,7 +640,7 @@ func TestOffCPUFinalizationDrainsUntilEmpty(t *testing.T) {
 	}
 	var total int64
 	var lost uint64
-	err := p.Finalize(t.Context(), func(batch *pipeline.SampleBatch) error {
+	err := (&offCPUProfiler{p}).Finalize(t.Context(), func(batch *pipeline.SampleBatch) error {
 		if !obj.detached || obj.closed {
 			t.Fatal("invalid resource lifetime")
 		}
@@ -704,6 +710,7 @@ func TestNativeFinalizationAccountsForPendingLoss(t *testing.T) {
 				bpf:    obj,
 				config: Config{Freq: 99},
 				ringCtx: &ringBufferContext{
+					mode:               profiling.ModeOnCPU,
 					bpf:                obj,
 					readerA:            &frozenRingReaderStub{batches: []bpf.PerfEventBatch{batch}},
 					readerB:            &frozenRingReaderStub{},
@@ -711,7 +718,7 @@ func TestNativeFinalizationAccountsForPendingLoss(t *testing.T) {
 				},
 			}
 			var dropped uint64
-			err := p.Finalize(t.Context(), func(batch *pipeline.SampleBatch) error {
+			err := (&onCPUProfiler{p}).Finalize(t.Context(), func(batch *pipeline.OnCPUBatch) error {
 				dropped += batch.DroppedSamples[types.DropReasonCollection]
 				return nil
 			})
@@ -741,7 +748,7 @@ func TestNativeFinalizationPreservesCountOnDeliveryFailure(t *testing.T) {
 			transferStateMapID: 1,
 		},
 	}
-	err := p.Finalize(t.Context(), func(*pipeline.SampleBatch) error { return failure })
+	err := (&onCPUProfiler{p}).Finalize(t.Context(), func(*pipeline.OnCPUBatch) error { return failure })
 	if !errors.Is(err, failure) || obj.values[bpfmap.SampleCountAIdx] != 3 {
 		t.Fatalf("error=%v remaining=%d", err, obj.values[bpfmap.SampleCountAIdx])
 	}
@@ -851,14 +858,13 @@ func BenchmarkDrainFrozenRingBuffer(b *testing.B) {
 		readerB:            c,
 		transferStateMapID: 1,
 	}
-	newEvent := func() any { return &abi.ProfilerEventBase{} }
 	enqueue := func(*pipeline.SampleBatch) error { return nil }
 	convert := func(value int64) (int64, error) { return value, nil }
 	b.ReportAllocs()
 	for b.Loop() {
 		a.reads, c.reads = 0, 0
 		obj.values[bpfmap.SampleCountAIdx], obj.values[bpfmap.SampleCountBIdx] = 1, 1
-		if err := r.swapAndDrainRingBuffer(newEvent, enqueue, convert); err != nil {
+		if err := r.swapAndDrainRingBuffer(memoryEvents(enqueue, convert)); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -868,6 +874,7 @@ func TestNativeFinalizationAccountsAcrossWindows(t *testing.T) {
 	obj := &finalizationBPFStub{frozenRingBPFStub: frozenRingBPFStub{values: map[uint32]uint64{bpfmap.SampleCountAIdx: 3}}}
 	a := &frozenRingReaderStub{batches: []bpf.PerfEventBatch{{}}}
 	r := &ringBufferContext{
+		mode:               profiling.ModeOnCPU,
 		bpf:                obj,
 		readerA:            a,
 		readerB:            &frozenRingReaderStub{},
@@ -879,11 +886,11 @@ func TestNativeFinalizationAccountsAcrossWindows(t *testing.T) {
 		ringCtx: r,
 	}
 	var dropped uint64
-	enqueue := func(batch *pipeline.SampleBatch) error {
+	enqueue := func(batch *pipeline.OnCPUBatch) error {
 		dropped += batch.DroppedSamples[types.DropReasonCollection]
 		return nil
 	}
-	if err := r.swapAndDrainRingBuffer(func() any { return &abi.ProfilerOnCPUEvent{} }, enqueue, p.convertCPUValue); err != nil {
+	if err := r.swapAndDrainRingBuffer(onCPUEvents(99, enqueue)); err != nil {
 		t.Fatal(err)
 	}
 	// Three failures from the previous window are reported only when a later
@@ -898,7 +905,7 @@ func TestNativeFinalizationAccountsAcrossWindows(t *testing.T) {
 			Kernstack: -1,
 		}}},
 	}}
-	if err := p.Finalize(t.Context(), enqueue); err != nil {
+	if err := (&onCPUProfiler{p}).Finalize(t.Context(), enqueue); err != nil {
 		t.Fatal(err)
 	}
 
@@ -920,7 +927,7 @@ func TestNativeStopPreservesAllCloseFailures(t *testing.T) {
 				readerA: first,
 				readerB: second,
 			}
-			var collector profile.Profiler
+			var collector interface{ Stop() error }
 			if memory {
 				collector = &memNativeProfiler{
 					bpf:     obj,
@@ -1001,7 +1008,7 @@ func TestNativeRingReadStrategy(t *testing.T) {
 		if synchronize {
 			r.synchronizeWriters = func() error { return nil }
 		}
-		err := r.swapAndDrainRingBuffer(func() any { return nil }, nil, nil)
+		err := r.swapAndDrainRingBuffer(memoryEvents(nil, nil))
 		want := 0
 		if synchronize {
 			want = 1
@@ -1037,12 +1044,12 @@ func TestFrozenDrainWaitsForWriterBeforeCounting(t *testing.T) {
 		return nil
 	}
 	var total int64
-	err := r.swapAndDrainRingBuffer(func() any { return &abi.ProfilerEventBase{} }, func(b *pipeline.SampleBatch) error {
+	err := r.swapAndDrainRingBuffer(memoryEvents(func(b *pipeline.SampleBatch) error {
 		for _, sample := range b.Samples {
 			total += sample.Value
 		}
 		return nil
-	}, func(v int64) (int64, error) { return v, nil })
+	}, func(v int64) (int64, error) { return v, nil }))
 	if err != nil || !synchronized || total != 7 || obj.values[bpfmap.SampleCountAIdx] != 0 {
 		t.Fatalf("err=%v synchronized=%v total=%d count=%d", err, synchronized, total, obj.values[bpfmap.SampleCountAIdx])
 	}
@@ -1058,26 +1065,20 @@ func TestFrozenDrainSynchronizationFailurePreservesUnreadRing(t *testing.T) {
 		transferStateMapID: 1,
 		synchronizeWriters: func() error { return failure },
 	}
-	err := r.swapAndDrainRingBuffer(func() any { return nil }, nil, nil)
+	err := r.swapAndDrainRingBuffer(memoryEvents(nil, nil))
 	if !errors.Is(err, failure) || reader.reads != 0 || obj.values[bpfmap.SampleCountAIdx] != 7 {
 		t.Fatalf("err=%v reads=%d count=%d", err, reader.reads, obj.values[bpfmap.SampleCountAIdx])
 	}
 }
 
-func TestExtractNativeEvent(t *testing.T) {
-	base := &abi.ProfilerEventBase{Value: 7}
-	got, cpu, err := extractNativeEvent(base)
-	if err != nil || got != base || cpu != nil {
-		t.Fatalf("base=%p cpu=%v err=%v", got, cpu, err)
-	}
-	onCPU := &abi.ProfilerOnCPUEvent{CPU: 0}
-	got, cpu, err = extractNativeEvent(onCPU)
-	if err != nil || got != &onCPU.Base || cpu == nil || *cpu != 0 {
-		t.Fatalf("on-CPU source=%p cpu=%v err=%v", got, cpu, err)
-	}
+func TestRejectUnexpectedNativeEvents(t *testing.T) {
+	var processor nativeSampleProcessor
 	for _, record := range []any{nil, 42, (*abi.ProfilerEventBase)(nil), (*abi.ProfilerOnCPUEvent)(nil)} {
-		if _, _, err := extractNativeEvent(record); err == nil {
-			t.Fatalf("accepted invalid event %T", record)
+		if err := processor.enqueueOnCPU([]any{record}, 99, nil); err == nil {
+			t.Fatalf("accepted invalid OnCPU event %T", record)
+		}
+		if err := processor.enqueueSamples([]any{record}, nil, nil); err == nil {
+			t.Fatalf("accepted invalid memory event %T", record)
 		}
 	}
 }
@@ -1122,12 +1123,15 @@ func nativeOnCPUWindow(t testing.TB, events []any, freq int, dropped uint64) *ty
 		t.Fatal(err)
 	}
 	out := &nativeWindowOutput{}
-	pipe := pipeline.NewPipeline(&pipeline.PipelineConfig{
+	pipe, err := pipeline.NewOnCPUPipeline(&pipeline.PipelineConfig{
 		AggregationConfig: task.AggregationConfig,
 		AggregationMode:   pipeline.AggregationModeOneShot,
 		TracerID:          "oncpu",
 		Formatter:         out,
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	processor := nativeSampleProcessor{
 		mode: cfg.Mode,
 		userCache: map[userStackCacheKey][]types.ProfileFrame{
@@ -1136,13 +1140,12 @@ func nativeOnCPUWindow(t testing.TB, events []any, freq int, dropped uint64) *ty
 		kernelCache: map[int32][]types.ProfileFrame{7: {{Name: "sys_read"}}},
 	}
 	ctx := t.Context()
-	enqueue := func(batch *pipeline.SampleBatch) error { return pipe.Enqueue(ctx, batch) }
-	cpu := task.Impl.(*cpuNativeProfiler)
-	if err := processor.enqueueSamples(events, cpu.convertCPUValue, enqueue); err != nil {
+	enqueue := func(batch *pipeline.OnCPUBatch) error { return pipe.Enqueue(ctx, batch) }
+	if err := processor.enqueueOnCPU(events, freq, enqueue); err != nil {
 		t.Fatal(err)
 	}
 	if dropped != 0 {
-		batch := &pipeline.SampleBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: dropped}}
+		batch := &pipeline.OnCPUBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: dropped}}
 		if err := enqueue(batch); err != nil {
 			t.Fatal(err)
 		}
@@ -1184,6 +1187,29 @@ func TestNativeOnCPUWindow(t *testing.T) {
 	}
 }
 
+func TestNativeOnCPUWindowGroupsByCPU(t *testing.T) {
+	first, second, third := onCPUEvent(100, 17), onCPUEvent(120, 18), onCPUEvent(140, 17)
+	second.CPU, third.CPU = 7, 7
+	w := nativeOnCPUWindow(t, []any{first, second, third}, 50, 0)
+	got := &w.Aggregated
+	if len(got.Samples) != 2 {
+		t.Fatalf("expected a row per CPU, got %v", got.Samples)
+	}
+	want := map[string]int64{"0": 20_000_000, "7": 40_000_000}
+	for i := range got.Samples {
+		sample := &got.Samples[i]
+		labels := window.Labels(got, sample)
+		if len(labels) != 3 || labels[1].Name != types.ProfileLabelCPU {
+			t.Fatalf("missing CPU label: %v", labels)
+		}
+		cpu := labels[1].StringValue
+		if weight, ok := want[cpu]; !ok || sample.Value != weight {
+			t.Fatalf("unexpected CPU %q weight %d, remaining expectations %v", cpu, sample.Value, want)
+		}
+		delete(want, cpu)
+	}
+}
+
 func BenchmarkNativeOnCPUHandoff(b *testing.B) {
 	events := make([]any, pipeline.MaxBatchSamples)
 	for i := range events {
@@ -1195,5 +1221,176 @@ func BenchmarkNativeOnCPUHandoff(b *testing.B) {
 		if len(w.Aggregated.Samples) != 1 || w.Aggregated.Samples[0].Value != int64(len(events))*10_101_010 {
 			b.Fatalf("incorrect aggregation: %v", w.Aggregated.Samples)
 		}
+	}
+}
+
+func TestNativeOnCPUHitAttribution(t *testing.T) {
+	for _, tids := range [][2]uint32{{17, 18}, {18, 17}} {
+		for _, reverse := range []bool{false, true} {
+			events := []any{onCPUEvent(100, tids[0]), onCPUEvent(120, tids[1])}
+			if reverse {
+				slices.Reverse(events)
+			}
+			for _, split := range []bool{false, true} {
+				hits := drainOnCPUHits(t, events, split)
+				checkOnCPUSelection(t, hits, 100, tids[0])
+				checkOnCPUSelection(t, hits, 120, tids[1])
+			}
+		}
+	}
+}
+
+func checkOnCPUSelection(t *testing.T, hits []pipeline.OnCPUHit, startMS uint64, expectedTID uint32) {
+	t.Helper()
+	start := startMS * uint64(time.Millisecond)
+	end := start + uint64(20*time.Millisecond)
+	selected := 0
+	for i := range hits {
+		hit := &hits[i]
+		if hit.KernelObservedNS < start || hit.KernelObservedNS >= end {
+			continue
+		}
+		selected++
+		if hit.KernelObservedNS != start || hit.TID != expectedTID || hit.CPU != 0 ||
+			hit.PID != 42 || hit.Comm != "worker" || hit.Count != 1 {
+			t.Fatalf("expected thread %d at %d ns, got %+v", expectedTID, start, hit)
+		}
+	}
+	if selected != 1 {
+		t.Fatalf("[%d,%d): expected one hit, got %d", start, end, selected)
+	}
+}
+
+func drainOnCPUHits(t *testing.T, events []any, split bool) []pipeline.OnCPUHit {
+	t.Helper()
+	regular := events
+	var tail []any
+	if split {
+		regular, tail = events[:1], events[1:]
+	}
+	obj := &finalizationBPFStub{frozenRingBPFStub: frozenRingBPFStub{values: map[uint32]uint64{
+		bpfmap.SampleCountAIdx: uint64(len(regular)),
+		bpfmap.SampleCountBIdx: uint64(len(tail)),
+	}}}
+	rings := &ringBufferContext{
+		mode:               profiling.ModeOnCPU,
+		bpf:                obj,
+		readerA:            &frozenRingReaderStub{batches: []bpf.PerfEventBatch{{Events: regular}}},
+		readerB:            &frozenRingReaderStub{batches: []bpf.PerfEventBatch{{Events: tail}}},
+		transferStateMapID: 1,
+		stackMapAID:        2,
+		stackMapBID:        3,
+	}
+	cpu := &cpuNativeProfiler{bpf: obj, ringCtx: rings, config: Config{Freq: 50}}
+	var hits []pipeline.OnCPUHit
+	enqueue := func(batch *pipeline.OnCPUBatch) error {
+		if batch.FrequencyHz != 50 {
+			t.Fatalf("unexpected OnCPU batch: %+v", batch)
+		}
+		hits = append(hits, batch.Hits...)
+		return nil
+	}
+	if err := rings.swapAndDrainRingBuffer(onCPUEvents(50, enqueue)); err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != len(regular) {
+		t.Fatalf("regular delivery has %d hits, want %d", len(hits), len(regular))
+	}
+	if err := (&onCPUProfiler{cpu}).Finalize(t.Context(), enqueue); err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != len(events) {
+		t.Fatalf("after finalization: %d hits, want %d", len(hits), len(events))
+	}
+	return hits
+}
+
+func TestOnCPUStackIDScopedToFrozenRing(t *testing.T) {
+	// The same stack ID has one frame in A and two in B.
+	obj := &stackResolutionBPF{
+		frozenRingBPFStub: frozenRingBPFStub{values: map[uint32]uint64{bpfmap.SampleCountAIdx: 1, bpfmap.SampleCountBIdx: 1}},
+		readStack: func(mapID uint32, key []byte) ([]byte, error) {
+			if binary.LittleEndian.Uint32(key) != 7 {
+				t.Fatalf("unexpected stack ID %v", key)
+			}
+			raw := make([]byte, bpfmap.StackTraceLen*8)
+			binary.LittleEndian.PutUint64(raw, 0x1000)
+			if mapID == 3 {
+				binary.LittleEndian.PutUint64(raw[8:], 0x2000)
+			}
+			return raw, nil
+		},
+	}
+	reader := func(ms uint64) *frozenRingReaderStub {
+		e := onCPUEvent(ms, 17)
+		e.Base.Userstack = -1
+		return &frozenRingReaderStub{batches: []bpf.PerfEventBatch{{Events: []any{e}}}}
+	}
+	rings := &ringBufferContext{
+		mode:               profiling.ModeOnCPU,
+		bpf:                obj,
+		readerA:            reader(100),
+		readerB:            reader(120),
+		transferStateMapID: 1,
+		stackMapAID:        2,
+		stackMapBID:        3,
+	}
+	var hits []pipeline.OnCPUHit
+	enqueue := func(batch *pipeline.OnCPUBatch) error {
+		hits = append(hits, batch.Hits...)
+		return nil
+	}
+	for range 2 {
+		if err := rings.swapAndDrainRingBuffer(onCPUEvents(50, enqueue)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(hits) != 2 || hits[0].KernelObservedNS != 100_000_000 || len(hits[0].KernelFrames) != 1 ||
+		hits[1].KernelObservedNS != 120_000_000 || len(hits[1].KernelFrames) != 2 {
+		t.Fatalf("wrong stack after ring swap: %+v", hits)
+	}
+}
+
+func TestNativeOnCPUHitBatches(t *testing.T) {
+	events := make([]any, pipeline.MaxBatchSamples+1)
+	for i := range events {
+		events[i] = onCPUEvent(uint64(i), uint32(i+1))
+	}
+	p := nativeSampleProcessor{
+		userCache: map[userStackCacheKey][]types.ProfileFrame{
+			{PID: 42, StackID: 7}: {{Name: "worker_main"}},
+		},
+		kernelCache: map[int32][]types.ProfileFrame{7: {{Name: "sys_read"}}},
+	}
+	var batches []*pipeline.OnCPUBatch
+	enqueue := func(batch *pipeline.OnCPUBatch) error {
+		batches = append(batches, batch)
+		return nil
+	}
+	if err := p.enqueueOnCPU(events, 99, enqueue); err != nil {
+		t.Fatal(err)
+	}
+	if len(batches) != 2 || len(batches[0].Hits) != pipeline.MaxBatchSamples || len(batches[1].Hits) != 1 {
+		t.Fatalf("unexpected batch split: %v", batches)
+	}
+	first := &batches[0].Hits[0]
+	last := &batches[1].Hits[0]
+	if first.TID != 1 || last.TID != pipeline.MaxBatchSamples+1 || first.UserFrames[0].Name != "worker_main" || first.KernelFrames[0].Name != "sys_read" {
+		t.Fatalf("first=%+v last=%+v", first, last)
+	}
+
+	batches = nil
+	p.kernelCache[7] = []types.ProfileFrame{{Name: strings.Repeat("x", pipeline.MaxBatchTextBytes/2)}}
+	if err := p.enqueueOnCPU(events[:2], 99, enqueue); err != nil || len(batches) != 2 {
+		t.Fatalf("text split: batches=%v err=%v", batches, err)
+	}
+	rejected := errors.New("batch rejected")
+	calls := 0
+	err := p.enqueueOnCPU(events[:3], 99, func(*pipeline.OnCPUBatch) error {
+		calls++
+		return rejected
+	})
+	if !errors.Is(err, rejected) || calls != 1 {
+		t.Fatalf("rejection: calls=%d error=%v", calls, err)
 	}
 }
