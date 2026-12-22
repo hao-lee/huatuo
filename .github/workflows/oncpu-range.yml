@@ -1,0 +1,134 @@
+name: OnCPU capture coverage and query
+on:
+  push:
+    branches: [profiler-oncpu-range-ci]
+permissions:
+  contents: read
+jobs:
+  recording:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [coverage]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 32
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate Huatuo test prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+      - name: Check that the regression test detects lost paths before the fix
+        if: matrix.check == 'coverage'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          file = Path("cmd/huatuo-apiserver/handlers/profiling/service_test.go")
+          s = file.read_text()
+          test = s[s.index("func TestRecordingURLCoversCapture("):s.index("type publicationSource struct")]
+          test = test.replace(", bounds: meta.UnixTimeRange()", "")
+          subprocess.run(["git","restore","--source=108fcdcc179226ffa57eb4fc5829e1ba6e33b133","--worktree","--","cmd","internal","pkg","core"],check=True)
+          old = file.read_text().replace('"net/url"', '"net/url"\n "strconv"\n "slices"\n profilequery "github.com/ccfos/huatuo/internal/profiling/query"\n "github.com/ccfos/huatuo/pkg/types"')
+          file.write_text(old + "\n" + test)
+          PY
+          if go test -count=1 -run '^TestRecordingURLCoversCapture$' ./cmd/huatuo-apiserver/handlers/profiling > "$RUNNER_TEMP/before" 2>&1; then exit 1; fi
+          cat "$RUNNER_TEMP/before"
+          grep -F 'shift -3: total=4000000000' "$RUNNER_TEMP/before"
+          grep -F 'shift 3: total=4000000000' "$RUNNER_TEMP/before"
+          git restore --worktree -- cmd internal pkg core
+          go test -count=1 -v -run '^TestRecordingURL' ./cmd/huatuo-apiserver/handlers/profiling
+      - name: Verify API, job and profiling compatibility
+        if: matrix.check == 'unit'
+        run: |
+          go test -count=1 ./core/autotracing ./internal/profiling/formatter/... ./cmd/profiler/... ./internal/profiling/{profile,pipeline,oncpu} ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/... ./cmd/huatuo-apiserver/... ./internal/profiling/{aggregation,window,query,perfetto/...} ./pkg/profiling/...
+      - name: Race detection
+        if: matrix.check == 'race'
+        run: |
+          go test -race -count=3 -run 'TestNewSelects|TestNewRecording|TestNativeOnCPU|TestRunOnCPU|TestOnCPU|TestSelectOnCPU|TestSelectMergeStacktracesUses|TestJobRequestContext|TestPublished|TestRecording|TestServerAPIError' ./cmd/profiler/provider ./internal/profiling/{profile,pipeline} ./cmd/huatuo-apiserver/handlers/... ./internal/profiling/query ./pkg/profiling/store ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers
+      - name: Lint changed packages
+        if: matrix.check == 'lint'
+        run: |
+          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
+          golangci-lint run --config .golangci.yaml ./internal/profiling/{aggregation,oncpu,window,formatter/json} ./cmd/huatuo-apiserver/handlers/... ./internal/profiling/query ./internal/profiling/perfetto/... ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/server ./integration/testdata/oncpu_recording ./internal/profiling/profile ./internal/toolstream/... ./internal/profiling/pipeline ./cmd/profiler/... ./pkg/profiling/...
+      - name: Compare summary and recording costs on the same runner
+        if: matrix.check == 'bench'
+        run: |
+          set -o pipefail
+          for code in range core; do
+            if [[ $code == core ]]; then
+              git restore --source=108fcdcc179226ffa57eb4fc5829e1ba6e33b133 --worktree -- internal/profiling cmd/profiler pkg/profiling
+            fi
+            echo "Benchmark version=$code"
+            go test -run '^$' -bench '^Benchmark(OnCPUResult|NativeOnCPUHandoff|NativeOnCPUPerfetto)$' -benchmem -benchtime=500ms -count=3 ./cmd/profiler/provider ./internal/profiling/profile | tee "$RUNNER_TEMP/$code.txt"
+          done
+          python3 - "$RUNNER_TEMP" <<'PY'
+          from pathlib import Path
+          from statistics import median
+          import sys
+
+          def handoff(name):
+              lines = (Path(sys.argv[1]) / (name + '.txt')).read_text().splitlines()
+              values = [int(line.split()[-2]) for line in lines if line.startswith('BenchmarkNativeOnCPUHandoff-')]
+              assert len(values) == 3, values
+              return median(values)
+
+          before, after = handoff("core"), handoff("range")
+          print("Handoff allocations per 256 hits:", before, "->", after)
+          assert after <= before, (before, after)
+          PY
+      - name: Preserve benchmark output
+        if: always() && matrix.check == 'bench'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oncpu-benchmarks
+          path: |
+            ${{ runner.temp }}/core.txt
+            ${{ runner.temp }}/range.txt
+          retention-days: 1
+      - name: Build the Agent and standalone integration test
+        if: matrix.check == 'es' || matrix.check == 'platform'
+        run: |
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          if [[ '${{ matrix.check }}' == 'es' ]]; then go test -race -c -o _output/bin/test-recording ./integration/testdata/oncpu_recording; fi
+      - name: Build platform and install browser driver
+        if: matrix.check == 'platform'
+        run: |
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          go build -o _output/bin/profiler ./cmd/profiler
+          mkdir -p _output/bpf
+          cp bpf/*.o _output/bpf/
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5
+          google-chrome --version
+          docker pull grafana/grafana-oss:12.0.3
+      - name: Run Agent and selected Elasticsearch integration
+        if: matrix.check == 'es' || matrix.check == 'platform'
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          if [[ '${{ matrix.check }}' == 'platform' ]]; then
+            sudo env HUATUO_BROWSER_EVIDENCE="$RUNNER_TEMP/evidence" "$RUNNER_TEMP/browser/bin/python" -u integration/testdata/oncpu_recording/verify_platform.py
+          else
+            sudo env HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 5m
+          fi
+      - name: Save Grafana views
+        if: always() && matrix.check == 'platform'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oncpu-browser
+          path: ${{ runner.temp }}/evidence/*.png
+          if-no-files-found: ignore
+          retention-days: 1
