@@ -292,6 +292,8 @@ Content-Type: application/json
 {"hostname":"node-1","scope":"host","duration_seconds":10,"type":"cpu","language":"c","mode":"oncpu","result_kind":"recording"}
 ```
 
+When recording reads are disabled, creation returns 503 before starting a
+recording task. This check does not probe the Agent or its ES write access.
 Use `data.request_id` to retrieve the task. The Agent publishes one recording.
 The apiserver derives full and selected flame graphs from it on demand.
 Delivery failure fails the task without a summary fallback. The producer

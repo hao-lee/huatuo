@@ -131,6 +131,10 @@ func (s *Service) Create(
 	if err := validateCreateInput(input); err != nil {
 		return nil, fmt.Errorf("%w: %w", job.ErrInvalidQuery, err)
 	}
+	// A recording has no usable summary fallback when reads are disabled.
+	if input.Spec.ResultKind == profilingdomain.ResultRecording && s.recordings == nil {
+		return nil, ErrResultStoreUnavailable
+	}
 	return s.jobs.Create(ctx, &job.CreateRequest{
 		UserID:      principal.ID,
 		Hostname:    input.Hostname,

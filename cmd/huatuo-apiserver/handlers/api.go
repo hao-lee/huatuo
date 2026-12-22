@@ -349,11 +349,18 @@ func (h *APIHandler) GetRawProfiles(
 	if err != nil {
 		return nil, serverAPIError(err)
 	}
-	result, err := rawProfileResponse(page)
+	items, err := rawProfiles(page.Items, maxRawProfileResponseBytes)
 	if err != nil {
 		return nil, serverAPIError(err)
 	}
-	return serverapi.GetRawProfiles200JSONResponse(result), nil
+	return serverapi.GetRawProfiles200JSONResponse(serverapi.RawProfilePageResponse{
+		Data: serverapi.RawProfilePage{
+			Items:   items,
+			Limit:   page.Limit,
+			Offset:  page.Offset,
+			HasMore: page.HasMore,
+		},
+	}), nil
 }
 
 // GetPublishedRecording writes the original trace only after full validation.
@@ -396,21 +403,6 @@ func (h *APIHandler) GetRecordingFlameGraph(
 	}
 	return serverapi.GetRecordingFlameGraph200ApplicationProtoResponse{
 		ProtobufResponseApplicationProtoResponse: protobufResponse(data),
-	}, nil
-}
-
-func rawProfileResponse(page *profilinghandler.RawProfilePage) (serverapi.RawProfilePageResponse, error) {
-	items, err := rawProfiles(page.Items, maxRawProfileResponseBytes)
-	if err != nil {
-		return serverapi.RawProfilePageResponse{}, err
-	}
-	return serverapi.RawProfilePageResponse{
-		Data: serverapi.RawProfilePage{
-			Items:   items,
-			Limit:   page.Limit,
-			Offset:  page.Offset,
-			HasMore: page.HasMore,
-		},
 	}, nil
 }
 

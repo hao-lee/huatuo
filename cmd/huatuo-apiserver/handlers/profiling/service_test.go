@@ -132,6 +132,20 @@ func TestCreateRejectsInvalidDurationAtServiceBoundary(t *testing.T) {
 	}
 }
 
+func TestRecordingRequiresConfiguredReader(t *testing.T) {
+	s := &Service{}
+	input := &CreateInput{
+		Hostname: "node-1", DurationSeconds: 5, Scope: observation.ScopeTypeHost,
+		Spec: profilingdomain.Spec{
+			Type: profilingdomain.TypeCPU, Language: profilingdomain.LanguageC,
+			Mode: profilingdomain.ModeOnCPU, ResultKind: profilingdomain.ResultRecording,
+		},
+	}
+	if _, err := s.Create(t.Context(), auth.Principal{}, input); !errors.Is(err, ErrResultStoreUnavailable) {
+		t.Fatalf("recording without reader: %v", err)
+	}
+}
+
 func TestPublishedResultsMissingMarker(t *testing.T) {
 	for _, status := range []job.Status{job.StatusPending, job.StatusRunning, job.StatusStopping, job.StatusTerminal} {
 		want := ErrResultNotReady

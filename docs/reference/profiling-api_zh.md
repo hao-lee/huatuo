@@ -311,6 +311,7 @@ Content-Type: application/json
 {"hostname":"node-1","scope":"host","duration_seconds":10,"type":"cpu","language":"c","mode":"oncpu","result_kind":"recording"}
 ```
 
+apiserver 未启用录制读取时，创建录制任务直接返回 503。此检查不探测 Agent 或其 ES 写权限。
 用返回的 `data.request_id` 查任务。Agent 只发布录制，apiserver 按需从同一份录制生成整段和选区火焰图。
 交付明确失败时任务失败，不回退到汇总。超过 64 MiB 或 100 万条命中时，采集端在发布前拒绝交付。
 

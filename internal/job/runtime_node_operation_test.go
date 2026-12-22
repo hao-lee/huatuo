@@ -23,6 +23,7 @@ import (
 
 	nodeapi "github.com/ccfos/huatuo/apis/v1/node"
 	"github.com/ccfos/huatuo/client"
+	"github.com/ccfos/huatuo/internal/storage/driver"
 	"github.com/ccfos/huatuo/pkg/profiling"
 )
 
@@ -141,7 +142,23 @@ func TestRecordingOperationRequest(t *testing.T) {
 	pending := testJob("6922bb72-e357-46f1-969a-40316f2bc4b1", StatusPending, time.Now())
 	for _, kind := range []profiling.ResultKind{"", profiling.ResultSummary, profiling.ResultRecording} {
 		pending.Spec.Profiling.ResultKind = kind
-		req, err := buildStartOperationRequest(pending)
+		mapper := recordMapper{}
+		data, err := mapper.Encode(pending)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields, err := mapper.Fields(pending)
+		if err != nil {
+			t.Fatal(err)
+		}
+		restored, err := mapper.Decode(driver.Record{ID: pending.ID, Data: data, Fields: fields})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := restored.Spec.Profiling.ResultKind; got != kind {
+			t.Fatalf("restored kind = %q, want %q", got, kind)
+		}
+		req, err := buildStartOperationRequest(restored)
 		if err != nil {
 			t.Fatal(err)
 		}
