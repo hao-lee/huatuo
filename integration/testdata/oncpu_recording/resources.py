@@ -81,10 +81,10 @@ def prepare(work):
 
 
 @contextmanager
-def server(work, label):
+def server(work, label, executable='huatuo-apiserver'):
     log = OUTPUT / (label + '.log')
     with log.open('w') as out:
-        child = subprocess.Popen([v.BINS / 'huatuo-apiserver', '--config-dir', work], stdout=out, stderr=subprocess.STDOUT)
+        child = subprocess.Popen([v.BINS / executable, '--config-dir', work], stdout=out, stderr=subprocess.STDOUT)
         try:
             v.wait_ready(v.API, 'owner')
             yield psutil.Process(child.pid), log
@@ -223,6 +223,45 @@ def queries(work, jobs):
                                 time.sleep(.055)
 
 
+def paired(work, jobs):
+    # Use identical bytes, host and index for both binaries, reversing order
+    # on the second pass. Neither binary includes the timing hooks.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for name in ('medium0', 'large'):
+            job = jobs[name]
+            for num, version in enumerate(('baseline', 'shared', 'shared', 'baseline')):
+                key = f'pair-{name}-{num}-{version}'
+                with server(work, key, 'api-' + version) as (proc, log):
+                    for width in (10000, 40):
+                        label = f'{key}-{width}'
+                        for trial in range(-1, 5):
+                            start = WALL if width == 10000 else WALL+2000+max(trial, 0)
+                            if trial == 0:
+                                before = stats(v.RECORDINGS)['get']['total']
+                                cpu = cpu_ms(proc)
+                            barrier = threading.Barrier(3)
+                            requests = [pool.submit(rpc, job, panel, start, start+width, barrier)
+                                        for panel in ROUTES]
+                            begin = CLOCK()
+                            barrier.wait(timeout=15)
+                            results = [r.result() for r in requests]
+                            elapsed = 1000*(CLOCK()-begin)
+                            assert all(r['code'] == 200 for r in results), results
+                            if trial >= 0:
+                                save('paired', label=label, name=name, version=version, width=width,
+                                     trial=trial, responses=results, ms=elapsed)
+                            time.sleep(.055)
+                        cpu_used = cpu_ms(proc)-cpu
+                        gets = stats(v.RECORDINGS)['get']['total']-before
+                        expected_gets = 5*(1+(job['size']+1048575)//1048576)
+                        if version == 'baseline':
+                            expected_gets *= 2
+                        save('usage', label=label, name=name, version=version, width=width,
+                             es_get=gets, cpu_ms=cpu_used, hwm_kib=hwm(proc))
+                        print('PAIRED', label, 'ES_GET', gets, 'CPU_MS', cpu_used, 'HWM_KIB', hwm(proc))
+                        assert gets == expected_gets, (label, gets, expected_gets)
+
+
 def main(kind):
     OUTPUT.mkdir(exist_ok=True)
     save('machine', cpus=os.cpu_count(), memory=psutil.virtual_memory().total)
@@ -236,7 +275,9 @@ def main(kind):
             with tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 v.configure(work)
-                if kind == 'queries':
+                if kind == 'paired':
+                    paired(work, prepare(work))
+                elif kind == 'queries':
                     queries(work, prepare(work))
                 elif kind == 'cancel':
                     from cancel_resources import test
