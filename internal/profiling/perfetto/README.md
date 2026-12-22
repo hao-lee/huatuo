@@ -4,14 +4,17 @@ This package encodes short OnCPU captures as Perfetto trace packets.
 The [profiler CLI](../../../docs/reference/profiler-cli_en.md#native-on-cpu-recordings)
 can deliver a recording for later selection and aggregation.
 
-The producer gives `oncpu.NewEncoder` an `io.Writer` and a fixed sampling rate.
-Call `WriteBatch` synchronously before releasing each batch, including a final
-batch containing only collection losses. `Finish` takes the actual capture
+The producer gives `perfetto.NewOnCPUEncoder` an `io.Writer` and a fixed sampling
+rate. The recording task checks each batch's size, frequency and loss reasons
+before enqueueing it. Call `WriteBatch(hits, dropped)` synchronously with the
+read-only `[]oncpu.Hit` and collection loss count, including a possible final
+loss-only delivery. `Finish` takes `*oncpu.Metadata` with the actual capture
 bounds, task, host and boot IDs, and any clock readings. The caller owns the
 writer and must discard incomplete output after an error.
 
 A reader calls `perfetto.DecodeOnCPU` on a complete, size-bounded record after
-verifying delivery integrity. It returns hits in delivery order. Filter on
+verifying delivery integrity. The resulting `*oncpu.Recording` retains delivery
+order and the original weights checked against the sampling rate. Filter on
 `KernelObservedNS` using a half-open interval and use `WeightNS` for CPU time.
 Frames can be shared within a batch. Treat them as immutable.
 

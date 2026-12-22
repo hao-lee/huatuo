@@ -38,7 +38,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/promql/parser"
 
-	"github.com/ccfos/huatuo/internal/profiling/perfetto"
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/window"
 	"github.com/ccfos/huatuo/internal/storage/driver"
 	"github.com/ccfos/huatuo/internal/timeutil"
@@ -3022,15 +3022,18 @@ func TestSelectOnCPUBoundaries(t *testing.T) {
 		start  = 119_000_000
 		period = 1_000_000_000 / 99
 	)
-	r := &perfetto.Recording{
-		Metadata:    perfetto.Metadata{StartNS: start, EndNS: 160_000_000},
+	r := &oncpu.Recording{
+		Metadata:    oncpu.Metadata{StartNS: start, EndNS: 160_000_000},
 		FrequencyHz: 99, DroppedSamples: 7,
 	}
 	// Arrival order must not determine which side of a boundary a hit is on.
 	for _, ts := range []uint64{160_000_000, 120_000_000, 119_999_999, 131_000_000, 140_000_000, 159_999_999, 139_999_999} {
-		r.Hits = append(r.Hits, perfetto.Hit{
-			KernelObservedNS: ts, PID: 42, Comm: "worker", Count: 1, WeightNS: period,
-			UserFrames: []types.ProfileFrame{{Name: "main"}},
+		r.Hits = append(r.Hits, oncpu.RecordedHit{
+			Hit: oncpu.Hit{
+				KernelObservedNS: ts, PID: 42, Comm: "worker", Count: 1,
+				UserFrames: []types.ProfileFrame{{Name: "main"}},
+			},
+			WeightNS: period,
 		})
 	}
 	for _, tc := range []struct{ from, to, hits int64 }{
@@ -3056,10 +3059,13 @@ func TestSelectOnCPUBoundaries(t *testing.T) {
 
 func TestSelectOnCPUAttribution(t *testing.T) {
 	const period = 10_000_000
-	base := perfetto.Hit{
-		KernelObservedNS: 20, Comm: "worker,main", PID: 42, TID: 101, CPU: 1,
-		UserFrames: []types.ProfileFrame{{Name: "main"}, {Name: "worker"}},
-		Count:      1, WeightNS: period,
+	base := oncpu.RecordedHit{
+		Hit: oncpu.Hit{
+			KernelObservedNS: 20, Comm: "worker,main", PID: 42, TID: 101, CPU: 1,
+			UserFrames: []types.ProfileFrame{{Name: "main"}, {Name: "worker"}},
+			Count:      1,
+		},
+		WeightNS: period,
 	}
 	interrupt := base
 	interrupt.CPU, interrupt.TID = 2, 102
@@ -3068,7 +3074,7 @@ func TestSelectOnCPUAttribution(t *testing.T) {
 	missing := base
 	missing.UserFrames = nil
 	missing.Comm = "renamed"
-	r := &perfetto.Recording{Metadata: perfetto.Metadata{StartNS: 10, EndNS: 30}, FrequencyHz: 100, Hits: []perfetto.Hit{base, interrupt, missing}}
+	r := &oncpu.Recording{Metadata: oncpu.Metadata{StartNS: 10, EndNS: 30}, FrequencyHz: 100, Hits: []oncpu.RecordedHit{base, interrupt, missing}}
 	sel := OnCPUSelection{TimeBasis: "elapsed_ns", Start: 10, End: 11}
 	result, err := SelectOnCPU(t.Context(), r, sel)
 	if err != nil {
@@ -3107,11 +3113,11 @@ func TestSelectOnCPUClock(t *testing.T) {
 		wall   = wallMS * 1_000_000
 		start  = 116_998_226_919
 	)
-	a := perfetto.ClockSnapshot{MonotonicNS: start, RealtimeBeforeNS: wall - 10, RealtimeAfterNS: wall + 10}
-	b := perfetto.ClockSnapshot{MonotonicNS: start + 50_000_000, RealtimeBeforeNS: wall + 49_999_995, RealtimeAfterNS: wall + 50_000_005}
-	r := &perfetto.Recording{
-		Metadata:    perfetto.Metadata{StartNS: start, EndNS: b.MonotonicNS, Clocks: []perfetto.ClockSnapshot{a, b}},
-		FrequencyHz: 100, Hits: []perfetto.Hit{{KernelObservedNS: start + 20_000_000, Count: 1, WeightNS: 10_000_000}},
+	a := oncpu.ClockSnapshot{MonotonicNS: start, RealtimeBeforeNS: wall - 10, RealtimeAfterNS: wall + 10}
+	b := oncpu.ClockSnapshot{MonotonicNS: start + 50_000_000, RealtimeBeforeNS: wall + 49_999_995, RealtimeAfterNS: wall + 50_000_005}
+	r := &oncpu.Recording{
+		Metadata:    oncpu.Metadata{StartNS: start, EndNS: b.MonotonicNS, Clocks: []oncpu.ClockSnapshot{a, b}},
+		FrequencyHz: 100, Hits: []oncpu.RecordedHit{{Hit: oncpu.Hit{KernelObservedNS: start + 20_000_000, Count: 1}, WeightNS: 10_000_000}},
 	}
 	sel := OnCPUSelection{TimeBasis: "unix_ms", Start: wallMS + 19, End: wallMS + 21}
 	result, err := SelectOnCPU(t.Context(), r, sel)
@@ -3126,8 +3132,8 @@ func TestSelectOnCPUClock(t *testing.T) {
 	}
 	// An exact intermediate reading resolves the same boundary without
 	// duplicating the hit. An incompatible one invalidates the alignment.
-	anchor := perfetto.ClockSnapshot{MonotonicNS: start + 10_000_000, RealtimeBeforeNS: wall + 10_000_000, RealtimeAfterNS: wall + 10_000_000}
-	r.Clocks = []perfetto.ClockSnapshot{a, anchor, b}
+	anchor := oncpu.ClockSnapshot{MonotonicNS: start + 10_000_000, RealtimeBeforeNS: wall + 10_000_000, RealtimeAfterNS: wall + 10_000_000}
+	r.Clocks = []oncpu.ClockSnapshot{a, anchor, b}
 	for _, tc := range []struct{ from, to, weight int64 }{
 		{10, 20, 0},
 		{20, 21, 10_000_000},
@@ -3143,7 +3149,7 @@ func TestSelectOnCPUClock(t *testing.T) {
 	jump.RealtimeBeforeNS += 1_000_000
 	jump.RealtimeAfterNS += 1_000_000
 	backward.RealtimeAfterNS = backward.RealtimeBeforeNS - 1
-	for _, clocks := range [][]perfetto.ClockSnapshot{nil, {a}, {a, jump}, {a, backward}, {a, anchor, b}} {
+	for _, clocks := range [][]oncpu.ClockSnapshot{nil, {a}, {a, jump}, {a, backward}, {a, anchor, b}} {
 		r.Clocks = clocks
 		if got, err := SelectOnCPU(t.Context(), r, sel); !errors.Is(err, ErrClockUncertain) || got != nil {
 			t.Fatalf("unusable clocks %v: %v, %v", clocks, got, err)
@@ -3156,7 +3162,7 @@ func TestSelectOnCPUClock(t *testing.T) {
 }
 
 func TestSelectOnCPUInvalidRanges(t *testing.T) {
-	r := &perfetto.Recording{Metadata: perfetto.Metadata{StartNS: 40, EndNS: 60}, FrequencyHz: 100}
+	r := &oncpu.Recording{Metadata: oncpu.Metadata{StartNS: 40, EndNS: 60}, FrequencyHz: 100}
 	for _, q := range []OnCPUSelection{
 		{TimeBasis: "elapsed_ns", Start: -1, End: 2},
 		{TimeBasis: "elapsed_ns", Start: 2, End: 2},
@@ -3179,7 +3185,7 @@ func TestSelectOnCPUInvalidRanges(t *testing.T) {
 	if got, err := SelectOnCPU(ctx, r, q); !errors.Is(err, context.Canceled) || got != nil {
 		t.Fatalf("canceled: %v, %v", got, err)
 	}
-	r.Hits = []perfetto.Hit{{KernelObservedNS: 41, PID: 1, WeightNS: math.MaxInt64}, {KernelObservedNS: 42, PID: 2, WeightNS: 1}}
+	r.Hits = []oncpu.RecordedHit{{Hit: oncpu.Hit{KernelObservedNS: 41, PID: 1}, WeightNS: math.MaxInt64}, {Hit: oncpu.Hit{KernelObservedNS: 42, PID: 2}, WeightNS: 1}}
 	if got, err := SelectOnCPU(t.Context(), r, q); err == nil || got != nil {
 		t.Fatalf("overflow across stacks: %v, %v", got, err)
 	}
@@ -3188,14 +3194,14 @@ func TestSelectOnCPUInvalidRanges(t *testing.T) {
 func TestSelectOnCPUSeries(t *testing.T) {
 	const ms = uint64(time.Millisecond)
 	const wall = uint64(1735732800000)
-	snapshot := func(at uint64) perfetto.ClockSnapshot {
-		return perfetto.ClockSnapshot{MonotonicNS: at * ms, RealtimeBeforeNS: (wall + at) * ms, RealtimeAfterNS: (wall + at) * ms}
+	snapshot := func(at uint64) oncpu.ClockSnapshot {
+		return oncpu.ClockSnapshot{MonotonicNS: at * ms, RealtimeBeforeNS: (wall + at) * ms, RealtimeAfterNS: (wall + at) * ms}
 	}
-	recording := &perfetto.Recording{Metadata: perfetto.Metadata{
-		TaskID: "test", StartNS: 0, EndNS: 50 * ms, Clocks: []perfetto.ClockSnapshot{snapshot(0), snapshot(50)},
+	recording := &oncpu.Recording{Metadata: oncpu.Metadata{
+		TaskID: "test", StartNS: 0, EndNS: 50 * ms, Clocks: []oncpu.ClockSnapshot{snapshot(0), snapshot(50)},
 	}}
 	for _, at := range []uint64{30, 19, 10, 24, 9, 10} {
-		recording.Hits = append(recording.Hits, perfetto.Hit{KernelObservedNS: at * ms, WeightNS: int64(ms), Count: 1})
+		recording.Hits = append(recording.Hits, oncpu.RecordedHit{Hit: oncpu.Hit{KernelObservedNS: at * ms, Count: 1}, WeightNS: int64(ms)})
 	}
 	selection := OnCPUSelection{TimeBasis: "unix_ms", Start: int64(wall) + 10, End: int64(wall) + 30}
 	result, err := SelectOnCPUSeries(t.Context(), recording, selection, .01)

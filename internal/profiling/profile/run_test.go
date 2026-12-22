@@ -34,6 +34,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 
 	"github.com/ccfos/huatuo/internal/log"
 	output "github.com/ccfos/huatuo/internal/profiling/formatter"
@@ -721,11 +722,11 @@ func (c *onCPUCollector) ReadDataLoop(_ context.Context, enqueue func(*pipeline.
 	if c.tailOnly {
 		return nil
 	}
-	return enqueue(&pipeline.OnCPUBatch{FrequencyHz: c.frequency, Hits: []pipeline.OnCPUHit{{Count: 1, Comm: "worker", PID: 42, TID: 17}}})
+	return enqueue(&pipeline.OnCPUBatch{FrequencyHz: c.frequency, Hits: []oncpu.Hit{{Count: 1, Comm: "worker", PID: 42, TID: 17}}})
 }
 
 func (c *onCPUCollector) Finalize(_ context.Context, enqueue func(*pipeline.OnCPUBatch) error) error {
-	return enqueue(&pipeline.OnCPUBatch{FrequencyHz: c.frequency, Hits: []pipeline.OnCPUHit{{Count: 1, Comm: "worker", PID: 42, TID: 18}}})
+	return enqueue(&pipeline.OnCPUBatch{FrequencyHz: c.frequency, Hits: []oncpu.Hit{{Count: 1, Comm: "worker", PID: 42, TID: 18}}})
 }
 
 func TestRunOnCPUIndependentTasks(t *testing.T) {
@@ -1463,7 +1464,7 @@ func (c *recordingCollector) Start(context.Context) error {
 }
 
 func (c *recordingCollector) ReadDataLoop(_ context.Context, enqueue func(*pipeline.OnCPUBatch) error) error {
-	hit := pipeline.OnCPUHit{
+	hit := oncpu.Hit{
 		KernelObservedNS: c.clock.start, Count: 1, PID: 41, TID: 42, Comm: "test",
 		UserFrames: []types.ProfileFrame{{Name: "read"}},
 	}
@@ -1479,7 +1480,7 @@ func (c *recordingCollector) ReadDataLoop(_ context.Context, enqueue func(*pipel
 	case "large":
 		hit.UserFrames[0].Name = strings.Repeat("f", 2*profiling.MaxRecordingFrameBytes)
 	}
-	return enqueue(&pipeline.OnCPUBatch{FrequencyHz: 100, Hits: []pipeline.OnCPUHit{hit}})
+	return enqueue(&pipeline.OnCPUBatch{FrequencyHz: 100, Hits: []oncpu.Hit{hit}})
 }
 
 func (c *recordingCollector) Finalize(_ context.Context, enqueue func(*pipeline.OnCPUBatch) error) error {
@@ -1491,11 +1492,11 @@ func (c *recordingCollector) Finalize(_ context.Context, enqueue func(*pipeline.
 		return nil
 	}
 	if c.failure != "loss only" {
-		tail := pipeline.OnCPUHit{
+		tail := oncpu.Hit{
 			KernelObservedNS: c.clock.end, Count: 2, PID: 41, TID: 43, Comm: "test",
 			KernelFrames: []types.ProfileFrame{{Name: "tail"}},
 		}
-		if err := enqueue(&pipeline.OnCPUBatch{FrequencyHz: 100, Hits: []pipeline.OnCPUHit{tail}}); err != nil {
+		if err := enqueue(&pipeline.OnCPUBatch{FrequencyHz: 100, Hits: []oncpu.Hit{tail}}); err != nil {
 			return err
 		}
 	}
@@ -1649,8 +1650,22 @@ func TestRecordingUnavailableDestination(t *testing.T) {
 }
 
 func TestRecordingBounds(t *testing.T) {
-	batch := &pipeline.OnCPUBatch{FrequencyHz: 100, Hits: []pipeline.OnCPUHit{{Count: 2, Comm: "worker"}}}
-	r := &recordingOutput{batches: make(chan *pipeline.OnCPUBatch, 1), hits: profiling.MaxRecordingHits - 1}
+	batch := &pipeline.OnCPUBatch{FrequencyHz: 100, Hits: []oncpu.Hit{{Count: 2, Comm: "worker"}}}
+	r := &recordingOutput{
+		task: &recordingTask{frequencyHz: 100}, batches: make(chan *pipeline.OnCPUBatch, 1),
+		hits: profiling.MaxRecordingHits - 1,
+	}
+	for _, invalid := range []*pipeline.OnCPUBatch{
+		nil,
+		{FrequencyHz: 99, Hits: batch.Hits},
+		{DroppedSamples: map[string]uint64{"unknown": 1}},
+		{FrequencyHz: 100, Hits: make([]oncpu.Hit, pipeline.MaxBatchSamples+1)},
+		{FrequencyHz: 100, Hits: []oncpu.Hit{{UserFrames: make([]types.ProfileFrame, pipeline.MaxSampleFrames+1)}}},
+	} {
+		if err := r.enqueue(t.Context(), invalid); err == nil {
+			t.Fatal("queued invalid recording batch")
+		}
+	}
 	if err := r.enqueue(t.Context(), batch); err != nil {
 		t.Fatal(err)
 	}
@@ -1719,7 +1734,7 @@ func BenchmarkOnCPUResult(b *testing.B) {
 				burst.batches = append(burst.batches, &pipeline.OnCPUBatch{FrequencyHz: tc.hz})
 			}
 			batch := burst.batches[len(burst.batches)-1]
-			batch.Hits = append(batch.Hits, pipeline.OnCPUHit{
+			batch.Hits = append(batch.Hits, oncpu.Hit{
 				CPU: uint32(i % tc.cpus), PID: 17, TID: uint32(17 + i%2), Comm: "bench",
 				KernelObservedNS: uint64(i + 1), Count: 1,
 				UserFrames: []types.ProfileFrame{{Name: "main"}, {Name: fmt.Sprintf("work%d", i%tc.stacks)}},

@@ -18,9 +18,9 @@ import (
 	"context"
 	"fmt"
 	"strconv"
-	"time"
 
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/window"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
@@ -31,23 +31,12 @@ import (
 type OnCPUBatch struct {
 	DroppedSamples map[string]uint64
 	FrequencyHz    int
-	Hits           []OnCPUHit
+	Hits           []oncpu.Hit
 }
 
-type OnCPUHit struct {
-	KernelObservedNS uint64
-	CPU              uint32
-	PID              uint32
-	TID              uint32
-	Comm             string
-	UserFrames       []types.ProfileFrame
-	KernelFrames     []types.ProfileFrame
-	Count            int64
-}
-
-// TextSize budgets the original window labels even though they are now
+// OnCPUHitTextSize budgets the original window labels even though they are now
 // constructed after dequeue. Decimal lengths include CPU zero.
-func (h *OnCPUHit) TextSize() (int, error) {
+func OnCPUHitTextSize(h *oncpu.Hit) (int, error) {
 	var digits [10]byte
 	size := len(types.ProfileLabelComm) + len(types.ProfileLabelPID) + len(types.ProfileLabelCPU)
 	size += len(strconv.AppendUint(digits[:0], uint64(h.PID), 10))
@@ -70,10 +59,12 @@ func (b *OnCPUBatch) Validate() error {
 		return fmt.Errorf("profiling OnCPU batch is required")
 	}
 	// Loss reports and empty deliveries have no weights to convert.
-	if len(b.Hits) != 0 && (b.FrequencyHz <= 0 || b.FrequencyHz > 1_000_000_000) {
-		return fmt.Errorf("invalid CPU sample frequency %d", b.FrequencyHz)
+	if len(b.Hits) != 0 {
+		if _, err := oncpu.PeriodNS(b.FrequencyHz); err != nil {
+			return err
+		}
 	}
-	return validateSamples(b.Hits, b.DroppedSamples, (*OnCPUHit).TextSize)
+	return validateSamples(b.Hits, b.DroppedSamples, OnCPUHitTextSize)
 }
 
 func NewOnCPUPipeline(config *PipelineConfig) (*Pipeline[*OnCPUBatch], error) {
@@ -84,7 +75,10 @@ func NewOnCPUPipeline(config *PipelineConfig) (*Pipeline[*OnCPUBatch], error) {
 }
 
 func aggregateOnCPU(ctx context.Context, aggregator *aggregation.Aggregator, batch *OnCPUBatch) error {
-	periodNS := int64(time.Second) / int64(batch.FrequencyHz)
+	periodNS, err := oncpu.PeriodNS(batch.FrequencyHz)
+	if err != nil {
+		return err
+	}
 	for i := range batch.Hits {
 		if err := ctx.Err(); err != nil {
 			return err

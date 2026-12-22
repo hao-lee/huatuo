@@ -1,0 +1,76 @@
+// Copyright 2026 The HuaTuo Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+// http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package oncpu describes native CPU samples independently of their transport.
+package oncpu
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/ccfos/huatuo/pkg/types"
+)
+
+// Hit holds a single observation before window grouping. Frames are root-first
+// and may be shared by other hits. Callers must treat them as immutable.
+type Hit struct {
+	KernelObservedNS uint64
+	CPU              uint32
+	PID              uint32
+	TID              uint32
+	Comm             string
+	UserFrames       []types.ProfileFrame
+	KernelFrames     []types.ProfileFrame
+	Count            int64
+}
+
+// RecordedHit retains the weight supplied by the recording. Readers must
+// check it against Count and the capture frequency before returning it.
+type RecordedHit struct {
+	Hit
+	WeightNS int64
+}
+
+// ClockSnapshot brackets a monotonic reading with two realtime readings.
+// Keep both endpoints even if the wall clock moved backwards.
+type ClockSnapshot struct {
+	MonotonicNS      uint64
+	RealtimeBeforeNS uint64
+	RealtimeAfterNS  uint64
+}
+
+// Metadata belongs to the capture, including intervals with no hits.
+type Metadata struct {
+	TaskID  string
+	HostID  string
+	BootID  string
+	StartNS uint64
+	EndNS   uint64
+	Clocks  []ClockSnapshot
+}
+
+type Recording struct {
+	Metadata
+	FrequencyHz    int
+	DroppedSamples uint64
+	Hits           []RecordedHit
+}
+
+// PeriodNS truncates once per sample, before scaling by its count.
+func PeriodNS(frequencyHz int) (int64, error) {
+	if frequencyHz <= 0 || frequencyHz > int(time.Second) {
+		return 0, fmt.Errorf("invalid CPU sample frequency %d", frequencyHz)
+	}
+	return int64(time.Second) / int64(frequencyHz), nil
+}

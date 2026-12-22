@@ -36,9 +36,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/perfetto"
-	"github.com/ccfos/huatuo/internal/profiling/perfetto/oncpu"
-	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	"github.com/ccfos/huatuo/internal/storage/driver"
 	"github.com/ccfos/huatuo/internal/toolstream"
 	"github.com/ccfos/huatuo/pkg/profiling"
@@ -290,36 +289,36 @@ FineGrainedRecordingIndex = %q
 	}
 }
 
-func encode(t *testing.T, taskID string, count int, clocks ...perfetto.ClockSnapshot) []byte {
+func encode(t *testing.T, taskID string, count int, clocks ...oncpu.ClockSnapshot) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	enc, err := oncpu.NewEncoder(&buf, 100)
+	enc, err := perfetto.NewOnCPUEncoder(&buf, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if count == 0 {
-		if err := enc.WriteBatch(&pipeline.OnCPUBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: 7}}); err != nil {
+		if err := enc.WriteBatch(nil, 7); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := 0; i < count; {
-		batch := pipeline.OnCPUBatch{FrequencyHz: 100}
+		hits := make([]oncpu.Hit, 0, min(count-i, 128))
 		for range min(count-i, 128) {
-			hit := pipeline.OnCPUHit{
+			hit := oncpu.Hit{
 				KernelObservedNS: uint64(120+10*i) * 1_000_000, Count: 1,
 				PID: 10, TID: 11, Comm: "worker", UserFrames: []types.ProfileFrame{{Name: "work"}},
 			}
 			if i == 1 {
 				hit.KernelFrames = []types.ProfileFrame{{Name: "apic_timer_interrupt"}}
 			}
-			batch.Hits = append(batch.Hits, hit)
+			hits = append(hits, hit)
 			i++
 		}
-		if err := enc.WriteBatch(&batch); err != nil {
+		if err := enc.WriteBatch(hits, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := enc.Finish(&perfetto.Metadata{
+	if err := enc.Finish(&oncpu.Metadata{
 		TaskID: taskID, HostID: "node", BootID: "boot",
 		EndNS: uint64(120+10*count) * 1_000_000, Clocks: clocks,
 	}); err != nil {

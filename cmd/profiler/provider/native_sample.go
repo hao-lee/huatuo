@@ -22,6 +22,7 @@ import (
 	"github.com/ccfos/huatuo/internal/bpf/abi"
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 	"github.com/ccfos/huatuo/internal/profiling/bpfmap"
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
@@ -133,7 +134,7 @@ func (p *nativeSampleProcessor) enqueueOnCPU(
 	frequencyHz int,
 	enqueue func(*pipeline.OnCPUBatch) error,
 ) error {
-	var hits []pipeline.OnCPUHit
+	var hits []oncpu.Hit
 	textBytes := 0
 	for i, record := range events {
 		event, ok := record.(*abi.ProfilerOnCPUEvent)
@@ -145,7 +146,7 @@ func (p *nativeSampleProcessor) enqueueOnCPU(
 		if err != nil {
 			return err
 		}
-		hit := pipeline.OnCPUHit{
+		hit := oncpu.Hit{
 			KernelObservedNS: event.KernelObservedNS,
 			CPU:              event.CPU,
 			PID:              uint32(event.Base.PIDTGID >> 32),
@@ -155,7 +156,7 @@ func (p *nativeSampleProcessor) enqueueOnCPU(
 			KernelFrames:     kernel,
 			Count:            event.Base.Value,
 		}
-		size, err := hit.TextSize()
+		size, err := pipeline.OnCPUHitTextSize(&hit)
 		if err != nil {
 			return err
 		}
@@ -167,7 +168,7 @@ func (p *nativeSampleProcessor) enqueueOnCPU(
 			textBytes = 0
 		}
 		if hits == nil {
-			hits = make([]pipeline.OnCPUHit, 0, min(len(events)-i, pipeline.MaxBatchSamples))
+			hits = make([]oncpu.Hit, 0, min(len(events)-i, pipeline.MaxBatchSamples))
 		}
 		hits = append(hits, hit)
 		textBytes += size

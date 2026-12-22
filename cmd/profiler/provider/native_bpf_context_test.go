@@ -31,8 +31,8 @@ import (
 
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 	"github.com/ccfos/huatuo/internal/profiling/formatter"
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/perfetto"
-	"github.com/ccfos/huatuo/internal/profiling/perfetto/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	"github.com/ccfos/huatuo/internal/profiling/profile"
 	"github.com/ccfos/huatuo/internal/profiling/query"
@@ -1122,7 +1122,7 @@ func onCPUEvent(ms uint64, tid uint32) *abi.ProfilerOnCPUEvent {
 }
 
 // Use a warm symbol cache to measure both sides of the queue without BPF I/O.
-func nativeOnCPUWindow(t testing.TB, events []any, freq int, dropped uint64, encoder *oncpu.Encoder) *types.AggregationWindow {
+func nativeOnCPUWindow(t testing.TB, events []any, freq int, dropped uint64, encoder *perfetto.OnCPUEncoder) *types.AggregationWindow {
 	t.Helper()
 	cfg := Config{Type: profiling.TypeCPU, Mode: profiling.ModeOnCPU, Freq: freq}
 	task, err := New(profiling.ImplementationNative, &cfg)
@@ -1149,7 +1149,7 @@ func nativeOnCPUWindow(t testing.TB, events []any, freq int, dropped uint64, enc
 	ctx := t.Context()
 	enqueue := func(batch *pipeline.OnCPUBatch) error {
 		if encoder != nil {
-			if err := encoder.WriteBatch(batch); err != nil {
+			if err := encoder.WriteBatch(batch.Hits, batch.DroppedSamples[types.DropReasonCollection]); err != nil {
 				return err
 			}
 		}
@@ -1254,7 +1254,7 @@ func TestNativeOnCPUHitAttribution(t *testing.T) {
 	}
 }
 
-func checkOnCPUSelection(t *testing.T, hits []pipeline.OnCPUHit, startMS uint64, expectedTID uint32) {
+func checkOnCPUSelection(t *testing.T, hits []oncpu.Hit, startMS uint64, expectedTID uint32) {
 	t.Helper()
 	start := startMS * uint64(time.Millisecond)
 	end := start + uint64(20*time.Millisecond)
@@ -1275,7 +1275,7 @@ func checkOnCPUSelection(t *testing.T, hits []pipeline.OnCPUHit, startMS uint64,
 	}
 }
 
-func drainOnCPUHits(t *testing.T, events []any, split bool) []pipeline.OnCPUHit {
+func drainOnCPUHits(t *testing.T, events []any, split bool) []oncpu.Hit {
 	t.Helper()
 	regular := events
 	var tail []any
@@ -1296,7 +1296,7 @@ func drainOnCPUHits(t *testing.T, events []any, split bool) []pipeline.OnCPUHit 
 		stackMapBID:        3,
 	}
 	cpu := &cpuNativeProfiler{bpf: obj, ringCtx: rings, config: Config{Freq: 50}}
-	var hits []pipeline.OnCPUHit
+	var hits []oncpu.Hit
 	enqueue := func(batch *pipeline.OnCPUBatch) error {
 		if batch.FrequencyHz != 50 {
 			t.Fatalf("unexpected OnCPU batch: %+v", batch)
@@ -1349,7 +1349,7 @@ func TestOnCPUStackIDScopedToFrozenRing(t *testing.T) {
 		stackMapAID:        2,
 		stackMapBID:        3,
 	}
-	var hits []pipeline.OnCPUHit
+	var hits []oncpu.Hit
 	enqueue := func(batch *pipeline.OnCPUBatch) error {
 		hits = append(hits, batch.Hits...)
 		return nil
@@ -1411,7 +1411,7 @@ func TestNativeOnCPUHitBatches(t *testing.T) {
 
 func onCPURecording(t testing.TB, events []any, frequencyHz int, dropped uint64, dst io.Writer) {
 	t.Helper()
-	encoder, err := oncpu.NewEncoder(dst, frequencyHz)
+	encoder, err := perfetto.NewOnCPUEncoder(dst, frequencyHz)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1420,7 +1420,7 @@ func onCPURecording(t testing.TB, events []any, frequencyHz int, dropped uint64,
 	if len(w.Aggregated.Samples) != 1 || w.Aggregated.Samples[0].Value != int64(len(events))*period || w.DroppedSamples[types.DropReasonCollection] != dropped {
 		t.Fatalf("encoding changed OnCPU window: %+v", w)
 	}
-	info := perfetto.Metadata{TaskID: "test", HostID: "host", BootID: "boot", EndNS: 3_000_000_000}
+	info := oncpu.Metadata{TaskID: "test", HostID: "host", BootID: "boot", EndNS: 3_000_000_000}
 	if err := encoder.Finish(&info); err != nil {
 		t.Fatal(err)
 	}
@@ -1435,7 +1435,7 @@ func TestNativeOnCPUWindowReplay(t *testing.T) {
 	second.Base.Value = 99
 
 	var data bytes.Buffer
-	encoder, err := oncpu.NewEncoder(&data, 99)
+	encoder, err := perfetto.NewOnCPUEncoder(&data, 99)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1465,7 +1465,7 @@ func TestNativeOnCPUWindowReplay(t *testing.T) {
 		delete(want, cpu)
 	}
 
-	meta := perfetto.Metadata{TaskID: "test", HostID: "host", BootID: "boot", EndNS: last.KernelObservedNS}
+	meta := oncpu.Metadata{TaskID: "test", HostID: "host", BootID: "boot", EndNS: last.KernelObservedNS}
 	if err := encoder.Finish(&meta); err != nil {
 		t.Fatal(err)
 	}
@@ -1551,38 +1551,38 @@ func TestNativeOnCPUPerfettoSelection(t *testing.T) {
 
 func TestNativeOnCPUPerfettoBatches(t *testing.T) {
 	var buf bytes.Buffer
-	e, err := oncpu.NewEncoder(&buf, 50)
+	e, err := perfetto.NewOnCPUEncoder(&buf, 50)
 	if err != nil {
 		t.Fatal(err)
 	}
-	info := perfetto.Metadata{
+	info := oncpu.Metadata{
 		TaskID: "task", HostID: "host", BootID: "boot", StartNS: 90, EndNS: 200,
-		Clocks: []perfetto.ClockSnapshot{
+		Clocks: []oncpu.ClockSnapshot{
 			{MonotonicNS: 90, RealtimeBeforeNS: 1700000000000000001, RealtimeAfterNS: 1700000000000000008},
 			{MonotonicNS: 200, RealtimeBeforeNS: 1500, RealtimeAfterNS: 1490},
 		},
 	}
 	frame := types.ProfileFrame{Name: "read", File: "test.c", Line: 27}
-	h := pipeline.OnCPUHit{KernelObservedNS: 120, CPU: 7, PID: 10, TID: 17, Comm: "send", Count: 3, KernelFrames: []types.ProfileFrame{frame}}
-	batch := &pipeline.OnCPUBatch{FrequencyHz: 50, Hits: []pipeline.OnCPUHit{h}}
-	if err := e.WriteBatch(batch); err != nil {
+	h := oncpu.Hit{KernelObservedNS: 120, CPU: 7, PID: 10, TID: 17, Comm: "send", Count: 3, KernelFrames: []types.ProfileFrame{frame}}
+	hits := []oncpu.Hit{h}
+	if err := e.WriteBatch(hits, 0); err != nil {
 		t.Fatal(err)
 	}
 	// Reuse both the input storage and the trace IDs with different meanings.
-	batch.Hits[0].KernelFrames[0].Name = "released"
+	hits[0].KernelFrames[0].Name = "released"
 	h.KernelObservedNS, h.CPU, h.Comm, h.Count = 100, 0, "decode", 2
 	h.KernelFrames = nil
 	h.UserFrames = []types.ProfileFrame{frame}
-	batch.Hits = []pipeline.OnCPUHit{h, h, h, h}
-	batch.Hits[1].Comm = "send"
-	batch.Hits[1].Count = 1
-	batch.Hits[1].KernelFrames = []types.ProfileFrame{frame}
-	batch.Hits[2].UserFrames = nil
-	batch.Hits[3].UserFrames = []types.ProfileFrame{{Name: "[stack unavailable]"}}
-	if err := e.WriteBatch(batch); err != nil {
+	hits = []oncpu.Hit{h, h, h, h}
+	hits[1].Comm = "send"
+	hits[1].Count = 1
+	hits[1].KernelFrames = []types.ProfileFrame{frame}
+	hits[2].UserFrames = nil
+	hits[3].UserFrames = []types.ProfileFrame{{Name: "[stack unavailable]"}}
+	if err := e.WriteBatch(hits, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.WriteBatch(&pipeline.OnCPUBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: 7}}); err != nil {
+	if err := e.WriteBatch(nil, 7); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.Finish(&info); err != nil {
@@ -1604,8 +1604,8 @@ func TestNativeOnCPUPerfettoBatches(t *testing.T) {
 		len(first.UserFrames) != 0 || !slices.Equal(first.KernelFrames, []types.ProfileFrame{frame}) {
 		t.Fatalf("lost initial batch: %+v", first)
 	}
-	for i := range batch.Hits {
-		want, got := &batch.Hits[i], &r.Hits[i+1]
+	for i := range hits {
+		want, got := &hits[i], &r.Hits[i+1]
 		if want.KernelObservedNS != got.KernelObservedNS || want.Comm != got.Comm || want.CPU != got.CPU ||
 			want.TID != got.TID || want.PID != got.PID || want.Count != got.Count || got.WeightNS != want.Count*20_000_000 ||
 			!slices.Equal(want.UserFrames, got.UserFrames) || !slices.Equal(want.KernelFrames, got.KernelFrames) {
@@ -1623,14 +1623,14 @@ func TestNativeOnCPUPerfettoBatches(t *testing.T) {
 func TestNativeOnCPUPerfettoLossOnly(t *testing.T) {
 	for _, lost := range []uint64{0, 7, math.MaxUint64} {
 		var buf bytes.Buffer
-		e, err := oncpu.NewEncoder(&buf, 99)
+		e, err := perfetto.NewOnCPUEncoder(&buf, 99)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := e.WriteBatch(&pipeline.OnCPUBatch{DroppedSamples: map[string]uint64{types.DropReasonCollection: lost}}); err != nil {
+		if err := e.WriteBatch(nil, lost); err != nil {
 			t.Fatal(err)
 		}
-		if err := e.Finish(&perfetto.Metadata{TaskID: "task", HostID: "host", BootID: "boot", EndNS: 100}); err != nil {
+		if err := e.Finish(&oncpu.Metadata{TaskID: "task", HostID: "host", BootID: "boot", EndNS: 100}); err != nil {
 			t.Fatal(err)
 		}
 		r, err := perfetto.DecodeOnCPU(buf.Bytes())
@@ -1645,44 +1645,48 @@ type shortTraceWriter struct{}
 func (shortTraceWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
 
 func TestNativeOnCPUPerfettoErrors(t *testing.T) {
-	if _, err := oncpu.NewEncoder(io.Discard, 0); err == nil {
+	if _, err := perfetto.NewOnCPUEncoder(io.Discard, 0); err == nil {
 		t.Fatal("accepted zero frequency")
 	}
-	for _, batch := range []*pipeline.OnCPUBatch{
-		nil,
-		{FrequencyHz: 50, Hits: []pipeline.OnCPUHit{{Count: 1}}},
-		{FrequencyHz: 99, Hits: []pipeline.OnCPUHit{{Count: math.MaxInt64}}},
-		{FrequencyHz: 99, Hits: []pipeline.OnCPUHit{{Count: -1}}},
-		{DroppedSamples: map[string]uint64{"unknown": 1}},
-	} {
-		e, err := oncpu.NewEncoder(io.Discard, 99)
+	for _, count := range []int64{math.MaxInt64, -1, 0} {
+		e, err := perfetto.NewOnCPUEncoder(io.Discard, 99)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if e.WriteBatch(batch) == nil || e.Finish(&perfetto.Metadata{TaskID: "t", BootID: "b", HostID: "h"}) == nil {
-			t.Fatalf("accepted invalid batch or committed after failure: %+v", batch)
+		if e.WriteBatch([]oncpu.Hit{{Count: count}}, 0) == nil || e.Finish(&oncpu.Metadata{TaskID: "t", BootID: "b", HostID: "h"}) == nil {
+			t.Fatalf("accepted invalid count or committed after failure: %d", count)
 		}
 	}
-	batch := &pipeline.OnCPUBatch{FrequencyHz: 99, Hits: []pipeline.OnCPUHit{{KernelObservedNS: 10, Count: 1}}}
-	short, err := oncpu.NewEncoder(shortTraceWriter{}, 99)
+	loss, err := perfetto.NewOnCPUEncoder(io.Discard, 99)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !errors.Is(short.WriteBatch(batch), io.ErrShortWrite) || !errors.Is(short.Finish(nil), io.ErrShortWrite) {
+	if err := loss.WriteBatch(nil, math.MaxUint64); err != nil {
+		t.Fatal(err)
+	}
+	if err := loss.WriteBatch(nil, 1); err == nil {
+		t.Fatal("accepted loss count overflow")
+	}
+	hits := []oncpu.Hit{{KernelObservedNS: 10, Count: 1}}
+	short, err := perfetto.NewOnCPUEncoder(shortTraceWriter{}, 99)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(short.WriteBatch(hits, 0), io.ErrShortWrite) || !errors.Is(short.Finish(nil), io.ErrShortWrite) {
 		t.Fatal("lost short write failure")
 	}
 	var buf bytes.Buffer
-	e, err := oncpu.NewEncoder(&buf, 99)
+	e, err := perfetto.NewOnCPUEncoder(&buf, 99)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.WriteBatch(batch); err != nil {
+	if err := e.WriteBatch(hits, 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := perfetto.DecodeOnCPU(buf.Bytes()); err == nil {
 		t.Fatal("accepted a complete batch without a footer")
 	}
-	if err := e.Finish(&perfetto.Metadata{TaskID: "t", HostID: "h", BootID: "b", EndNS: 9}); err == nil {
+	if err := e.Finish(&oncpu.Metadata{TaskID: "t", HostID: "h", BootID: "b", EndNS: 9}); err == nil {
 		t.Fatal("accepted a hit after capture end")
 	}
 }

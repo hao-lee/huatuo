@@ -21,7 +21,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/ccfos/huatuo/internal/profiling/perfetto"
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	"github.com/ccfos/huatuo/internal/timeutil"
 )
 
@@ -31,7 +31,7 @@ import (
 type CaptureClock struct {
 	start, end       uint64
 	startErr, endErr error
-	clocks           []perfetto.ClockSnapshot
+	clocks           []oncpu.ClockSnapshot
 	stop, done       chan struct{}
 }
 
@@ -74,14 +74,14 @@ func (c *CaptureClock) sample() (uint64, error) {
 	afterErr := unix.ClockGettime(unix.CLOCK_REALTIME, &after)
 	if err == nil && beforeErr == nil && afterErr == nil &&
 		(len(c.clocks) == 0 || ns > c.clocks[len(c.clocks)-1].MonotonicNS) {
-		c.clocks = append(c.clocks, perfetto.ClockSnapshot{
+		c.clocks = append(c.clocks, oncpu.ClockSnapshot{
 			MonotonicNS: ns, RealtimeBeforeNS: uint64(before.Nano()), RealtimeAfterNS: uint64(after.Nano()),
 		})
 	}
 	return ns, err
 }
 
-func recordingIdentity(taskID string) (*perfetto.Metadata, error) {
+func recordingIdentity(taskID string) (*oncpu.Metadata, error) {
 	host, err := os.Hostname()
 	if err != nil {
 		return nil, err
@@ -90,5 +90,5 @@ func recordingIdentity(taskID string) (*perfetto.Metadata, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &perfetto.Metadata{TaskID: taskID, HostID: host, BootID: strings.TrimSpace(string(boot))}, nil
+	return &oncpu.Metadata{TaskID: taskID, HostID: host, BootID: strings.TrimSpace(string(boot))}, nil
 }

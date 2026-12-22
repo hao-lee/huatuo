@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package perfetto reads the versioned OnCPU records produced by Huatuo.
+// Package perfetto writes and reads the versioned OnCPU records produced by Huatuo.
 // It does not depend on the collection pipeline or implement range queries.
 package perfetto
 
@@ -20,58 +20,16 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"time"
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	pb "github.com/ccfos/huatuo/internal/profiling/perfetto/internal/tracepb"
-	"github.com/ccfos/huatuo/pkg/types"
 )
-
-// MissingStack marks a hit without resolved frames in a rendered profile.
-const MissingStack = pb.MissingStack
-
-// ClockSnapshot brackets a monotonic reading with two realtime readings.
-// Keep both endpoints even if the wall clock moved backwards.
-type ClockSnapshot struct {
-	MonotonicNS      uint64
-	RealtimeBeforeNS uint64
-	RealtimeAfterNS  uint64
-}
-
-// Metadata belongs to the capture, including intervals with no hits.
-type Metadata struct {
-	TaskID  string
-	HostID  string
-	BootID  string
-	StartNS uint64
-	EndNS   uint64
-	Clocks  []ClockSnapshot
-}
-
-type Recording struct {
-	Metadata
-	FrequencyHz    int
-	DroppedSamples uint64
-	Hits           []Hit
-}
-
-// Frames are shared by hits with the same stack and must not be modified.
-type Hit struct {
-	KernelObservedNS uint64
-	CPU              uint32
-	PID              uint32
-	TID              uint32
-	Comm             string
-	UserFrames       []types.ProfileFrame
-	KernelFrames     []types.ProfileFrame
-	Count            int64
-	WeightNS         int64
-}
 
 const format = "huatuo.oncpu.v1"
 
-func (m *Metadata) validate() error {
+func validateMetadata(m *oncpu.Metadata) error {
 	if m.TaskID == "" || m.HostID == "" || m.BootID == "" {
 		return fmt.Errorf("OnCPU recording requires task, host and boot IDs")
 	}
@@ -89,7 +47,7 @@ func (m *Metadata) validate() error {
 	return nil
 }
 
-func (c ClockSnapshot) snapshot() *pb.ClockSnapshot {
+func snapshot(c oncpu.ClockSnapshot) *pb.ClockSnapshot {
 	// File time is exactly the original BPF monotonic timestamp. The wall
 	// clock is auxiliary and must never be needed to order samples.
 	s := &pb.ClockSnapshot{
@@ -106,22 +64,15 @@ func (c ClockSnapshot) snapshot() *pb.ClockSnapshot {
 	return s
 }
 
-// MarshalFooter emits the final trace packets only after all batches, including
-// loss-only deliveries. Missing final attributes make a prefix unreadable.
-func (m *Metadata) MarshalFooter(frequencyHz int, hits, dropped uint64) ([]byte, error) {
-	trace, err := m.footer(frequencyHz, hits, dropped)
-	if err != nil {
+func footer(m *oncpu.Metadata, frequencyHz int, hits, dropped uint64) (*pb.Trace, error) {
+	if err := validateMetadata(m); err != nil {
 		return nil, err
 	}
-	return proto.Marshal(trace)
-}
-
-func (m *Metadata) footer(frequencyHz int, hits, dropped uint64) (*pb.Trace, error) {
-	if err := m.validate(); err != nil {
+	if _, err := oncpu.PeriodNS(frequencyHz); err != nil {
 		return nil, err
 	}
-	if frequencyHz <= 0 || frequencyHz > int(time.Second) || hits > math.MaxInt64 {
-		return nil, fmt.Errorf("invalid OnCPU frequency %d or hit count %d", frequencyHz, hits)
+	if hits > math.MaxInt64 {
+		return nil, fmt.Errorf("invalid OnCPU hit count %d", hits)
 	}
 	attrs := &pb.TraceAttributes{}
 	text := func(key, value string) {
@@ -143,7 +94,7 @@ func (m *Metadata) footer(frequencyHz int, hits, dropped uint64) (*pb.Trace, err
 	text("reported_lost_samples", strconv.FormatUint(dropped, 10))
 	trace := &pb.Trace{}
 	for i, c := range m.Clocks {
-		trace.Packet = append(trace.Packet, &pb.TracePacket{Data: &pb.TracePacket_ClockSnapshot{ClockSnapshot: c.snapshot()}})
+		trace.Packet = append(trace.Packet, &pb.TracePacket{Data: &pb.TracePacket_ClockSnapshot{ClockSnapshot: snapshot(c)}})
 		prefix := "clock." + strconv.Itoa(i) + "."
 		number(prefix+"before_ns", c.RealtimeBeforeNS)
 		number(prefix+"after_ns", c.RealtimeAfterNS)
@@ -152,7 +103,7 @@ func (m *Metadata) footer(frequencyHz int, hits, dropped uint64) (*pb.Trace, err
 	return trace, nil
 }
 
-func (r *Recording) readFooter(clocks []*pb.ClockSnapshot, attrs *pb.TraceAttributes) error {
+func readFooter(r *oncpu.Recording, clocks []*pb.ClockSnapshot, attrs *pb.TraceAttributes) error {
 	fields := make(map[string]*pb.Attribute, len(attrs.Attribute))
 	for _, a := range attrs.Attribute {
 		if fields[a.Key] != nil {
@@ -179,7 +130,7 @@ func (r *Recording) readFooter(clocks []*pb.ClockSnapshot, attrs *pb.TraceAttrib
 			return fmt.Errorf("incomplete clock snapshot %d", i)
 		}
 		prefix := "huatuo.clock." + strconv.Itoa(i) + "."
-		r.Clocks = append(r.Clocks, ClockSnapshot{
+		r.Clocks = append(r.Clocks, oncpu.ClockSnapshot{
 			MonotonicNS:      s.Clocks[0].GetTimestamp(),
 			RealtimeBeforeNS: uint64(fields[prefix+"before_ns"].GetLongValue()),
 			RealtimeAfterNS:  uint64(fields[prefix+"after_ns"].GetLongValue()),
@@ -187,7 +138,7 @@ func (r *Recording) readFooter(clocks []*pb.ClockSnapshot, attrs *pb.TraceAttrib
 	}
 	// The reader only supports this producer's schema. Rebuilding the small
 	// footer checks required fields (including explicit zeroes) and clock pairs.
-	expected, err := r.footer(r.FrequencyHz, uint64(len(r.Hits)), r.DroppedSamples)
+	expected, err := footer(&r.Metadata, r.FrequencyHz, uint64(len(r.Hits)), r.DroppedSamples)
 	if err != nil {
 		return err
 	}

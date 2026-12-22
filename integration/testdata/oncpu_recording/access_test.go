@@ -39,7 +39,7 @@ import (
 	profilinghandler "github.com/ccfos/huatuo/cmd/huatuo-apiserver/handlers/profiling"
 	"github.com/ccfos/huatuo/internal/httpserver"
 	"github.com/ccfos/huatuo/internal/job"
-	"github.com/ccfos/huatuo/internal/profiling/perfetto"
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	"github.com/ccfos/huatuo/internal/toolstream"
 	"github.com/ccfos/huatuo/pkg/observation"
 	"github.com/ccfos/huatuo/pkg/profiling"
@@ -218,8 +218,8 @@ func checkPublishedResults(t *testing.T, agent string, cfg *store.Config, index 
 	invalid := create("completed", profiling.ResultRecording)
 	const epoch = 1_735_732_800_000_000_000
 	data := encode(t, stopped, 4,
-		perfetto.ClockSnapshot{MonotonicNS: 0, RealtimeBeforeNS: epoch - 5, RealtimeAfterNS: epoch + 5},
-		perfetto.ClockSnapshot{MonotonicNS: 160_000_000, RealtimeBeforeNS: epoch + 159_999_995, RealtimeAfterNS: epoch + 160_000_005},
+		oncpu.ClockSnapshot{MonotonicNS: 0, RealtimeBeforeNS: epoch - 5, RealtimeAfterNS: epoch + 5},
+		oncpu.ClockSnapshot{MonotonicNS: 160_000_000, RealtimeBeforeNS: epoch + 159_999_995, RealtimeAfterNS: epoch + 160_000_005},
 	)
 	t.Run("publish", func(t *testing.T) {
 		startAgent(t, agent, cfg, index)

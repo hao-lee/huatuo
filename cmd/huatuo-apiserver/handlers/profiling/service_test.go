@@ -32,6 +32,7 @@ import (
 
 	"github.com/ccfos/huatuo/internal/httpserver/auth"
 	"github.com/ccfos/huatuo/internal/job"
+	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/perfetto"
 	"github.com/ccfos/huatuo/internal/storage/driver"
 	_ "github.com/ccfos/huatuo/internal/storage/elasticsearch"
@@ -532,8 +533,16 @@ func (f recordingReadFunc) ReadOnCPULimited(ctx context.Context, taskID string, 
 }
 
 func emptyRecording(id string) ([]byte, error) {
-	meta := perfetto.Metadata{TaskID: id, HostID: "node", BootID: "boot", EndNS: 10}
-	return meta.MarshalFooter(100, 0, 0)
+	meta := oncpu.Metadata{TaskID: id, HostID: "node", BootID: "boot", EndNS: 10}
+	var data bytes.Buffer
+	encoder, err := perfetto.NewOnCPUEncoder(&data, 100)
+	if err != nil {
+		return nil, err
+	}
+	if err := encoder.Finish(&meta); err != nil {
+		return nil, err
+	}
+	return data.Bytes(), nil
 }
 
 func TestRecordingSharesLoadUntilLastSelection(t *testing.T) {
@@ -552,9 +561,9 @@ func TestRecordingSharesLoadUntilLastSelection(t *testing.T) {
 		first, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		done := make(chan error, 3)
-		entered := make(chan *perfetto.Recording, 3)
+		entered := make(chan *oncpu.Recording, 3)
 		finish := make(chan struct{})
-		hold := func(_ context.Context, rec *perfetto.Recording) error {
+		hold := func(_ context.Context, rec *oncpu.Recording) error {
 			entered <- rec
 			<-finish
 			return nil
@@ -605,7 +614,7 @@ func TestRecordingAbandonedLoadKeepsBudgetUntilStopped(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		done := make(chan error, 2)
-		consume := func(context.Context, *perfetto.Recording) error { return nil }
+		consume := func(context.Context, *oncpu.Recording) error { return nil }
 		for range 2 {
 			go func() { done <- reader.selectHits(ctx, "abandoned", consume) }()
 		}
@@ -644,7 +653,7 @@ func TestRecordingSelectionLimits(t *testing.T) {
 		done := make(chan error, maxRecordingUsers)
 		finish := make(chan struct{})
 		var entered atomic.Int32
-		hold := func(context.Context, *perfetto.Recording) error {
+		hold := func(context.Context, *oncpu.Recording) error {
 			entered.Add(1)
 			<-finish
 			return nil
@@ -694,7 +703,7 @@ func TestRecordingFailureAndTimeoutAllowRetry(t *testing.T) {
 				return emptyRecording(id)
 			}
 		}))
-		consume := func(context.Context, *perfetto.Recording) error { return nil }
+		consume := func(context.Context, *oncpu.Recording) error { return nil }
 		for _, want := range []error{context.DeadlineExceeded, profilingstore.ErrRecordingNotPublished, nil} {
 			if err := reader.selectHits(t.Context(), "job", consume); !errors.Is(err, want) {
 				t.Fatalf("read %d got %v, want %v", calls, err, want)
@@ -713,7 +722,7 @@ func TestRecordingWaitSharesSlotAndCancels(t *testing.T) {
 		// Keep both slots occupied until the two dashboards are waiting.
 		reader.reserve()
 		reader.reserve()
-		selectHits := func(context.Context, *perfetto.Recording) error { return nil }
+		selectHits := func(context.Context, *oncpu.Recording) error { return nil }
 		first, cancelFirst := context.WithCancel(t.Context())
 		defer cancelFirst()
 		other, cancelOther := context.WithCancel(t.Context())
@@ -758,7 +767,7 @@ func TestRecordingWaitDeadlineIsShared(t *testing.T) {
 		}))
 		reader.reserve()
 		reader.reserve()
-		selectHits := func(context.Context, *perfetto.Recording) error { return nil }
+		selectHits := func(context.Context, *oncpu.Recording) error { return nil }
 		done := make(chan error, 1)
 		start := time.Now()
 		go func() { done <- reader.selectHits(t.Context(), "job", selectHits) }()
