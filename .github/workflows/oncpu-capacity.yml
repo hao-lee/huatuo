@@ -1,0 +1,43 @@
+name: OnCPU single recording capacity
+on:
+  push:
+    branches: [profiler-oncpu-capacity-ci]
+permissions:
+  contents: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [size]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+          mkdir -p _output/bin _output/bpf measurements
+          cp bpf/*.o _output/bpf/
+          go test -c -o _output/bin/measure ./internal/profiling/profile
+          go test -c -o _output/bin/seed ./integration/testdata/oncpu_recording
+      - name: Size the complete inputs
+        if: matrix.group == 'size'
+        run: python3 -u integration/testdata/oncpu_recording/capacity_sizes.py
+      - name: Archive measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: capacity-${{ matrix.group }}
+          path: measurements/
+          retention-days: 2
+          if-no-files-found: warn

@@ -19,11 +19,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -367,4 +370,38 @@ func checkSelectionError(t *testing.T, body []byte, want apiv1.ErrorCode) {
 	if err := json.Unmarshal(body, &result); err != nil || result.Error.Code != want {
 		t.Fatalf("expected %s, got %s (%v)", want, body, err)
 	}
+}
+
+// Seed only the terminal Job used for authorization. Check publication in ES separately.
+func TestCapacityJob(t *testing.T) {
+	dir := os.Getenv("CAPACITY_DIR")
+	if dir == "" {
+		t.Skip("isolated CI only")
+	}
+	seconds, err := strconv.Atoi(os.Getenv("DURATION"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	policy := job.Policy{MaxJobsPerHost: 10, MaxTotalJobs: 10}
+	jobs, err := job.NewManager(ctx, resultNode{}, &job.ManagerConfig{
+		StoreDSN: filepath.Join(dir, "jobs.db"), ProfilingPolicy: policy, TracingPolicy: policy,
+		StatusPollInterval: 20 * time.Millisecond, PendingTimeout: time.Minute, CompletionGracePeriod: time.Minute,
+		NodeUnavailableGracePeriod: time.Second, JobRetentionPeriod: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := jobs.Create(ctx, &job.CreateRequest{
+		UserID: "owner", Hostname: "synthetic", Duration: time.Duration(seconds) * time.Second, Scope: observation.ScopeTypeHost,
+		Spec: job.Spec{Profiling: &profiling.Spec{Type: profiling.TypeCPU, Language: profiling.LanguageC, Mode: profiling.ModeOnCPU, ResultKind: profiling.ResultRecording}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForJob(t, jobs, task.ID, job.StatusTerminal, job.OutcomeCompleted)
+	if err := jobs.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("JOB", task.ID)
 }

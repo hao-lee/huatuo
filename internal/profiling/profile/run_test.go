@@ -1769,3 +1769,150 @@ func BenchmarkOnCPUResult(b *testing.B) {
 		}
 	}
 }
+
+// TestCapacity runs only in the disposable fork CI. A paced synthetic collector
+// hands symbolized hits to the same recording task as a native collector.
+type capacityInput struct {
+	cpus, hz, seconds, stacks, depth int
+	grouped, paced                   bool
+	sent, batches                    int
+}
+
+const (
+	capacityStart = uint64(1_000_000_000)
+	capacityWall  = uint64(1_735_732_800_000_000_000)
+)
+
+func (c *capacityInput) Start(context.Context) error                                      { return nil }
+func (c *capacityInput) Stop() error                                                      { return nil }
+func (c *capacityInput) Finalize(context.Context, func(*pipeline.OnCPUBatch) error) error { return nil }
+func (c *capacityInput) ReadDataLoop(ctx context.Context, enqueue func(*pipeline.OnCPUBatch) error) error {
+	paths := make([][]types.ProfileFrame, c.stacks)
+	for i := range paths {
+		for j := range c.depth {
+			// Share the lower half of each stack. The upper half varies by path.
+			id := 0
+			if j >= c.depth/2 {
+				id = i
+			}
+			paths[i] = append(paths[i], types.ProfileFrame{Name: fmt.Sprintf("stage_%03d_handler_%03d", j, id)})
+		}
+	}
+	started := time.Now()
+	for n := 1; n <= c.seconds*10; n++ {
+		if c.paced {
+			select {
+			case <-time.After(time.Until(started.Add(time.Duration(n) * 100 * time.Millisecond))):
+			case <-ctx.Done():
+				return context.Cause(ctx)
+			}
+		}
+		lo, hi := ((n-1)*c.hz+5)/10, (n*c.hz+5)/10
+		count := (hi - lo) * c.cpus
+		for i := 0; i < count; {
+			hits := make([]oncpu.Hit, min(count-i, pipeline.MaxBatchSamples))
+			for j := range hits {
+				tick, cpu := lo+i/c.cpus, i%c.cpus
+				if c.grouped {
+					tick, cpu = lo+i%(hi-lo), i/(hi-lo)
+				}
+				at := capacityStart + uint64(2*tick+1)*500_000_000/uint64(c.hz)
+				hits[j] = oncpu.Hit{Count: 1, KernelObservedNS: at, CPU: uint32(cpu), PID: 100, TID: uint32(100 + cpu), Comm: "worker", UserFrames: paths[(cpu+tick)%c.stacks]}
+				i++
+			}
+			if err := enqueue(&pipeline.OnCPUBatch{FrequencyHz: c.hz, Hits: hits}); err != nil {
+				return err
+			}
+			c.sent += len(hits)
+			c.batches++
+		}
+	}
+	return nil
+}
+
+type sizeOnly int64
+
+func (n *sizeOnly) Write(b []byte) (int, error) { *n += sizeOnly(len(b)); return len(b), nil }
+
+func TestCapacity(t *testing.T) {
+	if os.Getenv("CAPACITY_CI") != "1" {
+		t.Skip("fork capacity only")
+	}
+	if path := os.Getenv("CHECK_TRACE"); path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := perfetto.DecodeOnCPU(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var total int64
+		paths := map[string]bool{}
+		cpus := map[uint32]bool{}
+		for i := range rec.Hits {
+			h := &rec.Hits[i]
+			total += h.WeightNS
+			cpus[h.CPU] = true
+			if os.Getenv("LIVE") == "1" {
+				paths[fmt.Sprint(h.UserFrames, "|", h.KernelFrames)] = true
+			}
+		}
+		fmt.Printf("TRACE %s %d %d %d %d %d %d\n", rec.TaskID, len(rec.Hits), rec.DroppedSamples, total, len(cpus), len(paths), rec.FrequencyHz)
+		return
+	}
+	c := capacityInput{}
+	var order string
+	if _, err := fmt.Sscan(os.Getenv("SHAPE"), &c.cpus, &c.hz, &c.seconds, &c.stacks, &c.depth, &order); err != nil {
+		t.Fatal(err)
+	}
+	c.grouped = order == "cpu"
+	id := os.Getenv("CAPTURE_ID")
+	end := capacityStart + uint64(c.seconds)*1_000_000_000
+	var clocks []oncpu.ClockSnapshot
+	for at := capacityStart; at <= end; at += 1_000_000_000 {
+		rt := capacityWall + at - capacityStart
+		clocks = append(clocks, oncpu.ClockSnapshot{MonotonicNS: at, RealtimeBeforeNS: rt, RealtimeAfterNS: rt})
+	}
+	if os.Getenv("SIZE_ONLY") == "1" {
+		var w sizeOnly
+		enc, err := perfetto.NewOnCPUEncoder(&w, c.hz)
+		if err != nil {
+			t.Fatal(err)
+		}
+		firstOverflow := 0
+		err = c.ReadDataLoop(t.Context(), func(b *pipeline.OnCPUBatch) error {
+			if err := b.Validate(); err != nil {
+				return err
+			}
+			if err := enc.WriteBatch(b.Hits, 0); err != nil {
+				return err
+			}
+			if firstOverflow == 0 && w > profiling.MaxRecordingBytes {
+				firstOverflow = c.sent + len(b.Hits)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta, err := recordingIdentity(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		meta.StartNS, meta.EndNS, meta.Clocks = capacityStart, end, clocks
+		if err := enc.Finish(meta); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Printf("SIZE %d %d %d %d\n", c.sent, c.batches, w, firstOverflow)
+		return
+	}
+	c.paced = true
+	meta := &ProfilerMeta{ToolName: "profiler", Impl: OnCPURecording(&c, c.hz, &CaptureClock{start: capacityStart, end: end, clocks: clocks})}
+	beg := time.Now()
+	err := Run(t.Context(), RunConfig{ID: id, OutputFormat: output.FormatRemoteStore, OutputDestination: toolstream.DefaultSockPath}, meta)
+	fmt.Printf("DELIVERY %d %d %d %v\n", c.sent, c.batches, time.Since(beg).Milliseconds(), err)
+	if err != nil && !strings.Contains(err.Error(), "queue full") && !strings.Contains(err.Error(), "recording exceeds") {
+		t.Fatal(err)
+	}
+}
