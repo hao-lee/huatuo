@@ -279,6 +279,7 @@ Java 使用 `ToolDir` 下的 `bin/asprof` 和 `lib/libasyncProfiler.so`，Python
 | `Password` | Basic Auth 密码，默认为空。生产环境建议使用强密码并启用 HTTPS。 |
 
 启用前请按[明细映射](fine-grained-recordings.json)创建独立索引，保留 `_source`。
+发布记录的可选 `time_range` 保存采集范围，`start_unix_ns` 和 `end_unix_ns` 都使用 `long` 类型。
 索引名应避开 `huatuo_bamai*` 等现有事件查询范围。连接地址和凭据与 `Index` 共用，
 需要创建文档和按 ID 读取文档的权限。将新索引名填入 `FineGrainedRecordingIndex` 后重启 Agent。
 若与 `Index` 同名，Agent 会停用明细接收。单独启用接收器不会让现有采集任务上传明细或增加看板入口。

@@ -368,9 +368,10 @@ GET /v1/profiling/{request_id}/results/recording/flamegraph?time_basis=elapsed_n
 2. 从 `build/docker/grafana/recording/` 将 `datasource.yaml` 放入 Grafana 数据源配置目录，
    将 `oncpu.json` 放入现有文件型 Dashboard 提供器的目录。按部署调整 apiserver 地址，
    设置 apiserver 的 `Grafana.DashboardBaseURL`。这套配置独立于旧的汇总 Dashboard。
-3. 打开终态任务详情的 `result_url`。链接携带任务 ID 和从创建前一秒至结束后一秒的初始范围。
-   详情只检查录制发布记录，不加载数据块或查询主索引。发布记录缺失或查询失败时保留任务状态，省略链接。列表不查链接。
-   在上方散点图横向拖选，下方火焰图按选区重新计算。主机时钟有偏差时可用时间选择器扩大范围。
+3. 打开终态任务详情的 `result_url`。链接携带任务 ID，初始范围按采集节点的时钟快照覆盖整段录制，包括首尾无命中的时段。
+   详情只读取发布记录，不加载数据块或查询主索引。发布记录缺失、查询失败或无法确定绝对时间范围时，保留任务状态并省略链接。
+   已发布的有效录制仍可下载或用 `elapsed_ns` 查询。列表不查链接。
+   在上方散点图横向拖选，下方火焰图按选区重新计算。
 
 内置 Pyroscope 数据源以 `application/proto` 向
 `/v1/profiling/recordings/querier.v1.QuerierService/` 下的 `SelectSeries` 和
@@ -502,6 +503,6 @@ blocked/runqueue 各阶段均保留该值，即使唤醒或恢复运行时已迁
 样本标签名称或单标签取值超过 1000 个时报错；文档标签值最多返回 100 个，
 不接受样本过滤条件。`scope` 固定返回 `host`、`container`；未知的 `__` 前缀标签会被拒绝。
 
-汇总任务的 `result_url` 包含已存储窗口的 Region 和实际指标，没有窗口时省略该链接。录制任务的 `result_url` 使用任务 ID 和时间范围。
+汇总任务的 `result_url` 包含已存储窗口的 Region 和实际指标，没有窗口时省略该链接。录制任务的 `result_url` 使用任务 ID 和采集时间范围。
 
 Grafana 标签过滤的操作说明见[查看火焰图](/docs/best-practice/continuous-profiling_zh.md#5-查看火焰图)。

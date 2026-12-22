@@ -126,7 +126,7 @@ func TestAgentRecording(t *testing.T) {
 		agentCfg := cfg
 		agentCfg.Addresses = []string{server.URL}
 		startAgent(t, agent, &agentCfg, recordingIndex)
-		if err := sendRecording(ctx, largeTask, large[:1<<20+1], false); err != nil {
+		if err := sendRecording(ctx, largeTask, large[:1<<20+1], false, nil); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -139,7 +139,7 @@ func TestAgentRecording(t *testing.T) {
 		}
 		t.Log("disconnect before commit left a block without a readable recording")
 
-		err = sendRecording(interrupted, taskID, short, true)
+		err = sendRecording(interrupted, taskID, short, true, nil)
 		close(disconnected)
 		if !errors.Is(err, toolstream.ErrOutputCanceled) || !strings.Contains(err.Error(), "outcome unconfirmed") {
 			t.Fatalf("commit interruption: %v", err)
@@ -151,14 +151,14 @@ func TestAgentRecording(t *testing.T) {
 			task string
 			data []byte
 		}{{largeTask, large}, {taskID, short}, {lossTask, loss}} {
-			if err := sendRecording(ctx, test.task, test.data, true); err != nil {
+			if err := sendRecording(ctx, test.task, test.data, true, nil); err != nil {
 				t.Fatal(err)
 			}
 			t.Logf("published task=%s bytes=%d", test.task, len(test.data))
 		}
 		changed := bytes.Clone(short)
 		changed[0] ^= 1
-		if err := sendRecording(ctx, taskID, changed, true); err == nil || !strings.Contains(err.Error(), "different content") {
+		if err := sendRecording(ctx, taskID, changed, true, nil); err == nil || !strings.Contains(err.Error(), "different content") {
 			t.Fatalf("expected conflict: %v", err)
 		}
 	})
@@ -327,7 +327,7 @@ func encode(t *testing.T, taskID string, count int, clocks ...oncpu.ClockSnapsho
 	return buf.Bytes()
 }
 
-func sendRecording(ctx context.Context, taskID string, data []byte, publish bool) error {
+func sendRecording(ctx context.Context, taskID string, data []byte, publish bool, bounds *profiling.RecordingTimeRange) error {
 	client, err := toolstream.NewClient(&toolstream.ClientOptions{
 		SockPath: toolstream.DefaultSockPath, ServiceName: profiling.RecordingServiceName, ToolName: "profiler", TaskID: taskID, Version: profiling.RecordingServiceVersion,
 	})
@@ -335,7 +335,7 @@ func sendRecording(ctx context.Context, taskID string, data []byte, publish bool
 		return err
 	}
 	defer client.Close()
-	commit := profiling.RecordingCommit{TotalBytes: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
+	commit := profiling.RecordingCommit{TotalBytes: int64(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data)), TimeRange: bounds}
 	for len(data) > 0 {
 		n := min(len(data), 50000)
 		if err := client.SendBytes(ctx, data[:n], toolstream.SendOptions{}); err != nil {

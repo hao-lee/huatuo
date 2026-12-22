@@ -31,6 +31,14 @@ const (
 // RecordingCommit is the final JSON control frame. Only the preceding raw
 // frames contribute to the byte count and lowercase hexadecimal SHA-256.
 type RecordingCommit struct {
-	TotalBytes int64  `json:"total_bytes"`
-	SHA256     string `json:"sha256"`
+	TotalBytes int64               `json:"total_bytes"`
+	SHA256     string              `json:"sha256"`
+	TimeRange  *RecordingTimeRange `json:"time_range,omitempty"`
+}
+
+// RecordingTimeRange gives inclusive bounds in the capture host's wall clock.
+// Omit it when the recording has no reliable mapping to Unix time.
+type RecordingTimeRange struct {
+	StartUnixNS int64 `json:"start_unix_ns"`
+	EndUnixNS   int64 `json:"end_unix_ns"`
 }

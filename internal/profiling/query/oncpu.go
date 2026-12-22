@@ -86,10 +86,10 @@ func (selection OnCPUSelection) interval(ctx context.Context, recording *oncpu.R
 	if selection.TimeBasis == "unix_ms" {
 		start *= int64(time.Millisecond)
 		end *= int64(time.Millisecond)
-		var err error
-		lower, upper, err = clockOffsetRange(&recording.Metadata)
-		if err != nil {
-			return hitInterval{}, err
+		var ok bool
+		lower, upper, ok = recording.ClockOffsetRange()
+		if !ok {
+			return hitInterval{}, ErrClockUncertain
 		}
 	}
 
@@ -178,28 +178,6 @@ func aggregateOnCPUSelection(
 	return &types.AggregationWindow{
 		ProfileType: profiling.ProfileTypeCpuSample, Aggregated: agg.Drain(),
 	}, nil
-}
-
-// A stable realtime-minus-monotonic offset must satisfy every bracket.
-// Requiring snapshots around the capture avoids extrapolation and keeps
-// adding either offset to a validated hit within the signed timestamp range.
-func clockOffsetRange(meta *oncpu.Metadata) (int64, int64, error) {
-	clocks := meta.Clocks
-	if len(clocks) < 2 || clocks[0].MonotonicNS > meta.StartNS || clocks[len(clocks)-1].MonotonicNS < meta.EndNS {
-		return 0, 0, ErrClockUncertain
-	}
-	lower, upper := int64(math.MinInt64), int64(math.MaxInt64)
-	for i, c := range clocks {
-		if i > 0 && c.RealtimeBeforeNS < clocks[i-1].RealtimeAfterNS {
-			return 0, 0, ErrClockUncertain
-		}
-		lower = max(lower, int64(c.RealtimeBeforeNS)-int64(c.MonotonicNS))
-		upper = min(upper, int64(c.RealtimeAfterNS)-int64(c.MonotonicNS))
-		if lower > upper {
-			return 0, 0, ErrClockUncertain
-		}
-	}
-	return lower, upper, nil
 }
 
 // ValidateSeriesStep rejects invalid seconds before reading recording blocks.

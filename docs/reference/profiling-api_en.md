@@ -366,10 +366,12 @@ graph. Capture-wide losses cannot be assigned to individual intervals.
    `Grafana.DashboardBaseURL`. The existing summary dashboard is independent.
 3. Open `result_url` from the terminal Job detail. The apiserver checks the
    recording publication marker without loading blocks or querying the main
-   index. An absent or inaccessible marker leaves the status available
-   without a link. The list omits links. The initial range includes a second
-   before creation and after completion. Drag across the upper chart to
-   recalculate the flame graph. Expand the range if host clocks differ.
+   index. The initial range covers the entire recording on the capture
+   host's clock, including intervals without hits at either end. An absent
+   or inaccessible marker or an uncertain wall clock leaves the status
+   available without a link. A valid published recording remains available
+   for download and `elapsed_ns` queries. The list omits links. Drag across
+   the upper chart to recalculate the flame graph.
 
 The built-in Pyroscope data source posts `application/proto` to
 `SelectSeries` and `SelectMergeStacktraces` under
@@ -516,6 +518,6 @@ Example request fields; encode as Protobuf before sending:
 
 Responses contain a `names` list, such as `{"names":["1234","5678"]}`. Sample-label results are sorted and deduplicated; unknown sample labels return an empty list. Without `matchers`, `LabelNames` returns the document-label list; with conditions, it returns that list plus observed sample labels. More than 1000 sample-label names or values for one sample label returns an error. Document-label queries return at most 100 values and reject sample filters. `scope` always returns `host` and `container`; unknown labels beginning with `__` are rejected.
 
-For summaries, `result_url` includes the stored windows' Region and profile type. Jobs without windows omit this summary link. For recordings, `result_url` uses the job ID and time range.
+For summaries, `result_url` includes the stored windows' Region and profile type. Jobs without windows omit this summary link. For recordings, `result_url` uses the job ID and capture time range.
 
 For Grafana label-filter controls, see [View the Flame Graph](/docs/best-practice/continuous-profiling_en.md#5-view-the-flame-graph).

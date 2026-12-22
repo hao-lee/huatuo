@@ -279,6 +279,8 @@ Java uses `bin/asprof` and `lib/libasyncProfiler.so` under `ToolDir`; Python use
 
 To enable the OnCPU receiver, first create a dedicated index with the
 [recording mapping](fine-grained-recordings.json). Keep `_source` enabled.
+The optional publication field `time_range` contains `start_unix_ns` and
+`end_unix_ns`, both mapped as `long`.
 Use a name outside existing event search patterns such as `huatuo_bamai*`.
 Use the same connection and credentials as `Index`, with permission to create
 documents and read them by ID. Set `FineGrainedRecordingIndex` to the new

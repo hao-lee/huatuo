@@ -17,8 +17,10 @@ package oncpu
 
 import (
 	"fmt"
+	"math"
 	"time"
 
+	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 )
 
@@ -73,4 +75,39 @@ func PeriodNS(frequencyHz int) (int64, error) {
 		return 0, fmt.Errorf("invalid CPU sample frequency %d", frequencyHz)
 	}
 	return int64(time.Second) / int64(frequencyHz), nil
+}
+
+// ClockOffsetRange returns the possible realtime offsets for a validated capture.
+// A stable realtime-minus-monotonic offset must satisfy every bracket.
+// Requiring snapshots around the capture avoids extrapolation and keeps
+// adding either offset to a validated hit within the signed timestamp range.
+func (meta *Metadata) ClockOffsetRange() (lower, upper int64, ok bool) {
+	clocks := meta.Clocks
+	if len(clocks) < 2 || clocks[0].MonotonicNS > meta.StartNS || clocks[len(clocks)-1].MonotonicNS < meta.EndNS {
+		return 0, 0, false
+	}
+	lower, upper = int64(math.MinInt64), int64(math.MaxInt64)
+	for i, c := range clocks {
+		if i > 0 && c.RealtimeBeforeNS < clocks[i-1].RealtimeAfterNS {
+			return 0, 0, false
+		}
+		lower = max(lower, int64(c.RealtimeBeforeNS)-int64(c.MonotonicNS))
+		upper = min(upper, int64(c.RealtimeAfterNS)-int64(c.MonotonicNS))
+		if lower > upper {
+			return 0, 0, false
+		}
+	}
+	return lower, upper, true
+}
+
+// UnixTimeRange bounds the whole capture, including periods without hits.
+func (meta *Metadata) UnixTimeRange() *profiling.RecordingTimeRange {
+	lower, upper, ok := meta.ClockOffsetRange()
+	if !ok {
+		return nil
+	}
+	return &profiling.RecordingTimeRange{
+		StartUnixNS: int64(meta.StartNS) + lower,
+		EndUnixNS:   int64(meta.EndNS) + upper,
+	}
 }

@@ -24,6 +24,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -34,11 +36,13 @@ import (
 	"github.com/ccfos/huatuo/internal/job"
 	"github.com/ccfos/huatuo/internal/profiling/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/perfetto"
+	profilequery "github.com/ccfos/huatuo/internal/profiling/query"
 	"github.com/ccfos/huatuo/internal/storage/driver"
 	_ "github.com/ccfos/huatuo/internal/storage/elasticsearch"
 	"github.com/ccfos/huatuo/pkg/observation"
 	profilingdomain "github.com/ccfos/huatuo/pkg/profiling"
 	profilingstore "github.com/ccfos/huatuo/pkg/profiling/store"
+	"github.com/ccfos/huatuo/pkg/types"
 )
 
 func TestValidateCreateInput(t *testing.T) {
@@ -481,7 +485,7 @@ func TestRecordingURL(t *testing.T) {
 		Status: job.StatusTerminal, Terminal: &job.TerminalResult{},
 		Spec: job.Spec{Profiling: &profilingdomain.Spec{ResultKind: profilingdomain.ResultRecording}},
 	}
-	source := &publicationSource{}
+	source := &publicationSource{bounds: &profilingdomain.RecordingTimeRange{StartUnixNS: 14_000_000_001, EndUnixNS: 17_000_000_000}}
 	s := &Service{dashboardBaseURL: "https://grafana.example/team/d", recordings: newRecordingReader(source)}
 	for _, outcome := range []job.Outcome{job.OutcomeCompleted, job.OutcomeFailed, job.OutcomeStopped, job.OutcomeUnknown} {
 		task.Terminal.Outcome = outcome
@@ -490,10 +494,14 @@ func TestRecordingURL(t *testing.T) {
 			source.checked = ""
 			got, err := s.ResultURL(t.Context(), task)
 			if err != nil || source.checked != task.ID || (got != nil) != published ||
-				(got != nil && *got != "https://grafana.example/team/d/huatuo-oncpu-recording?from=99000&to=104000&var-task_id=task") {
+				(got != nil && *got != "https://grafana.example/team/d/huatuo-oncpu-recording?from=14000&to=17001&var-task_id=task") {
 				t.Fatalf("outcome=%s published=%v, URL=%v, err=%v", outcome, published, got, err)
 			}
 		}
+	}
+	source.bounds = nil
+	if got, err := s.ResultURL(t.Context(), task); err != nil || got != nil {
+		t.Fatalf("recording without reliable wall time: %v, %v", got, err)
 	}
 	source.err = context.DeadlineExceeded
 	if got, err := s.ResultURL(t.Context(), task); err != nil || got != nil {
@@ -506,22 +514,104 @@ func TestRecordingURL(t *testing.T) {
 	}
 }
 
+func TestRecordingURLCoversCapture(t *testing.T) {
+	const second = 1_000_000_000
+	meta := oncpu.Metadata{
+		TaskID: "task", HostID: "node", BootID: "boot", StartNS: second, EndNS: 6 * second,
+		Clocks: []oncpu.ClockSnapshot{
+			{MonotonicNS: second, RealtimeBeforeNS: 101 * second, RealtimeAfterNS: 101 * second},
+			{MonotonicNS: 6 * second, RealtimeBeforeNS: 106 * second, RealtimeAfterNS: 106 * second},
+		},
+	}
+	hits := make([]oncpu.Hit, 500)
+	for i := range hits {
+		frame := "middle"
+		if i < 100 {
+			frame = "first"
+		} else if i >= 400 {
+			frame = "last"
+		}
+		hits[i] = oncpu.Hit{
+			KernelObservedNS: uint64(1005+10*i) * 1_000_000, Count: 1, PID: 1, TID: 1, Comm: "worker",
+			UserFrames: []types.ProfileFrame{{Name: frame}},
+		}
+	}
+	var body bytes.Buffer
+	enc, err := perfetto.NewOnCPUEncoder(&body, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.WriteBatch(hits, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := enc.Finish(&meta); err != nil {
+		t.Fatal(err)
+	}
+	recording, err := perfetto.DecodeOnCPU(body.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &publicationSource{published: true, bounds: meta.UnixTimeRange()}
+	s := &Service{dashboardBaseURL: "https://grafana.example/d", recordings: newRecordingReader(source)}
+	for _, shift := range []int64{0, -3, 3, -8} {
+		task := &job.Job{
+			ID: meta.TaskID, CreatedAt: time.Unix(100+shift, 0), EndedAt: time.Unix(107+shift, 0),
+			Status: job.StatusTerminal, Terminal: &job.TerminalResult{},
+			Spec: job.Spec{Profiling: &profilingdomain.Spec{ResultKind: profilingdomain.ResultRecording}},
+		}
+		link, err := s.ResultURL(t.Context(), task)
+		if err != nil || link == nil {
+			t.Fatalf("shift %d: missing URL: %v", shift, err)
+		}
+		u, err := url.Parse(*link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start, err := strconv.ParseInt(u.Query().Get("from"), 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		end, err := strconv.ParseInt(u.Query().Get("to"), 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		graph, err := profilequery.SelectOnCPU(t.Context(), recording, profilequery.OnCPUSelection{TimeBasis: "unix_ms", Start: start, End: end})
+		if err != nil {
+			t.Errorf("shift %d: %v", shift, err)
+			continue
+		}
+		g := graph.Flamegraph
+		if g.Total != 5*second || !slices.Contains(g.Names, "first") || !slices.Contains(g.Names, "last") {
+			t.Errorf("shift %d: total=%d, stacks=%v", shift, g.Total, g.Names)
+		}
+	}
+	sel := profilequery.OnCPUSelection{TimeBasis: "unix_ms", Start: 101000, End: 101020}
+	graph, err := profilequery.SelectOnCPU(t.Context(), recording, sel)
+	if err != nil || graph.Flamegraph.Total != 20_000_000 || slices.Contains(graph.Flamegraph.Names, "last") {
+		t.Fatalf("manual selection: %v, %v", graph, err)
+	}
+}
+
 type publicationSource struct {
+	bounds *profilingdomain.RecordingTimeRange
 	recordingReadFunc
 	checked   string
 	published bool
 	err       error
 }
 
-func (s *publicationSource) OnCPUPublished(_ context.Context, id string) (bool, error) {
+func (s *publicationSource) OnCPUTimeRange(_ context.Context, id string) (*profilingdomain.RecordingTimeRange, error) {
 	s.checked = id
-	return s.published, s.err
+	if !s.published {
+		return nil, profilingstore.ErrRecordingNotPublished
+	}
+	return s.bounds, s.err
 }
 
 // Hold reads and calculations independently so overlaps do not depend on timing.
 type recordingReadFunc func(context.Context, string) ([]byte, error)
 
-func (recordingReadFunc) OnCPUPublished(context.Context, string) (bool, error) {
+func (recordingReadFunc) OnCPUTimeRange(context.Context, string) (*profilingdomain.RecordingTimeRange, error) {
 	panic("selection should load the recording directly")
 }
 
