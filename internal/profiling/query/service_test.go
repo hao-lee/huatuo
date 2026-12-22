@@ -314,18 +314,15 @@ func TestSelectMergeStacktracesProfileCompatibility(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var documents []json.RawMessage
 			for i, value := range []int64{7, 11} {
-				profile, err := window.BuildProfile(t.Context(), &types.AggregationWindow{
-					ProfileType: tc.profileType,
-					Aggregated: types.AggregatedProfile{
-						TimeNanos:     1,
-						DurationNanos: 100,
-						Frames:        []types.ProfileFrame{{Name: "work"}},
-						Stacks:        [][]uint32{{0}},
-						Samples: []types.AggregatedSample{{
-							UserStack: 1,
-							Value:     value,
-						}},
-					},
+				profile, err := window.BuildProfile(t.Context(), tc.profileType, &types.AggregatedProfile{
+					TimeNanos:     1,
+					DurationNanos: 100,
+					Frames:        []types.ProfileFrame{{Name: "work"}},
+					Stacks:        [][]uint32{{0}},
+					Samples: []types.AggregatedSample{{
+						UserStack: 1,
+						Value:     value,
+					}},
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -1272,10 +1269,7 @@ func TestSelectMergeStacktracesIRQRoots(t *testing.T) {
 					aggregated.Samples[i].LabelSet = uint32(i + 1)
 				}
 			}
-			profile, err := window.BuildProfile(t.Context(), &types.AggregationWindow{
-				ProfileType: profileType,
-				Aggregated:  aggregated,
-			})
+			profile, err := window.BuildProfile(t.Context(), profileType, &aggregated)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1436,15 +1430,12 @@ func TestSelectMergeStacktracesCPUGroups(t *testing.T) {
 			for i := range samples {
 				samples[i] = types.AggregatedSample{UserStack: 1, LabelSet: uint32(i + 1), Value: int64(i + 1)}
 			}
-			profile, err := window.BuildProfile(t.Context(), &types.AggregationWindow{
-				ProfileType: tc.profileType,
-				Aggregated: types.AggregatedProfile{
-					TimeNanos: 1,
-					Frames:    []types.ProfileFrame{{Name: "work"}},
-					Stacks:    [][]uint32{{0}},
-					LabelSets: tc.labelSets,
-					Samples:   samples,
-				},
+			profile, err := window.BuildProfile(t.Context(), tc.profileType, &types.AggregatedProfile{
+				TimeNanos: 1,
+				Frames:    []types.ProfileFrame{{Name: "work"}},
+				Stacks:    [][]uint32{{0}},
+				LabelSets: tc.labelSets,
+				Samples:   samples,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1694,7 +1685,7 @@ func TestSelectMergeStacktracesDloadScopes(t *testing.T) {
 					})
 				}
 			}
-			profile, err := window.BuildProfile(t.Context(), w)
+			profile, err := window.BuildProfile(t.Context(), w.ProfileType, &w.Aggregated)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3121,11 +3112,10 @@ func TestSelectOnCPUStackIdentity(t *testing.T) {
 		Hits: []oncpu.RecordedHit{missing, named},
 	}
 	sel := OnCPUSelection{TimeBasis: "elapsed_ns", Start: 10, End: 11}
-	w, err := aggregateOnCPUSelection(t.Context(), r, sel)
+	a, err := aggregateOnCPUSelection(t.Context(), r, sel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &w.Aggregated
 	if len(a.Samples) != 2 {
 		t.Fatalf("merged unavailable stack with named frame: %+v", a)
 	}
@@ -3157,11 +3147,11 @@ func TestSelectOnCPUStackIdentity(t *testing.T) {
 	}
 	// Both views use the same pprof data. Only the recording view includes
 	// the missing stack in its total.
-	p, err := window.BuildProfile(t.Context(), w)
+	p, err := window.BuildProfile(t.Context(), profiling.ProfileTypeCpuSample, a)
 	if err != nil {
 		t.Fatal(err)
 	}
-	summary, err := buildFlameGraph(t.Context(), p, 0, 0, flameGraphGroupingForType(w.ProfileType))
+	summary, err := buildFlameGraph(t.Context(), p, 0, 0, flameGraphGroupingForType(profiling.ProfileTypeCpuSample))
 	if err != nil || summary.Total != 40_000_000 {
 		t.Fatalf("summary graph: %v, %v", summary, err)
 	}

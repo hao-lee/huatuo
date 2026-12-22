@@ -128,7 +128,7 @@ func SelectOnCPU(
 	if err != nil {
 		return nil, err
 	}
-	profile, err := window.BuildProfile(ctx, selected)
+	profile, err := window.BuildProfile(ctx, profiling.ProfileTypeCpuSample, selected)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +145,7 @@ func aggregateOnCPUSelection(
 	ctx context.Context,
 	recording *oncpu.Recording,
 	selection OnCPUSelection,
-) (*types.AggregationWindow, error) {
+) (*types.AggregatedProfile, error) {
 	interval, err := selection.interval(ctx, recording)
 	if err != nil {
 		return nil, err
@@ -175,9 +175,8 @@ func aggregateOnCPUSelection(
 			return nil, err
 		}
 	}
-	return &types.AggregationWindow{
-		ProfileType: profiling.ProfileTypeCpuSample, Aggregated: agg.Drain(),
-	}, nil
+	selected := agg.Drain()
+	return &selected, nil
 }
 
 // ValidateSeriesStep rejects invalid seconds before reading recording blocks.

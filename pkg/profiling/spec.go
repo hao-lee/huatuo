@@ -77,7 +77,7 @@ func (s *Spec) Validate() error {
 	if s.ResultKind != "" && s.ResultKind != ResultSummary && s.ResultKind != ResultRecording {
 		return fmt.Errorf("invalid result_kind %q", s.ResultKind)
 	}
-	if s.ResultKind == ResultRecording && (s.Type != TypeCPU || s.Mode != ModeOnCPU || capability.implementation != ImplementationNative) {
+	if s.ResultKind == ResultRecording && !SupportsRecording(capability.implementation, s.Type, s.Mode) {
 		return fmt.Errorf("result_kind=recording requires native on-CPU profiling")
 	}
 	if s.BinaryMatchPath != "" && !capability.SupportsBinaryMatch {
