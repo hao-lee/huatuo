@@ -62,7 +62,10 @@ func (b *OnCPUBatch) counts() (int, uint64) {
 	return len(b.Hits), b.DroppedSamples[types.DropReasonCollection]
 }
 
-func (b *OnCPUBatch) validate() error {
+func (b *OnCPUBatch) validate() error { return b.Validate() }
+
+// Validate checks the batch before either output queues it.
+func (b *OnCPUBatch) Validate() error {
 	if b == nil {
 		return fmt.Errorf("profiling OnCPU batch is required")
 	}

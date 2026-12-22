@@ -94,6 +94,7 @@ func loadConfig(cliCtx *cli.Context) (*commandConfig, error) {
 			AggregationInterval:  interval,
 			CPUIDs:               cpuIDs,
 			RequireHardwarePMU:   cliCtx.Bool("with-hardware-pmu"),
+			ResultKind:           profiling.ResultKind(cliCtx.String("result-kind")),
 
 			Type:                      typ,
 			ContainerID:               cliCtx.String("container-id"),
