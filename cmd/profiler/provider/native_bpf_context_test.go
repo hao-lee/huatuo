@@ -29,11 +29,13 @@ import (
 
 	"github.com/cilium/ebpf"
 
+	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 	"github.com/ccfos/huatuo/internal/profiling/formatter"
 	"github.com/ccfos/huatuo/internal/profiling/perfetto"
 	"github.com/ccfos/huatuo/internal/profiling/perfetto/oncpu"
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	"github.com/ccfos/huatuo/internal/profiling/profile"
+	"github.com/ccfos/huatuo/internal/profiling/query"
 	"github.com/ccfos/huatuo/internal/profiling/window"
 
 	"github.com/ccfos/huatuo/internal/bpf"
@@ -1142,7 +1144,7 @@ func nativeOnCPUWindow(t testing.TB, events []any, freq int, dropped uint64, enc
 		userCache: map[userStackCacheKey][]types.ProfileFrame{
 			{PID: 42, StackID: 7}: {{Name: "main"}, {Name: "read"}},
 		},
-		kernelCache: map[int32][]types.ProfileFrame{7: {{Name: "sys_read"}}},
+		kernelCache: map[int32][]types.ProfileFrame{7: {{Name: "sys_read"}}, 8: nil},
 	}
 	ctx := t.Context()
 	enqueue := func(batch *pipeline.OnCPUBatch) error {
@@ -1421,6 +1423,79 @@ func onCPURecording(t testing.TB, events []any, frequencyHz int, dropped uint64,
 	info := perfetto.Metadata{TaskID: "test", HostID: "host", BootID: "boot", EndNS: 3_000_000_000}
 	if err := encoder.Finish(&info); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestNativeOnCPUWindowReplay(t *testing.T) {
+	// Feed the same hits to two summary windows and a single recording.
+	// The last hit arrives before the first, and the TID changes across windows.
+	first, second := onCPUEvent(5, 17), onCPUEvent(15, 18)
+	last := onCPUEvent(25, 17)
+	last.CPU, last.Base.Kernstack = 7, 8
+	second.Base.Value = 99
+
+	var data bytes.Buffer
+	encoder, err := oncpu.NewEncoder(&data, 99)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := aggregation.New()
+	for _, events := range [][]any{{last, first}, {second}} {
+		w := nativeOnCPUWindow(t, events, 99, 0, encoder)
+		if err := merged.AddProfile(t.Context(), &w.Aggregated); err != nil {
+			t.Fatal(err)
+		}
+	}
+	summary := merged.Drain()
+	if len(summary.Samples) != 2 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+	// At 99 Hz, 100 counts weigh 1,010,101,000 ns (truncate before multiplying).
+	want := map[string]int64{"0": 1_010_101_000, "7": 10_101_010}
+	for i := range summary.Samples {
+		s := &summary.Samples[i]
+		labels := window.Labels(&summary, s)
+		if len(labels) != 3 || labels[1].Name != types.ProfileLabelCPU {
+			t.Fatalf("unexpected labels: %v", labels)
+		}
+		cpu := labels[1].StringValue
+		if s.Value != want[cpu] || (s.KernelStack != 0) != (cpu == "0") {
+			t.Fatalf("CPU %s: unexpected summary sample %+v", cpu, s)
+		}
+		delete(want, cpu)
+	}
+
+	meta := perfetto.Metadata{TaskID: "test", HostID: "host", BootID: "boot", EndNS: last.KernelObservedNS}
+	if err := encoder.Finish(&meta); err != nil {
+		t.Fatal(err)
+	}
+	recording, err := perfetto.DecodeOnCPU(data.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ start, end, total, kernel int64 }{
+		{0, 25_000_001, 1_020_202_010, 1_010_101_000},
+		{5_000_000, 15_000_000, 10_101_010, 10_101_010},
+		{15_000_000, 25_000_000, 999_999_990, 999_999_990},
+		{25_000_000, 25_000_001, 10_101_010, 0},
+	} {
+		graph, err := query.SelectOnCPU(t.Context(), recording, query.OnCPUSelection{
+			TimeBasis: "elapsed_ns", Start: tc.start, End: tc.end,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var kernel int64
+		for _, level := range graph.Flamegraph.Levels {
+			for i := 0; i < len(level.Values); i += 4 {
+				if graph.Flamegraph.Names[level.Values[i+3]] == "sys_read_[k]" {
+					kernel += level.Values[i+1]
+				}
+			}
+		}
+		if graph.Flamegraph.Total != tc.total || kernel != tc.kernel {
+			t.Fatalf("[%d,%d): total %d, kernel %d, want %d and %d", tc.start, tc.end, graph.Flamegraph.Total, kernel, tc.total, tc.kernel)
+		}
 	}
 }
 
