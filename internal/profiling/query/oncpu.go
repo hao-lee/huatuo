@@ -15,10 +15,12 @@
 package query
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
@@ -28,6 +30,7 @@ import (
 	"github.com/ccfos/huatuo/pkg/types"
 
 	querierv1 "github.com/grafana/pyroscope/api/gen/proto/go/querier/v1"
+	typesv1 "github.com/grafana/pyroscope/api/gen/proto/go/types/v1"
 )
 
 var (
@@ -62,21 +65,20 @@ func (s OnCPUSelection) Validate() error {
 	}
 }
 
-// SelectOnCPU builds a Pyroscope flame graph from a verified native recording.
-// All hit times are relative to the same boot, even across out-of-order batches.
-func SelectOnCPU(
-	ctx context.Context,
-	recording *perfetto.Recording,
-	selection OnCPUSelection,
-) (*querierv1.SelectMergeStacktracesResponse, error) {
+type hitInterval struct {
+	start, end   int64
+	lower, upper int64
+}
+
+func (selection OnCPUSelection) interval(ctx context.Context, recording *perfetto.Recording) (hitInterval, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return hitInterval{}, err
 	}
 	if err := selection.Validate(); err != nil {
-		return nil, err
+		return hitInterval{}, err
 	}
 	if recording == nil {
-		return nil, fmt.Errorf("%w: recording is required", ErrInvalidQuery)
+		return hitInterval{}, fmt.Errorf("%w: recording is required", ErrInvalidQuery)
 	}
 	start, end := selection.Start, selection.End
 	lower := -int64(recording.StartNS)
@@ -87,7 +89,7 @@ func SelectOnCPU(
 		var err error
 		lower, upper, err = clockOffsetRange(&recording.Metadata)
 		if err != nil {
-			return nil, err
+			return hitInterval{}, err
 		}
 	}
 
@@ -95,12 +97,37 @@ func SelectOnCPU(
 	// before deciding that even an empty selection has known coverage.
 	first, last := int64(recording.StartNS), int64(recording.EndNS)
 	if last+upper < start || first+lower >= end {
-		return nil, ErrOutsideRecording
+		return hitInterval{}, ErrOutsideRecording
 	}
 	if last+lower < start || first+upper >= end {
-		return nil, ErrClockUncertain
+		return hitInterval{}, ErrClockUncertain
 	}
 
+	return hitInterval{start: start, end: end, lower: lower, upper: upper}, nil
+}
+
+// Only hits unambiguously inside the half-open selection contribute to either panel.
+func (r hitInterval) contains(ts int64) (bool, error) {
+	if ts+r.upper < r.start || ts+r.lower >= r.end {
+		return false, nil
+	}
+	if ts+r.lower < r.start || ts+r.upper >= r.end {
+		return false, ErrClockUncertain
+	}
+	return true, nil
+}
+
+// SelectOnCPU builds a Pyroscope flame graph from a verified native recording.
+// All hit times are relative to the same boot, even across out-of-order batches.
+func SelectOnCPU(
+	ctx context.Context,
+	recording *perfetto.Recording,
+	selection OnCPUSelection,
+) (*querierv1.SelectMergeStacktracesResponse, error) {
+	interval, err := selection.interval(ctx, recording)
+	if err != nil {
+		return nil, err
+	}
 	agg := aggregation.New()
 	var total int64
 	for i := range recording.Hits {
@@ -108,17 +135,16 @@ func SelectOnCPU(
 			return nil, err
 		}
 		hit := &recording.Hits[i]
-		ts := int64(hit.KernelObservedNS)
-		if ts+upper < start || ts+lower >= end {
-			continue
+		included, err := interval.contains(int64(hit.KernelObservedNS))
+		if err != nil {
+			return nil, err
 		}
-		if ts+lower < start || ts+upper >= end {
-			return nil, ErrClockUncertain
+		if !included {
+			continue
 		}
 
 		// Check the whole tree, including sums across distinct stacks. The
 		// decoder already checked each positive weight against count and period.
-		var err error
 		total, err = window.AddValues(total, hit.WeightNS)
 		if err != nil {
 			return nil, err
@@ -174,4 +200,63 @@ func clockOffsetRange(meta *perfetto.Metadata) (int64, int64, error) {
 		}
 	}
 	return lower, upper, nil
+}
+
+// ValidateSeriesStep rejects invalid seconds before reading recording blocks.
+func ValidateSeriesStep(stepSeconds float64) error {
+	if !(stepSeconds > 0 && stepSeconds <= float64(math.MaxInt64/int64(time.Second))) {
+		return fmt.Errorf("%w: invalid series step", ErrInvalidQuery)
+	}
+	return nil
+}
+
+// SelectOnCPUSeries sums sampled CPU nanoseconds in occupied display buckets.
+// A drag always selects the underlying hits again, independently of this step.
+func SelectOnCPUSeries(
+	ctx context.Context,
+	recording *perfetto.Recording,
+	selection OnCPUSelection,
+	stepSeconds float64,
+) (*querierv1.SelectSeriesResponse, error) {
+	if selection.TimeBasis != "unix_ms" {
+		return nil, fmt.Errorf("%w: require Unix milliseconds for series", ErrInvalidQuery)
+	}
+	if err := ValidateSeriesStep(stepSeconds); err != nil {
+		return nil, err
+	}
+	interval, err := selection.interval(ctx, recording)
+	if err != nil {
+		return nil, err
+	}
+
+	const maxPoints = 10000
+	stepMS := max(int64(math.Ceil(stepSeconds*1000)), 1+(selection.End-selection.Start-1)/maxPoints)
+	buckets := make(map[int64]int64)
+	for i := range recording.Hits {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		hit := &recording.Hits[i]
+		ts := int64(hit.KernelObservedNS)
+		included, err := interval.contains(ts)
+		if err != nil {
+			return nil, err
+		}
+		if !included {
+			continue
+		}
+		// The midpoint only positions the point. It never decides membership in the selection.
+		elapsedNS := ts + interval.lower - interval.start + (interval.upper-interval.lower)/2
+		bucket := selection.Start + elapsedNS/int64(time.Millisecond)/stepMS*stepMS
+		buckets[bucket], err = window.AddValues(buckets[bucket], hit.WeightNS)
+		if err != nil {
+			return nil, err
+		}
+	}
+	series := &typesv1.Series{Labels: []*typesv1.LabelPair{{Name: "id", Value: recording.TaskID}}}
+	for timestamp, weight := range buckets {
+		series.Points = append(series.Points, &typesv1.Point{Timestamp: timestamp, Value: float64(weight)})
+	}
+	slices.SortFunc(series.Points, func(a, b *typesv1.Point) int { return cmp.Compare(a.Timestamp, b.Timestamp) })
+	return &querierv1.SelectSeriesResponse{Series: []*typesv1.Series{series}}, nil
 }
