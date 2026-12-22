@@ -26,6 +26,7 @@ import (
 
 	"github.com/ccfos/huatuo/internal/storage"
 	"github.com/ccfos/huatuo/internal/storage/driver"
+	"github.com/ccfos/huatuo/pkg/profiling"
 )
 
 type memoryBackend struct {
@@ -252,6 +253,25 @@ func writeRecording(t *testing.T, s *RecordingStore, data []byte) error {
 		}
 	}
 	return w.Commit(t.Context(), int64(len(data)), fmt.Sprintf("%x", sha256.Sum256(data)))
+}
+
+func TestRecordingWriterRejectsOversize(t *testing.T) {
+	s, backend := testRecordings(t)
+	w, err := s.NewOnCPUWriter(recordingTask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the exact boundary without allocating a full capture.
+	w.total = profiling.MaxRecordingBytes - 1
+	if err := w.Append(t.Context(), []byte{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Append(t.Context(), []byte{2}); !errors.Is(err, ErrRecordingTooLarge) {
+		t.Fatalf("extra byte: %v", err)
+	}
+	if err := w.Commit(t.Context(), w.total, fmt.Sprintf("%x", w.digest.Sum(nil))); err == nil || len(backend.records) != 0 {
+		t.Fatalf("committed truncated recording: %v, documents=%d", err, len(backend.records))
+	}
 }
 
 func TestRecordingBlocksAndPublication(t *testing.T) {

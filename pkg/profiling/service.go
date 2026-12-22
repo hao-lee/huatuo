@@ -23,6 +23,9 @@ const (
 	RecordingServiceName    = "profiling_recording_service"
 	RecordingServiceVersion = "1"
 	MaxRecordingFrameBytes  = 64 << 10
+	// A published task must fit the platform's byte and decoded hit budgets.
+	MaxRecordingBytes = 64 << 20
+	MaxRecordingHits  = 1_000_000
 )
 
 // RecordingCommit is the final JSON control frame. Only the preceding raw
