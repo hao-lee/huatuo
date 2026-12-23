@@ -490,6 +490,28 @@ def verify_browser(page, item, foreign):
     print('Foreign recording excluded from options and denied on direct reads', flush=True)
 
 
+def probe_snapshot_options():
+    snapshot = 'memory:physical_usage:bytes:space:bytes'
+    task = str(uuid.uuid4())
+    http(ES + MAIN + '/_doc/snapshot?refresh=true', 'PUT', {
+        'region': 'experiment', 'hostname': 'snapshot-test', 'tracer_type': 'profiling',
+        'tracer_id': task, 'profile_data': {'profile_type': snapshot},
+        'started_timestamp': '2026-01-01T00:00:00.000Z',
+        'uploaded_timestamp': '2026-01-01T00:00:10.000Z',
+    })
+    endpoint = 'http://127.0.0.1:12740/v1/grafana/profiling/options?'
+    base = 1767225600000
+    for start, end in [(-1, 11), (-1, 1), (9, 11)]:
+        bounds = {'from': base + start*1000, 'to': base + end*1000}
+        def options(field, **other):
+            query = dict(bounds, region='experiment', hostname='snapshot-test', scope='host', field=field, **other)
+            return [v['value'] for v in http(endpoint + urlencode(query), token='owner')]
+        types, ids = options('profile_type'), options('id', type=snapshot)
+        print('Snapshot options', start, end, types, ids, flush=True)
+        if end-start > 2:
+            assert types == [snapshot] and ids == [task]
+
+
 def run(work):
     configure(work)
     with process(BINS / 'huatuo-apiserver', '--config-dir', work):
@@ -525,7 +547,8 @@ def run(work):
         print('Agent offline', flush=True)
         http(ES + MAIN + '/_refresh', 'POST')
         http(ES + RECORDINGS + '/_refresh', 'POST')
-        legacy = api('/' + legacy['request_id'])['data']
+        probe_snapshot_options()
+        alias_summary = api('/' + alias_summary['request_id'])['data']
         with grafana(work), sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), args=['--no-sandbox'])
             page = browser.new_page(viewport={'width': 1500, 'height': 1050})
