@@ -5,18 +5,20 @@ on:
 permissions:
   contents: read
 jobs:
-  comm:
+  recording:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [unit, race, es, platform, upstream, lint]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 5
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25.14'
           cache: true
-      - name: Prepare tests
+      - name: Generate Huatuo test prerequisites
         run: |
           sudo apt-get update -q
           sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
@@ -24,13 +26,73 @@ jobs:
           go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
           make gen-build
           git diff --exit-code -- apis/
-      - name: Verify comm and compare native handoff and both outputs
+      - name: Verify API, job and profiling compatibility
+        if: matrix.check == 'unit'
         run: |
-          go test -count=1 -v -run '^TestNativeOnCPU' ./cmd/profiler/provider
-          for code in fixed labels; do
-            if [[ $code == labels ]]; then
-              git restore --source=fb8c3c16e242d16b66169ffdbd08d524adac78a3 --worktree -- cmd/profiler/provider/native_utils.go
+          go test -count=1 ./internal/config ./internal/profiling ./internal/toolstream/... ./cmd/huatuo-bamai/config ./cmd/irqtracing ./core/autotracing ./internal/profiling/formatter/... ./cmd/profiler/... ./internal/profiling/{profile,pipeline,oncpu} ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/... ./cmd/huatuo-apiserver/... ./internal/profiling/{aggregation,window,query,perfetto/...} ./pkg/profiling/...
+      - name: Race detection
+        if: matrix.check == 'race'
+        run: |
+          go test -race -count=1 -run 'TestResultURL|TestBuildDashboardURL|TestPhysicalUsage|TestNewSelects|TestNewRecording|TestNativeOnCPU|TestRunOnCPU|TestOnCPU|TestSelectOnCPU|TestSelectMergeStacktracesUses|TestJobRequestContext|TestPublished|TestRecording|TestServerAPIError|Commit|TestToolstream' ./cmd/profiler/provider ./internal/toolstream/... ./internal/profiling/{profile,pipeline} ./cmd/huatuo-apiserver/handlers/... ./internal/profiling/query ./pkg/profiling/store ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers
+      - name: Check impacted packages
+        if: matrix.check == 'lint'
+        run: |
+          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
+          golangci-lint run --config .golangci.yaml ./internal/profiling/{aggregation,oncpu,window,formatter/json} ./cmd/huatuo-apiserver/handlers/... ./internal/profiling/query ./internal/profiling/perfetto/... ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/server ./integration/testdata/oncpu_recording ./internal/profiling/profile ./internal/toolstream/... ./internal/profiling/pipeline ./cmd/profiler/... ./pkg/profiling/...
+      - name: Exercise summary filtering and label metadata
+        if: matrix.check == 'upstream'
+        run: |
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          sudo sysctl -w vm.max_map_count=262144
+          failed=0
+          for suite in filters labels; do
+            echo "Starting dashboard test $suite"
+            if sudo bash -c '
+              source integration/env.sh
+              export HUATUO_BAMAI_ADDR=http://127.0.0.1:19704
+              export WAIT_HUATUO_APISERVER_TIMEOUT=15
+              bash "$1" || { tail -n 8 "$HUATUO_BAMAI_TEST_TMPDIR/apiserver.log" 2>/dev/null; exit 1; }
+            ' _ "integration/test_apiserver_profile_$suite.sh"; then
+              echo "Dashboard PASS $suite"
+            else
+              echo "Dashboard FAIL $suite"
+              failed=1
             fi
-            echo "Benchmark version=$code"
-            go test -run '^$' -bench '^Benchmark(OnCPUResult|NativeOnCPUHandoff|NativeOnCPUPerfetto)$' -benchmem -benchtime=500ms -count=3 ./cmd/profiler/provider ./internal/profiling/profile
           done
+          exit "$failed"
+      - name: Build the Agent and standalone integration test
+        if: matrix.check == 'es' || matrix.check == 'platform'
+        run: |
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          if [[ '${{ matrix.check }}' == 'es' ]]; then go test -race -c -o _output/bin/test-recording ./integration/testdata/oncpu_recording; fi
+      - name: Build platform and install browser driver
+        if: matrix.check == 'platform'
+        run: |
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          go build -o _output/bin/profiler ./cmd/profiler
+          mkdir -p _output/bpf
+          cp bpf/*.o _output/bpf/
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5
+          google-chrome --version
+          docker pull grafana/grafana-oss:12.0.3
+      - name: Run Agent and selected Elasticsearch integration
+        if: matrix.check == 'es' || matrix.check == 'platform'
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          if [[ '${{ matrix.check }}' == 'platform' ]]; then
+            sudo env HUATUO_BROWSER_EVIDENCE="$RUNNER_TEMP/evidence" "$RUNNER_TEMP/browser/bin/python" -u integration/testdata/oncpu_recording/verify_platform.py
+          else
+            sudo env HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 5m
+          fi
+      - name: Save Grafana views
+        if: always() && matrix.check == 'platform'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oncpu-browser
+          path: ${{ runner.temp }}/evidence/*.png
+          if-no-files-found: ignore
+          retention-days: 1
