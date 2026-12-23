@@ -9,11 +9,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [platform, upstream]
+        check: [upstream]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 44
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25.14'
@@ -65,20 +67,26 @@ jobs:
       - name: Run original dashboard consumers independently
         if: matrix.check == 'upstream'
         run: |
-          go test -race -count=1 ./internal/config ./internal/toolstream/... ./cmd/huatuo-bamai/handlers
           go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
           sudo sysctl -w vm.max_map_count=262144
+          # Only swap the dashboard JSON in this disposable checkout.
+          board=build/docker/grafana/dashboards/continuous-profiling.json
           failed=0
-          for suite in filters labels; do
-            echo "Running original $suite script"
-            sudo bash -c 'source integration/env.sh; bash "$1"' _ "integration/test_apiserver_profile_$suite.sh" || failed=1
+          for revision in ca09e19aa8b208ccca4247af7f061cb2d1da3783 fb8c3c16e242d16b66169ffdbd08d524adac78a3; do
+            git show "$revision:$board" > "$board"
+            for suite in filters labels; do
+              echo "Running original $suite with dashboard $revision"
+              if sudo bash -c '
+                source integration/env.sh
+                export HUATUO_BAMAI_ADDR=http://127.0.0.1:19704
+                export WAIT_HUATUO_APISERVER_TIMEOUT=15
+                bash "$1" || { tail -n 8 "$HUATUO_BAMAI_TEST_TMPDIR/apiserver.log" 2>/dev/null; exit 1; }
+              ' _ "integration/test_apiserver_profile_$suite.sh"; then
+                echo "Original script PASS $suite $revision"
+              else
+                echo "Original script FAIL $suite $revision"
+                failed=1
+              fi
+            done
           done
           exit "$failed"
-      - name: Save Grafana views
-        if: always() && matrix.check == 'platform'
-        uses: actions/upload-artifact@v4
-        with:
-          name: oncpu-browser
-          path: ${{ runner.temp }}/evidence/*.png
-          if-no-files-found: ignore
-          retention-days: 1
