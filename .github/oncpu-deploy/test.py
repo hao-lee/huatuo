@@ -162,6 +162,19 @@ with sync_playwright() as p:
         assert not inspect(agent)["State"]["Running"]
         mounts = {m["Destination"]: m["Name"] for m in state["Mounts"] if m["Type"] == "volume"}
         assert bool(mounts) == (not expect_loss), mounts
+        config_dir = state["Config"]["WorkingDir"] + "/conf"
+        config_path = config_dir + "/huatuo-apiserver.conf"
+        config_mount = next(m for m in state["Mounts"] if m["Destination"] == config_path)
+        assert config_mount["Type"] == "bind" and Path(config_mount["Source"]).samefile("huatuo-apiserver.conf")
+        docker("exec", api, "test", "-s", config_dir + "/jobs.db")
+        if not expect_loss:
+            assert list(mounts) == [config_dir]
+            # Inspect the volume without the bind mount layered on top. The host
+            # config and the image's other service templates do not belong here.
+            docker("run", "--rm", "--network=none", "--mount",
+                   "type=volume,source=" + mounts[config_dir] + ",target=/state,readonly", image,
+                   "sh", "-ec", "test -s /state/jobs.db && test ! -s /state/huatuo-apiserver.conf && test ! -e /state/huatuo-bamai.conf")
+            print("Verified SQLite volume and separate host config", config_dir)
         assert read_es(task) == (publication, original)
         ids = [item["request_id"] for item in v.api("")["data"]["items"]]
         choices = [item["value"] for item in v.http(options, token="owner")]

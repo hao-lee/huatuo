@@ -5,8 +5,8 @@ on:
 permissions:
   contents: read
 env:
-  EXPECT_JOB_LOSS: "yes"
-  REVISION: 73593de8518c415f98c4023bc93dff64239b35bd
+  EXPECT_JOB_LOSS: "no"
+  REVISION: aecc7d1f49bd818aba48004944ce94c2c95b4108
 jobs:
   compose:
     runs-on: ubuntu-24.04
@@ -23,6 +23,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/product"
           git archive "$REVISION" | tar -xf - -C "$RUNNER_TEMP/product"
           docker compose version
+          # The development overlay still supplies its own read-only config.
+          docker compose --project-directory build/docker -f build/docker/docker-compose.yml -f build/docker/docker-compose.dev.yml config --format json | jq -e '
+            .services["huatuo-apiserver"].volumes |
+            any(.[]; .type == "volume" and .source == "apiserver-jobs" and .volume.nocopy == true) and
+            any(.[]; .type == "bind" and .read_only == true and (.source | endswith("/devconf/huatuo-apiserver.conf")))'
           sudo sysctl -w vm.max_map_count=262144
       - uses: docker/setup-buildx-action@v3
       - name: Build the official release image from the candidate
