@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"time"
@@ -45,12 +46,18 @@ type OnCPUSelection struct {
 	TimeBasis  string
 	Start, End int64
 	MaxNodes   int64
+	Labels     map[string]string
 }
 
 // Validate checks the request before the service fetches any recording blocks.
 func (s OnCPUSelection) Validate() error {
 	if s.Start < 0 || s.End <= s.Start || s.MaxNodes < 0 {
 		return fmt.Errorf("%w: require 0 <= start < end and non-negative max_nodes", ErrInvalidQuery)
+	}
+	for name := range s.Labels {
+		if !slices.Contains(onCPULabels, name) {
+			return fmt.Errorf("%w: unsupported OnCPU label %q", ErrInvalidQuery, name)
+		}
 	}
 	switch s.TimeBasis {
 	case "elapsed_ns":
@@ -146,37 +153,93 @@ func aggregateOnCPUSelection(
 	recording *oncpu.Recording,
 	selection OnCPUSelection,
 ) (*types.AggregatedProfile, error) {
-	interval, err := selection.interval(ctx, recording)
+	agg := aggregation.New()
+	var total int64
+	err := selection.visit(ctx, recording, func(hit *oncpu.RecordedHit) error {
+		// Bound the whole tree, including sums across distinct stacks.
+		var err error
+		total, err = window.AddValues(total, hit.WeightNS)
+		if err != nil {
+			return err
+		}
+		return aggregation.AddOnCPUHit(agg, &hit.Hit, hit.WeightNS)
+	})
 	if err != nil {
 		return nil, err
 	}
-	agg := aggregation.New()
-	var total int64
+	selected := agg.Drain()
+	return &selected, nil
+}
+
+var onCPULabels = []string{types.ProfileLabelComm, types.ProfileLabelCPU, types.ProfileLabelPID}
+
+func hitLabel(hit *oncpu.Hit, name string) string {
+	switch name {
+	case types.ProfileLabelComm:
+		return hit.Comm
+	case types.ProfileLabelCPU:
+		return types.ProfileCPULabel(hit.CPU).StringValue
+	case types.ProfileLabelPID:
+		return types.ProfilePIDLabel(hit.PID).StringValue
+	default:
+		return ""
+	}
+}
+
+// Keep label discovery and the flame graph on the exact same set of hits.
+func (s OnCPUSelection) visit(ctx context.Context, recording *oncpu.Recording, consume func(*oncpu.RecordedHit) error) error {
+	interval, err := s.interval(ctx, recording)
+	if err != nil {
+		return err
+	}
+hits:
 	for i := range recording.Hits {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		hit := &recording.Hits[i]
 		included, err := interval.contains(int64(hit.KernelObservedNS))
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if !included {
 			continue
 		}
-
-		// Check the whole tree, including sums across distinct stacks. The
-		// decoder already checked each positive weight against count and period.
-		total, err = window.AddValues(total, hit.WeightNS)
-		if err != nil {
-			return nil, err
+		for k, v := range s.Labels {
+			if hitLabel(&hit.Hit, k) != v {
+				continue hits
+			}
 		}
-		if err := aggregation.AddOnCPUHit(agg, &hit.Hit, hit.WeightNS); err != nil {
-			return nil, err
+		if err := consume(hit); err != nil {
+			return err
 		}
 	}
-	selected := agg.Drain()
-	return &selected, nil
+	return nil
+}
+
+// OnCPULabelValues returns available keys when no label was requested.
+func OnCPULabelValues(ctx context.Context, recording *oncpu.Recording, selection OnCPUSelection, name string) ([]string, error) {
+	if name != "" && !slices.Contains(onCPULabels, name) {
+		return nil, fmt.Errorf("%w: unsupported OnCPU label %q", ErrInvalidQuery, name)
+	}
+	values := make(map[string]struct{})
+	err := selection.visit(ctx, recording, func(hit *oncpu.RecordedHit) error {
+		if name == "" {
+			for _, key := range onCPULabels {
+				values[key] = struct{}{}
+			}
+		} else {
+			values[hitLabel(&hit.Hit, name)] = struct{}{}
+			if len(values) > maxProfileLabelValues {
+				return fmt.Errorf("%w: too many label values; narrow the range", ErrInvalidQuery)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Keys(values)), nil
 }
 
 // ValidateSeriesStep rejects invalid seconds before reading recording blocks.

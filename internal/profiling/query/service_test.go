@@ -3048,6 +3048,35 @@ func TestSelectOnCPUBoundaries(t *testing.T) {
 	}
 }
 
+func TestOnCPUSelectionLabels(t *testing.T) {
+	r := &oncpu.Recording{Metadata: oncpu.Metadata{EndNS: 100}, Hits: []oncpu.RecordedHit{
+		{Hit: oncpu.Hit{KernelObservedNS: 10, Comm: "yes", PID: 12, CPU: 0}, WeightNS: 7},
+		{Hit: oncpu.Hit{KernelObservedNS: 20, Comm: "yes", PID: 13, CPU: 1}, WeightNS: 11},
+		{Hit: oncpu.Hit{KernelObservedNS: 25, Comm: "other", PID: 14, CPU: 0}, WeightNS: 13},
+		{Hit: oncpu.Hit{KernelObservedNS: 30, Comm: "yes", PID: 15, CPU: 0}, WeightNS: 17},
+	}}
+	sel := OnCPUSelection{TimeBasis: "elapsed_ns", Start: 10, End: 30, Labels: map[string]string{"comm": "yes", "cpu": "0"}}
+	ids, err := OnCPULabelValues(t.Context(), r, sel, "pid")
+	if err != nil || !slices.Equal(ids, []string{"12"}) {
+		t.Fatalf("pid options %v, %v", ids, err)
+	}
+	for _, pid := range []string{"12", "13"} {
+		sel.Labels["pid"] = pid
+		graph, err := SelectOnCPU(t.Context(), r, sel)
+		want := int64(0)
+		if pid == "12" {
+			want = 7
+		}
+		if err != nil || graph.Flamegraph.Total != want {
+			t.Fatalf("pid %s: graph %v, %v", pid, graph, err)
+		}
+	}
+	sel.Labels["offcpu_reason"] = "blocked"
+	if sel.Validate() == nil {
+		t.Fatal("unsupported label ignored")
+	}
+}
+
 func TestSelectOnCPUAttribution(t *testing.T) {
 	const period = 10_000_000
 	base := oncpu.RecordedHit{
