@@ -237,7 +237,7 @@
 					"groupBy": [],
 					"queryType": "metrics",
 					"spanSelector": [],
-					"labelSelector": "{${sample_selector:raw}}",
+					"labelSelector": "${sample_selector:text}",
 					"type": "json",
 					"source": "inline",
 					"parser": "backend",
@@ -275,7 +275,7 @@
 						"uid": "$flame_source"
 					},
 					"groupBy": [],
-					"labelSelector": "{${sample_selector:raw}}",
+					"labelSelector": "${sample_selector:raw}",
 					"profileTypeId": "${flame_source:text}",
 					"queryType": "profile",
 					"refId": "A",
@@ -679,16 +679,22 @@
 						"format": "table",
 						"columns": [
 							{
+								"selector": "text",
+								"text": "__text",
+								"type": "string"
+							},
+							{
 								"selector": "value",
-								"text": "value",
+								"text": "__value",
 								"type": "string"
 							}
 						],
 						"source": "inline",
 						"data": "{\"type\":${type:doublequote},\"region\":${region:doublequote},\"hostname\":${hostname:doublequote},\"scope\":\"${scope:text}\",\"container\":\"$container_id\",\"id\":\"$task_id\",\"filter_task\":${filter_task:doublequote},\"filters\":\"${sample_filters:percentencode}\"}",
-						"root_selector": "[{\"value\": ((if .type == \"native.oncpu\" then \"\" else \"region=\" + (.region|@json) + \",hostname=\" + (.hostname|@json) + \",scope=\" + (.scope|@json) + \",container_id=\" + (.container|@json) + \",\" end) + \"id=\" + (.id|@json) + (if .filter_task == .id or .filter_task == \"\" then (.filters|@urid) else \"\" end))}]"
+						"root_selector": "(.type == \"native.oncpu\") as $recording | (if $recording then \"\" else \"region=\" + (.region|@json) + \",hostname=\" + (.hostname|@json) + \",scope=\" + (.scope|@json) + \",container_id=\" + (.container|@json) + \",\" end) as $prefix | (if .filter_task == .id or .filter_task == \"\" then (.filters|@urid) else \"\" end) as $filters | (\"{\" + $prefix + \"id=\" + (.id|@json) + $filters + \"}\") as $selector | [{value: $selector, text: (if $recording then $selector else \"{}\" end)}]"
 					}
-				}
+				},
+				"description": "Value selects stacks. Text selects the same recording samples for the trend. Summary trends use Elasticsearch, which expands the entire target as JSON and needs a quote-free placeholder here."
 			}
 		]
 	},
