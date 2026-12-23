@@ -9,11 +9,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [unit, race, es, platform, upstream, lint]
+        check: [series, unit, race, es, platform, upstream, lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version: '1.25.14'
@@ -26,6 +28,27 @@ jobs:
           go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
           make gen-build
           git diff --exit-code -- apis/
+      - name: Verify the delivery series in order
+        if: matrix.check == 'series'
+        run: |
+          base=ca09e19aa8b208ccca4247af7f061cb2d1da3783
+          tip=2ec777d2
+          git diff --exit-code "$tip" HEAD -- . ':!.github/workflows/oncpu-consistency.yml'
+          git diff --check "$base" "$tip"
+          failed=0
+          for rev in $(git rev-list --reverse "$base..$tip"); do
+            git switch --detach "$rev"
+            git log -1 --format='Checking %h %s'
+            mapfile -t packages < <(git diff --name-only "$base" "$rev" -- '*.go' | xargs -n1 dirname | sort -u | sed 's#^#./#')
+            if go test -run '^$' "${packages[@]}" ./cmd/huatuo-apiserver ./cmd/huatuo-bamai ./cmd/profiler ./internal/profiling/... ./core/autotracing > "$RUNNER_TEMP/build.log" 2>&1; then
+              echo "Compile PASS $rev"
+            else
+              cat "$RUNNER_TEMP/build.log"
+              echo "Compile FAIL $rev"
+              failed=1
+            fi
+          done
+          exit "$failed"
       - name: Verify API, job and profiling compatibility
         if: matrix.check == 'unit'
         run: |

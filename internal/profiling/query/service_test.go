@@ -3092,8 +3092,10 @@ func TestOnCPUSeriesAndStacksShareLabels(t *testing.T) {
 	// CPU 0 stays busy. Only its middle bucket belongs to PID 12.
 	add := func(at uint64, comm string, pid, cpu uint32) {
 		r.Hits = append(r.Hits, oncpu.RecordedHit{
-			Hit: oncpu.Hit{KernelObservedNS: at * ms, Count: 1, Comm: comm, PID: pid, CPU: cpu,
-				UserFrames: []types.ProfileFrame{{Name: comm}}},
+			Hit: oncpu.Hit{
+				KernelObservedNS: at * ms, Count: 1, Comm: comm, PID: pid, CPU: cpu,
+				UserFrames: []types.ProfileFrame{{Name: comm}},
+			},
 			WeightNS: weight,
 		})
 	}

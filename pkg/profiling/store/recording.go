@@ -289,7 +289,8 @@ func (s *RecordingStore) SearchOnCPU(ctx context.Context, filter *Filter, visit 
 			{Field: "block_count", Op: driver.OpExists},
 			{Field: "time_range.start_unix_ns", Op: driver.OpLt, Value: filter.EndTime.UnixNano()},
 			{Field: "time_range.end_unix_ns", Op: driver.OpGte, Value: filter.StartTime.UnixNano()},
-		}}
+		},
+	}
 	if filter.Region != "" {
 		q.Filters = append(q.Filters, driver.Filter{Field: "region", Op: driver.OpEq, Value: filter.Region})
 	}
