@@ -44,7 +44,7 @@ assert expected == image_id("huatuo-bamai") == image_id("huatuo-apiserver")
 print("Both Huatuo services are running", expected)
 
 with v.process("yes") as worker:
-    trace = v.job(pause_writer=worker, host="127.0.0.1")
+    trace, pause = v.record_with_pause(worker, host="127.0.0.1")
     info = parse_qs(urlparse(trace["result_url"]).query)
     v.NODE = subprocess.check_output(["docker", "exec", "huatuo-bamai", "hostname"],text=True).strip()
     assert info["var-region"] == ["pre-test"] and info["var-hostname"] == [v.NODE], info
@@ -90,7 +90,7 @@ with sync_playwright() as p:
         v.verify_summary(page, summary)
         with v.blocked(v.MAIN, "read"):
             v.check_access(trace)
-            v.verify_browser(page, trace, foreign)
+            v.verify_browser(page, trace, foreign, pause)
     except Exception:
         print("Dashboard", page.url)
         page.screenshot(path=Path(os.environ["HUATUO_BROWSER_EVIDENCE"])/"failure.png")

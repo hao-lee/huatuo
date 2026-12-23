@@ -18,7 +18,7 @@ jobs:
       - name: Export the exact product revision
         run: |
           git log -1 --format='%H %s' "$REVISION"
-          git diff --exit-code "$REVISION" HEAD -- . ':!.github/workflows/oncpu-deploy.yml' ':!.github/oncpu-deploy'
+          git diff --exit-code "$REVISION" HEAD -- . ':!.github/workflows/oncpu-deploy.yml' ':!.github/oncpu-deploy' ':!integration/testdata/oncpu_recording/verify_platform.py'
           mkdir -p "$RUNNER_TEMP/product"
           git archive "$REVISION" | tar -xf - -C "$RUNNER_TEMP/product"
           docker compose version
@@ -73,7 +73,7 @@ jobs:
           export HUATUO_BROWSER_EVIDENCE="$RUNNER_TEMP/evidence"
           mkdir -p "$HUATUO_BROWSER_EVIDENCE"
           # Match the region in the shipping Compose command.
-          sed "s/'test'/'pre-test'/g" integration/testdata/oncpu_recording/verify_platform.py > "$RUNNER_TEMP/verify_platform.py"
+          sed "s/'test'/'pre-test'/g" "$GITHUB_WORKSPACE/integration/testdata/oncpu_recording/verify_platform.py" > "$RUNNER_TEMP/verify_platform.py"
           PYTHONPATH="$RUNNER_TEMP" "$RUNNER_TEMP/browser/bin/python" -u "$GITHUB_WORKSPACE/.github/oncpu-deploy/test.py"
       - name: Inspect local services and release the fresh test project
         if: always() && env.HUATUO_RECORDING_TOKEN != ''

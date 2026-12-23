@@ -147,12 +147,7 @@ def job(kind='recording', stop=False, outcome='completed', owner='owner', mode='
             break
         if pause_writer is not None and current['status'] == 'running':
             # Leave an observable gap between two bursts of the same process.
-            time.sleep(1.75)
-            pause_writer.send_signal(signal.SIGSTOP)
-            try:
-                time.sleep(.55)
-            finally:
-                pause_writer.send_signal(signal.SIGCONT)
+            pause_writer()
             pause_writer = None
         if stop and current['status'] == 'running':
             time.sleep(2)
@@ -167,6 +162,27 @@ def job(kind='recording', stop=False, outcome='completed', owner='owner', mode='
     assert listed['result_kind'] == kind and not listed.get('result_url'), listed
     print('platform', path, kind, outcome, flush=True)
     return current
+
+
+def record_with_pause(writer, host=NODE):
+    pause = None
+
+    def pause_writer():
+        nonlocal pause
+        time.sleep(1.75)
+        writer.send_signal(signal.SIGSTOP)
+        try:
+            os.waitpid(writer.pid, os.WUNTRACED)
+            start = time.time_ns() // 1_000_000
+            time.sleep(.55)
+            pause = (start, time.time_ns() // 1_000_000)
+        finally:
+            writer.send_signal(signal.SIGCONT)
+
+    item = job(pause_writer=pause_writer, host=host)
+    assert pause is not None
+    print('Writer stopped between', *pause, flush=True)
+    return item, pause
 
 
 @contextmanager
@@ -420,7 +436,7 @@ def verify_discovery(page, item, offcpu, foreign):
     print('Empty scope does not query any profile data source', flush=True)
 
 
-def verify_browser(page, item, foreign):
+def verify_browser(page, item, foreign, pause):
     job_id = item['request_id']
     page.set_default_timeout(20000)
 
@@ -492,7 +508,11 @@ def verify_browser(page, item, foreign):
         page.get_by_role('button', name='Filter comm', exact=True).click()
         page.get_by_role('option', name=value, exact=True).click()
 
-    left, right = stamps[len(stamps) // 4], stamps[3 * len(stamps) // 4]
+    stopped, resumed = pause
+    q1, q3 = stamps[len(stamps) // 4], stamps[3 * len(stamps) // 4]
+    print('Host quartiles', q1, q3, 'cover pause', q1 <= stopped < resumed <= q3, flush=True)
+    left, right = max(start + 100, stopped - 1100), min(end - 100, resumed + 1100)
+    assert left + 200 < stopped < resumed < right - 200, (start, end, pause)
     lo, hi, selected, stamps = inspect(lambda: drag(left, right), 'selected')
     assert start < lo < hi < end and 0 < selected < total
     start, end = lo, hi
@@ -500,10 +520,12 @@ def verify_browser(page, item, foreign):
     lo, hi, filtered, stamps = inspect(lambda: pick_comm('yes'), 'filtered', match)
     assert (lo, hi) == (start, end) and filtered <= selected
     left, right = max(zip(stamps, stamps[1:]), key=lambda pair: pair[1] - pair[0])
+    print('Filtered gap', left, right, flush=True)
+    assert left <= stopped + 25 and right >= resumed - 25, (left, right, pause)
     assert right - left >= 500, (left, right)
     filtered_url = page.url
     lo, hi, _, _ = inspect(lambda: drag(left + 90, right - 90), 'empty', match, empty=True)
-    assert left < lo < hi < right
+    assert left < lo < hi < right and stopped < lo < hi < resumed
     assert parse_qs(urlparse(page.url).query)['var-task_id'] == [job_id]
     lo, hi, recovered, stamps = inspect(lambda: page.goto(filtered_url), 'recovered', match)
     assert (lo, hi, recovered) == (start, end, filtered)
@@ -543,7 +565,7 @@ def run(work):
                 api('', 'POST', dict(hostname=NODE, duration_seconds=5, scope='host',
                                      type='cpu', language='c', mode='oncpu', result_kind=invalid), status=400)
             with blocked(MAIN, 'write'):
-                only_trace = job(pause_writer=writer)
+                only_trace, pause = record_with_pause(writer)
             verify_recording(only_trace)
             verify_truncated_comm()
             with blocked(RECORDINGS, 'write'):
@@ -574,7 +596,7 @@ def run(work):
                 with blocked(MAIN, 'read'):
                     assert api('/' + only_trace['request_id'])['data']['result_url'] == only_trace['result_url']
                     check_access(only_trace)
-                    verify_browser(page, only_trace, foreign)
+                    verify_browser(page, only_trace, foreign, pause)
             except Exception:
                 print('Dashboard:', page.url, flush=True)
                 if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
