@@ -21,11 +21,13 @@ import (
 	"fmt"
 
 	"github.com/ccfos/huatuo/internal/toolstream"
+	"github.com/ccfos/huatuo/pkg/observation"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	profilingstore "github.com/ccfos/huatuo/pkg/profiling/store"
 )
 
 type recordingReceiver struct {
+	node   *observation.Metadata
 	store  *profilingstore.RecordingStore
 	writer *profilingstore.RecordingWriter
 }
@@ -39,7 +41,7 @@ func (r *recordingReceiver) handle(ctx context.Context, req *toolstream.Request[
 		if req.ToolName != "profiler" || req.Version != profiling.RecordingServiceVersion {
 			return fmt.Errorf("unsupported recording source %q version %q", req.ToolName, req.Version)
 		}
-		writer, err := r.store.NewOnCPUWriter(req.TaskID)
+		writer, err := r.store.NewOnCPUWriter(req.TaskID, r.node)
 		if err != nil {
 			return err
 		}

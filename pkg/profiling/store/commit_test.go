@@ -26,6 +26,7 @@ import (
 
 	"github.com/ccfos/huatuo/internal/storage"
 	"github.com/ccfos/huatuo/internal/storage/driver"
+	"github.com/ccfos/huatuo/pkg/observation"
 	"github.com/ccfos/huatuo/pkg/profiling"
 )
 
@@ -243,7 +244,7 @@ func testRecordings(t *testing.T) (*RecordingStore, *blockBackend) {
 
 func writeRecording(t *testing.T, s *RecordingStore, data []byte) error {
 	t.Helper()
-	w, err := s.NewOnCPUWriter(recordingTask)
+	w, err := s.NewOnCPUWriter(recordingTask, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +261,7 @@ func TestRecordingPublicationRange(t *testing.T) {
 	s, _ := testRecordings(t)
 	body := []byte("recording")
 	publish := func(bounds *profiling.RecordingTimeRange) error {
-		w, err := s.NewOnCPUWriter(recordingTask)
+		w, err := s.NewOnCPUWriter(recordingTask, &observation.Metadata{Region: "west", Hostname: "node-a"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -274,7 +275,7 @@ func TestRecordingPublicationRange(t *testing.T) {
 	if err := publish(&profiling.RecordingTimeRange{StartUnixNS: 10, EndUnixNS: 9}); err == nil {
 		t.Fatal("accepted inverted range")
 	}
-	if _, err := s.OnCPUTimeRange(ctx, recordingTask); !errors.Is(err, ErrRecordingNotPublished) {
+	if _, err := s.OnCPUInfo(ctx, recordingTask); !errors.Is(err, ErrRecordingNotPublished) {
 		t.Fatalf("expected missing publication, got %v", err)
 	}
 	want := profiling.RecordingTimeRange{StartUnixNS: 10, EndUnixNS: 20}
@@ -286,15 +287,15 @@ func TestRecordingPublicationRange(t *testing.T) {
 	if err := publish(nil); !errors.Is(err, driver.ErrConflict) {
 		t.Fatalf("reused publication without its range: %v", err)
 	}
-	got, err := s.OnCPUTimeRange(ctx, recordingTask)
-	if err != nil || got == nil || *got != want {
+	got, err := s.OnCPUInfo(ctx, recordingTask)
+	if err != nil || got == nil || got.TimeRange == nil || *got.TimeRange != want || got.TaskID != recordingTask || got.Region != "west" || got.Hostname != "node-a" {
 		t.Fatalf("range=%+v, err=%v", got, err)
 	}
 }
 
 func TestRecordingWriterRejectsOversize(t *testing.T) {
 	s, backend := testRecordings(t)
-	w, err := s.NewOnCPUWriter(recordingTask)
+	w, err := s.NewOnCPUWriter(recordingTask, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -348,14 +349,14 @@ func TestRecordingBlocksAndPublication(t *testing.T) {
 func TestRecordingRequiresVerifiedBlocks(t *testing.T) {
 	ctx := t.Context()
 	s, b := testRecordings(t)
-	if _, err := s.NewOnCPUWriter("invalid"); err == nil {
+	if _, err := s.NewOnCPUWriter("invalid", nil); err == nil {
 		t.Fatal("invalid task accepted")
 	}
 	if err := writeRecording(t, s, nil); err == nil {
 		t.Fatal("empty recording accepted")
 	}
 	data := bytes.Repeat([]byte{1}, recordingBlockSize+1)
-	w, err := s.NewOnCPUWriter(recordingTask)
+	w, err := s.NewOnCPUWriter(recordingTask, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

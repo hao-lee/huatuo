@@ -31,6 +31,7 @@ import (
 
 	"github.com/ccfos/huatuo/internal/storage"
 	"github.com/ccfos/huatuo/internal/storage/driver"
+	"github.com/ccfos/huatuo/pkg/observation"
 	"github.com/ccfos/huatuo/pkg/profiling"
 )
 
@@ -91,7 +92,18 @@ func (k recordingKey) prefix() string {
 	return k.TaskID + ":" + k.Source + ":" + strconv.Itoa(k.Version) + ":"
 }
 
+// RecordingInfo identifies a published capture without reading its payload.
+// Node identity comes from the receiving Agent, not the Job routing address.
+type RecordingInfo struct {
+	TaskID    string
+	Region    string
+	Hostname  string
+	TimeRange *profiling.RecordingTimeRange
+}
+
 type recordingDocument struct {
+	Region   string `json:"region,omitempty"`
+	Hostname string `json:"hostname,omitempty"`
 	recordingKey
 	BlockNo    *int   `json:"block_no,omitempty"`
 	Payload    []byte `json:"payload,omitempty"`
@@ -156,21 +168,26 @@ func (s *RecordingStore) create(ctx context.Context, d *recordingDocument) error
 // RecordingWriter belongs to one connection. Abandoning it leaves any complete
 // blocks unpublished. Only Commit can make a recording readable.
 type RecordingWriter struct {
-	store   *RecordingStore
-	key     recordingKey
-	digest  hash.Hash
-	total   int64
-	blocks  int
-	pending []byte
-	closed  bool
+	region, hostname string
+	store            *RecordingStore
+	key              recordingKey
+	digest           hash.Hash
+	total            int64
+	blocks           int
+	pending          []byte
+	closed           bool
 }
 
-func (s *RecordingStore) NewOnCPUWriter(taskID string) (*RecordingWriter, error) {
+func (s *RecordingStore) NewOnCPUWriter(taskID string, node *observation.Metadata) (*RecordingWriter, error) {
 	key, err := onCPUKey(taskID)
 	if err != nil {
 		return nil, err
 	}
-	return &RecordingWriter{store: s, key: key, digest: sha256.New()}, nil
+	w := &RecordingWriter{store: s, key: key, digest: sha256.New()}
+	if node != nil {
+		w.region, w.hostname = node.Region, node.Hostname
+	}
+	return w, nil
 }
 
 func (w *RecordingWriter) Append(ctx context.Context, data []byte) error {
@@ -235,6 +252,7 @@ func (w *RecordingWriter) Commit(ctx context.Context, commit profiling.Recording
 		}
 	}
 	return w.store.create(ctx, &recordingDocument{
+		Region: w.region, Hostname: w.hostname,
 		recordingKey: w.key, BlockCount: w.blocks, RecordingCommit: &commit,
 	})
 }
@@ -245,14 +263,48 @@ func (s *RecordingStore) ReadOnCPU(ctx context.Context, taskID string) ([]byte, 
 	return s.ReadOnCPULimited(ctx, taskID, math.MaxInt64)
 }
 
-// OnCPUTimeRange reads only the publication, never the recording blocks.
-// A published recording without usable wall time has a nil range.
-func (s *RecordingStore) OnCPUTimeRange(ctx context.Context, taskID string) (*profiling.RecordingTimeRange, error) {
+func (d *recordingDocument) info() RecordingInfo {
+	return RecordingInfo{TaskID: d.TaskID, Region: d.Region, Hostname: d.Hostname, TimeRange: d.TimeRange}
+}
+
+// OnCPUInfo reads the publication directly, even before an index refresh.
+func (s *RecordingStore) OnCPUInfo(ctx context.Context, taskID string) (*RecordingInfo, error) {
 	publication, err := s.onCPUPublication(ctx, taskID)
 	if err != nil {
 		return nil, err
 	}
-	return publication.TimeRange, nil
+	info := publication.info()
+	return &info, nil
+}
+
+// SearchOnCPU visits only publications intersecting [start, end). Capture end
+// is inclusive. Blocks and captures without a wall-clock projection cannot match.
+func (s *RecordingStore) SearchOnCPU(ctx context.Context, filter *Filter, visit func([]RecordingInfo) error) error {
+	q := driver.Query{Limit: filter.Limit, BatchSize: 200, Filters: []driver.Filter{
+		{Field: "source", Op: driver.OpEq, Value: "native.oncpu"},
+		{Field: "version", Op: driver.OpEq, Value: 1},
+		{Field: "block_count", Op: driver.OpExists},
+		{Field: "time_range.start_unix_ns", Op: driver.OpLt, Value: filter.EndTime.UnixNano()},
+		{Field: "time_range.end_unix_ns", Op: driver.OpGte, Value: filter.StartTime.UnixNano()},
+	}}
+	if filter.Region != "" {
+		q.Filters = append(q.Filters, driver.Filter{Field: "region", Op: driver.OpEq, Value: filter.Region})
+	}
+	if filter.Hostname != "" {
+		q.Filters = append(q.Filters, driver.Filter{Field: "hostname", Op: driver.OpEq, Value: filter.Hostname})
+	}
+	return s.documents.Query(ctx, q, func(docs []*recordingDocument) error {
+		batch := make([]RecordingInfo, 0, len(docs))
+		for _, d := range docs {
+			if d.BlockNo == nil && d.TimeRange != nil && d.Hostname != "" && d.Region != "" {
+				batch = append(batch, d.info())
+			}
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		return visit(batch)
+	})
 }
 
 func (s *RecordingStore) onCPUPublication(ctx context.Context, taskID string) (*recordingDocument, error) {
