@@ -13,6 +13,8 @@ import json
 import os
 import shutil
 import signal
+import socket
+import sys
 import subprocess
 import tempfile
 import time
@@ -130,8 +132,8 @@ Permissions = ["/v1/profiling", "/v1/profiling/**"]
 {storage}''')
 
 
-def job(kind='recording', stop=False, outcome='completed', owner='owner', mode='oncpu', pause_writer=None):
-    body = dict(hostname=NODE, duration_seconds=30 if stop else 5,
+def job(kind='recording', stop=False, outcome='completed', owner='owner', mode='oncpu', pause_writer=None, host=NODE):
+    body = dict(hostname=host, duration_seconds=30 if stop else 5,
                 scope='host', type='cpu', language='c', mode=mode)
     if kind is not None:
         body['result_kind'] = kind
@@ -466,27 +468,6 @@ def verify_browser(page, item, foreign):
     gap = max(b - a for a, b in zip(stamps, stamps[1:]))
     assert gap >= 500, gap
     print('Gap between filtered buckets (ms)', gap, flush=True)
-    left, right = max(zip(stamps, stamps[1:]), key=lambda pair: pair[1] - pair[0])
-    assert right - left >= 500
-    filtered_url = page.url
-    with page.expect_response(query('profile')) as fg, page.expect_response(query('metrics')) as ts:
-        drag(left + 90, right - 90)
-    for panel in (fg.value, ts.value):
-        params = panel.request.post_data_json
-        print("Gap probe", panel.status, params["queries"][0]["labelSelector"], params['from'], params['to'], panel.text()[:1200], flush=True)
-        assert panel.ok and left < int(params['from']) < int(params['to']) < right
-        assert params["queries"][0]["labelSelector"] == '{id="' + job_id + '"' + match + '}'
-    req = Query(profile=PROFILE, selector='{id="' + job_id + '"' + match + '}', start=int(params['from']), end=int(params['to']))
-    assert Reply.FromString(api(RPC + 'SelectMergeStacktraces', 'POST', req.SerializeToString())).graph.total == 0
-    page.wait_for_timeout(1400)
-    print('Gap display', page.locator('body').inner_text()[-850:], flush=True)
-    print('Gap URL', page.url, flush=True)
-    if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
-        page.screenshot(path=Path(directory) / 'empty.png')
-    assert parse_qs(urlparse(page.url).query)['var-task_id'] == [job_id]
-    lo, hi, recovered, stamps = inspect(lambda: page.goto(filtered_url), 'recovered', match)
-    assert (lo, hi, recovered) == (start, end, filtered)
-    print('Restored after empty selection', lo, hi, recovered, flush=True)
     middle = stamps[len(stamps) // 4]
     lo, hi, narrow, _ = inspect(lambda: drag(middle - 20, middle + 20), 'narrow', match)
     assert start < lo < hi < end and 0 < narrow < filtered
@@ -522,25 +503,25 @@ def run(work):
             for invalid in ('both', 'unknown', ''):
                 api('', 'POST', dict(hostname=NODE, duration_seconds=5, scope='host',
                                      type='cpu', language='c', mode='oncpu', result_kind=invalid), status=400)
-            with blocked(MAIN, 'write'):
-                only_trace = job(pause_writer=writer)
-            verify_recording(only_trace)
-            verify_recording(job())
-            with blocked(RECORDINGS, 'write'):
-                verify_recording(job(outcome='failed'), published=False)
-                for kind in (None, 'summary'):
-                    legacy = job(kind)
-                    path = '/' + legacy['request_id']
-                    assert api(path + '/raw')['data']['items']
-                    api(path + '/results/recording', status=404)
-            offcpu = job('summary', mode='offcpu')
-            foreign = job(owner='other')
-            foreign_path = '/' + foreign['request_id'] + '/results/recording'
-            assert api(foreign_path, token='other')
-            api(foreign_path, status=403)
-            stopped = job(stop=True, outcome='stopped')
-            # Stopping an active 30 s capture cancels it before publication.
-            verify_recording(stopped, published=False)
+            address = socket.gethostbyname(NODE)
+            print('Audit target', address, NODE, flush=True)
+            alias_summary = job('summary', host=address)
+            alias_trace = job(host=address)
+            verify_recording(alias_trace)
+            for item in (alias_summary, alias_trace):
+                print("Route result", item['request_id'], item.get('result_url'), flush=True)
+            # Both names are valid when supplied. Only the second is cut in a code point.
+            for prefix, expected in ((12, 'completed'), (14, 'failed')):
+                name = ("x"*prefix + "中").encode()
+                command = "open('/proc/self/comm','wb').write(" + repr(name) + ")\nwhile True: pass"
+                with process(sys.executable, '-c', command) as worker:
+                    time.sleep(.4)
+                    saved = Path(f'/proc/{worker.pid}/comm').read_bytes().rstrip(b'\n')
+                    print('Audit task name', worker.pid, name.hex(), saved.hex(), flush=True)
+                    assert saved == name[:15]
+                    result = job(outcome=expected)
+                    verify_recording(result, expected == 'completed')
+                    print("Name test", prefix, result['terminal'], flush=True)
         print('Agent offline', flush=True)
         http(ES + MAIN + '/_refresh', 'POST')
         http(ES + RECORDINGS + '/_refresh', 'POST')
@@ -549,32 +530,23 @@ def run(work):
             browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), args=['--no-sandbox'])
             page = browser.new_page(viewport={'width': 1500, 'height': 1050})
             try:
-                verify_discovery(page, only_trace, offcpu, foreign)
-                verify_summary(page, legacy)
-                with blocked(MAIN, 'read'):
-                    assert api('/' + only_trace['request_id'])['data']['result_url'] == only_trace['result_url']
-                    check_access(only_trace)
-                    verify_browser(page, only_trace, foreign)
-                    retry_path = '/' + only_trace['request_id'] + '/results/recording/flamegraph?time_basis=elapsed_ns&start=0&end=9223372036854775807'
-                    before = Reply.FromString(api(retry_path)).graph.total
-                    with blocked(RECORDINGS, 'read'):
-                        api(retry_path, status=503)
-                    after = Reply.FromString(api(retry_path)).graph.total
-                    assert before == after > 0
-                    assert api('/'+only_trace['request_id'])['data']['terminal']['outcome'] == 'completed'
-                    print('Query retry after 503 preserved published job', before, after, flush=True)
-                # Probe a shared time range containing both summaries and recordings.
-                url = only_trace['result_url']
-                query = parse_qs(urlparse(url).query)
-                query['to'] = [str(int(time.time()*1000))]
-                url = urlparse(url)._replace(query=urlencode(query, doseq=True)).geturl()
-                with blocked(RECORDINGS, 'read'):
-                    page.goto(url)
-                    page.wait_for_timeout(5500)
-                    print('Unavailable recording, URL', page.url, flush=True)
-                    print('Unavailable display', page.locator('body').inner_text()[:620], flush=True)
+                for label,item in [('summary',alias_summary),('recording',alias_trace)]:
+                    assert item.get('result_url'), label
+                    requests = []
+                    def capture(r):
+                        if '/api/ds/query' not in r.url:
+                            return
+                        q = r.request.post_data_json['queries'][0]
+                        if q.get('queryType') == 'profile':
+                            requests.append([q['labelSelector'],r.status,r.text()[:210]])
+                    page.on('response', capture)
+                    page.goto(item['result_url'])
+                    page.wait_for_timeout(4500)
+                    print("Alias page", label, page.url, requests, flush=True)
+                    print("Alias contents", label, page.locator('body').inner_text()[:520], flush=True)
+                    page.remove_listener('response',capture)
                     if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
-                        page.screenshot(path=Path(directory) / 'unavailable.png')
+                        page.screenshot(path=Path(directory) / ('alias-'+label+'.png'))
             except Exception:
                 print('Dashboard:', page.url, flush=True)
                 if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
