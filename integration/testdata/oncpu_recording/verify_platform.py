@@ -13,7 +13,9 @@ import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -130,8 +132,8 @@ Permissions = ["/v1/profiling", "/v1/profiling/**"]
 {storage}''')
 
 
-def job(kind='recording', stop=False, outcome='completed', owner='owner', mode='oncpu', pause_writer=None):
-    body = dict(hostname=NODE, duration_seconds=30 if stop else 5,
+def job(kind='recording', stop=False, outcome='completed', owner='owner', mode='oncpu', pause_writer=None, host=NODE):
+    body = dict(hostname=host, duration_seconds=30 if stop else 5,
                 scope='host', type='cpu', language='c', mode=mode)
     if kind is not None:
         body['result_kind'] = kind
@@ -204,6 +206,32 @@ def wire():
 Query, Reply = wire()
 
 
+def verify_truncated_comm():
+    # The kernel only retains the first byte of the final three-byte character.
+    name = ('x' * 14 + '中').encode()
+    command = f"open('/proc/self/comm', 'wb').write({name!r})\nwhile True: pass"
+    with process(sys.executable, '-c', command) as worker:
+        for _ in range(50):
+            saved = Path(f'/proc/{worker.pid}/comm').read_bytes().rstrip(b'\n')
+            if saved == name[:15]:
+                break
+            time.sleep(.05)
+        assert saved == name[:15], saved
+        item = job()
+    verify_recording(item)
+    bounds = parse_qs(urlparse(item['result_url']).query)
+    start, end = int(bounds['from'][0]), int(bounds['to'][0])
+    task = item['request_id']
+    label = f'[comm bytes: 0x{saved.hex()}]'
+    selector = f'id="{task}",pid="{worker.pid}"'
+    names = api('/recordings/labels?' + urlencode(dict(query='{' + selector + '}', label='comm', start=start, end=end)))
+    assert names == [label], names
+    request = Query(profile=PROFILE, selector='{' + selector + ',comm="' + label + '"}', start=start, end=end)
+    total = Reply.FromString(api(RPC + 'SelectMergeStacktraces', 'POST', request.SerializeToString())).graph.total
+    assert total > 0
+    print('Truncated comm selected', label, 'CPU ns', total, flush=True)
+
+
 def check_access(item):
     job_id = item['request_id']
     params = parse_qs(urlparse(item['result_url']).query)
@@ -274,6 +302,7 @@ def panel_query(uid, kind=None):
 
 def verify_summary(page, item):
     assert urlparse(item['result_url']).path == '/d/continuous-profiling'
+    assert parse_qs(urlparse(item['result_url']).query)['var-hostname'] == [NODE]
     seen = []
     page.on('request', lambda r: seen.append(r.post_data_json['queries'][0]['datasource']['uid']) if '/api/ds/query' in r.url else None)
     with page.expect_response(panel_query('huatuo-apiserver-pyroscope', 'profile')) as graph:
@@ -404,7 +433,7 @@ def verify_browser(page, item, foreign):
 
     plot_area = page.locator('[data-griditem-key="grid-item-2"] .u-over').first
 
-    def inspect(action, view, labels=''):
+    def inspect(action, view, labels='', empty=False):
         selector = '{id="' + job_id + '"' + labels + '}'
         with page.expect_response(query('profile')) as fg, page.expect_response(query('metrics')) as ts:
             action()
@@ -423,7 +452,11 @@ def verify_browser(page, item, foreign):
         else:
             path = f'/{job_id}/results/recording/flamegraph?time_basis=unix_ms&start={start}&end={end}'
             total = Reply.FromString(api(path)).graph.total
-        assert total == values[1][0] == sum(values[2]) == sum(points[1]) > 0
+        assert total == values[1][0] == sum(values[2]) == sum(points[1])
+        if empty:
+            assert total == 0 and points == [[], []], points
+        else:
+            assert total > 0
         plot_area.wait_for()
         page.get_by_text('OnCPU · Recording', exact=True).first.wait_for()
         page.wait_for_timeout(700)
@@ -437,6 +470,10 @@ def verify_browser(page, item, foreign):
     full_weight = Reply.FromString(api(full_path)).graph.total
     start, end, total, stamps = inspect(lambda: open_recording(item), 'full')
     assert total == full_weight, (start, end, total, full_weight)
+    with blocked(RECORDINGS, 'read'):
+        api(full_path, status=503)
+    assert Reply.FromString(api(full_path)).graph.total == full_weight
+    assert api('/' + job_id)['data']['terminal']['outcome'] == 'completed'
     print('Full capture via elapsed_ns and Grafana agree, CPU ns', full_weight, flush=True)
 
     def drag(left, right):
@@ -463,9 +500,14 @@ def verify_browser(page, item, foreign):
     match = ',comm="yes"'
     lo, hi, filtered, stamps = inspect(lambda: pick_comm('yes'), 'filtered', match)
     assert (lo, hi) == (start, end) and filtered <= selected
-    gap = max(b - a for a, b in zip(stamps, stamps[1:]))
-    assert gap >= 500, gap
-    print('Gap between filtered buckets (ms)', gap, flush=True)
+    left, right = max(zip(stamps, stamps[1:]), key=lambda pair: pair[1] - pair[0])
+    assert right - left >= 500, (left, right)
+    filtered_url = page.url
+    lo, hi, _, _ = inspect(lambda: drag(left + 90, right - 90), 'empty', match, empty=True)
+    assert left < lo < hi < right
+    assert parse_qs(urlparse(page.url).query)['var-task_id'] == [job_id]
+    lo, hi, recovered, stamps = inspect(lambda: page.goto(filtered_url), 'recovered', match)
+    assert (lo, hi, recovered) == (start, end, filtered)
     middle = stamps[len(stamps) // 4]
     lo, hi, narrow, _ = inspect(lambda: drag(middle - 20, middle + 20), 'narrow', match)
     assert start < lo < hi < end and 0 < narrow < filtered
@@ -504,11 +546,11 @@ def run(work):
             with blocked(MAIN, 'write'):
                 only_trace = job(pause_writer=writer)
             verify_recording(only_trace)
-            verify_recording(job())
+            verify_truncated_comm()
             with blocked(RECORDINGS, 'write'):
                 verify_recording(job(outcome='failed'), published=False)
                 for kind in (None, 'summary'):
-                    legacy = job(kind)
+                    legacy = job(kind, host=socket.gethostbyname(NODE))
                     path = '/' + legacy['request_id']
                     assert api(path + '/raw')['data']['items']
                     api(path + '/results/recording', status=404)
