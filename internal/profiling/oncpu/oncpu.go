@@ -20,6 +20,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 )
@@ -35,6 +36,21 @@ type Hit struct {
 	UserFrames       []types.ProfileFrame
 	KernelFrames     []types.ProfileFrame
 	Count            int64
+}
+
+// AddTo groups a hit by the window labels, excluding time and TID.
+// Consume the sample here so the temporary label slice stays on the stack.
+func (hit *Hit) AddTo(agg *aggregation.Aggregator, weightNS int64) error {
+	return agg.Add(&aggregation.Sample{
+		UserFrames:   hit.UserFrames,
+		KernelFrames: hit.KernelFrames,
+		Value:        weightNS,
+		Labels: []types.ProfileLabel{
+			types.ProfileStringLabel(types.ProfileLabelComm, hit.Comm),
+			types.ProfileCPULabel(hit.CPU),
+			types.ProfilePIDLabel(hit.PID),
+		},
+	})
 }
 
 // RecordedHit retains the weight supplied by the recording. Readers must

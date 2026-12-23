@@ -162,7 +162,7 @@ func aggregateOnCPUSelection(
 		if err != nil {
 			return err
 		}
-		return aggregation.AddOnCPUHit(agg, &hit.Hit, hit.WeightNS)
+		return hit.AddTo(agg, hit.WeightNS)
 	})
 	if err != nil {
 		return nil, err
