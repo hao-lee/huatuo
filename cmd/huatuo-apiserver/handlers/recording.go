@@ -17,8 +17,11 @@ package handlers
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"strconv"
 
 	serverapi "github.com/ccfos/huatuo/apis/v1/server"
+	"github.com/ccfos/huatuo/internal/httpserver"
 	"github.com/ccfos/huatuo/internal/httpserver/response"
 	profilequery "github.com/ccfos/huatuo/internal/profiling/query"
 	"github.com/ccfos/huatuo/pkg/profiling"
@@ -31,19 +34,55 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// A recording query must name one job. Never silently drop other filters.
-func recordingJobID(profileType, selector string) (string, error) {
+// A nil filter map admits only the exact job selector used by the trend.
+func recordingJobID(profileType, selector string, filters map[string]string) (string, error) {
 	matchers, err := parser.ParseMetricSelector(selector)
-	if profileType != profiling.ProfileTypeCpuSample || err != nil || len(matchers) != 1 ||
-		matchers[0].Name != "id" || matchers[0].Type != labels.MatchEqual {
-		return "", response.ErrInvalidRequest.WithMessage("require native CPU samples and one exact id matcher")
+	if profileType != profiling.ProfileTypeCpuSample || err != nil {
+		return "", response.ErrInvalidRequest.WithMessage("require a native CPU profile and an exact job selector")
 	}
-	value := matchers[0].Value
-	id, err := uuid.Parse(value)
-	if err != nil || id.String() != value {
-		return "", response.ErrInvalidRequest.WithMessage("require a canonical job UUID")
+	var id string
+	for _, m := range matchers {
+		if m.Type != labels.MatchEqual {
+			return "", response.ErrInvalidRequest.WithMessage("only exact recording labels are supported")
+		}
+		if m.Name == "id" {
+			parsed, err := uuid.Parse(m.Value)
+			if err != nil || parsed.String() != m.Value || id != "" {
+				return "", response.ErrInvalidRequest.WithMessage("require one canonical job UUID")
+			}
+			id = m.Value
+			continue
+		}
+		if _, ok := filters[m.Name]; ok || filters == nil {
+			return "", response.ErrInvalidRequest.WithMessage("unexpected recording label")
+		}
+		filters[m.Name] = m.Value
 	}
-	return value, nil
+	if id == "" {
+		return "", response.ErrInvalidRequest.WithMessage("missing recording job UUID")
+	}
+	return id, nil
+}
+
+func (h *APIHandler) recordingLabels(c *httpserver.Context) error {
+	q := c.Request().URL.Query()
+	start, e1 := strconv.ParseInt(q.Get("start"), 10, 64)
+	end, e2 := strconv.ParseInt(q.Get("end"), 10, 64)
+	if e1 != nil || e2 != nil {
+		return response.ErrInvalidRequest.WithMessage("require a range in Unix milliseconds")
+	}
+	filters := make(map[string]string)
+	id, err := recordingJobID(profiling.ProfileTypeCpuSample, q.Get("query"), filters)
+	if err != nil {
+		return err
+	}
+	ctx, user := jobRequestContext(c.Request().Context())
+	values, err := h.profiling.RecordingLabels(ctx, user, id, profilequery.OnCPUSelection{TimeBasis: "unix_ms", Start: start, End: end, Labels: filters}, q.Get("label"))
+	if err != nil {
+		return serverAPIError(err)
+	}
+	c.JSON(http.StatusOK, values)
+	return nil
 }
 
 // SelectRecordingStacktraces handles the built-in Grafana Pyroscope profile query.
@@ -55,13 +94,14 @@ func (h *APIHandler) SelectRecordingStacktraces(
 	if err := readProtobufRequest(request.Body, &req); err != nil {
 		return nil, err
 	}
-	id, err := recordingJobID(req.ProfileTypeID, req.LabelSelector)
+	filters := make(map[string]string)
+	id, err := recordingJobID(req.ProfileTypeID, req.LabelSelector, filters)
 	if err != nil {
 		return nil, err
 	}
 	ctx, principal := jobRequestContext(ctx)
 	graph, err := h.profiling.RecordingFlameGraph(ctx, principal, id, profilequery.OnCPUSelection{
-		TimeBasis: "unix_ms", Start: req.Start, End: req.End, MaxNodes: req.GetMaxNodes(),
+		TimeBasis: "unix_ms", Start: req.Start, End: req.End, MaxNodes: req.GetMaxNodes(), Labels: filters,
 	})
 	if err != nil {
 		return nil, serverAPIError(err)
@@ -84,7 +124,7 @@ func (h *APIHandler) SelectRecordingSeries(
 	if err := readProtobufRequest(request.Body, &req); err != nil {
 		return nil, err
 	}
-	id, err := recordingJobID(req.ProfileTypeID, req.LabelSelector)
+	id, err := recordingJobID(req.ProfileTypeID, req.LabelSelector, nil)
 	if err != nil {
 		return nil, err
 	}

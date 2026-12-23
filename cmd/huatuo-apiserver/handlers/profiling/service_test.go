@@ -481,7 +481,7 @@ func TestResultURLHidesStorageFailures(t *testing.T) {
 
 func TestRecordingURL(t *testing.T) {
 	task := &job.Job{
-		ID: "task", CreatedAt: time.Unix(100, 0), EndedAt: time.Unix(103, 0),
+		ID: "task", Scope: observation.ScopeTypeHost, CreatedAt: time.Unix(100, 0), EndedAt: time.Unix(103, 0),
 		Status: job.StatusTerminal, Terminal: &job.TerminalResult{},
 		Spec: job.Spec{Profiling: &profilingdomain.Spec{ResultKind: profilingdomain.ResultRecording}},
 	}
@@ -494,7 +494,7 @@ func TestRecordingURL(t *testing.T) {
 			source.checked = ""
 			got, err := s.ResultURL(t.Context(), task)
 			if err != nil || source.checked != task.ID || (got != nil) != published ||
-				(got != nil && *got != "https://grafana.example/team/d/continuous-profiling?from=14000&to=17001&var-recording_id=task") {
+				(got != nil && *got != "https://grafana.example/team/d/continuous-profiling?from=14000&orgId=1&to=17001&var-container_id=%24__all&var-hostname=node&var-region=test&var-scope=NOT+_exists_%3Acontainer_id&var-task_id=task&var-type=native.oncpu") {
 				t.Fatalf("outcome=%s published=%v, URL=%v, err=%v", outcome, published, got, err)
 			}
 		}
@@ -555,7 +555,7 @@ func TestRecordingURLCoversCapture(t *testing.T) {
 	s := &Service{dashboardBaseURL: "https://grafana.example/d", recordings: newRecordingReader(source)}
 	for _, shift := range []int64{0, -3, 3, -8} {
 		task := &job.Job{
-			ID: meta.TaskID, CreatedAt: time.Unix(100+shift, 0), EndedAt: time.Unix(107+shift, 0),
+			ID: meta.TaskID, Scope: observation.ScopeTypeHost, CreatedAt: time.Unix(100+shift, 0), EndedAt: time.Unix(107+shift, 0),
 			Status: job.StatusTerminal, Terminal: &job.TerminalResult{},
 			Spec: job.Spec{Profiling: &profilingdomain.Spec{ResultKind: profilingdomain.ResultRecording}},
 		}
@@ -600,18 +600,18 @@ type publicationSource struct {
 	err       error
 }
 
-func (s *publicationSource) OnCPUTimeRange(_ context.Context, id string) (*profilingdomain.RecordingTimeRange, error) {
+func (s *publicationSource) OnCPUInfo(_ context.Context, id string) (*profilingstore.RecordingInfo, error) {
 	s.checked = id
 	if !s.published {
 		return nil, profilingstore.ErrRecordingNotPublished
 	}
-	return s.bounds, s.err
+	return &profilingstore.RecordingInfo{TaskID: id, Region: "test", Hostname: "node", TimeRange: s.bounds}, s.err
 }
 
 // Hold reads and calculations independently so overlaps do not depend on timing.
 type recordingReadFunc func(context.Context, string) ([]byte, error)
 
-func (recordingReadFunc) OnCPUTimeRange(context.Context, string) (*profilingdomain.RecordingTimeRange, error) {
+func (recordingReadFunc) OnCPUInfo(context.Context, string) (*profilingstore.RecordingInfo, error) {
 	panic("selection should load the recording directly")
 }
 

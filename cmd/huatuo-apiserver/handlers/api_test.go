@@ -285,7 +285,7 @@ func TestRecordingIntent(t *testing.T) {
 func TestRecordingJobID(t *testing.T) {
 	const id = "d51728b1-8bb5-41cf-930c-198f76408408"
 	const exact = "{id=\"" + id + "\"}"
-	if got, err := recordingJobID(profiling.ProfileTypeCpuSample, exact); err != nil || got != id {
+	if got, err := recordingJobID(profiling.ProfileTypeCpuSample, exact, nil); err != nil || got != id {
 		t.Fatalf("job ID = %q, %v", got, err)
 	}
 	for _, sel := range []string{
@@ -293,11 +293,20 @@ func TestRecordingJobID(t *testing.T) {
 		strings.Replace(exact, "=", "=~", 1),
 		strings.Replace(exact, "}", ",cpu=\"1\"}", 1),
 	} {
-		if _, err := recordingJobID(profiling.ProfileTypeCpuSample, sel); err == nil {
+		if _, err := recordingJobID(profiling.ProfileTypeCpuSample, sel, nil); err == nil {
 			t.Errorf("accepted selector %q", sel)
 		}
 	}
-	if _, err := recordingJobID("offcpu", exact); err == nil {
+	filters := map[string]string{}
+	if got, err := recordingJobID(profiling.ProfileTypeCpuSample, strings.TrimSuffix(exact, "}")+`,comm="yes",cpu="0",pid="37"}`, filters); err != nil || got != id || filters["comm"] != "yes" || filters["cpu"] != "0" || filters["pid"] != "37" {
+		t.Fatalf("recording labels: %v, %v", filters, err)
+	}
+	for _, tail := range []string{`,cpu="0",cpu="1"}`, `,pid=~".*"}`, `,id="` + id + `"}`} {
+		if _, err := recordingJobID(profiling.ProfileTypeCpuSample, strings.TrimSuffix(exact, "}")+tail, map[string]string{}); err == nil {
+			t.Errorf("accepted %s", tail)
+		}
+	}
+	if _, err := recordingJobID("offcpu", exact, nil); err == nil {
 		t.Fatal("accepted unrelated profile type")
 	}
 }

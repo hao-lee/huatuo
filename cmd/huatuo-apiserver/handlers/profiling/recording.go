@@ -19,12 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/url"
-	"strconv"
 	"sync"
 	"time"
 
-	"github.com/ccfos/huatuo/internal/grafana"
 	"github.com/ccfos/huatuo/internal/httpserver/auth"
 	"github.com/ccfos/huatuo/internal/job"
 	"github.com/ccfos/huatuo/internal/log"
@@ -110,6 +107,20 @@ func (s *Service) RecordingFlameGraph(
 	return result, err
 }
 
+// RecordingLabels uses the same Job authorization and bounded read as a graph.
+func (s *Service) RecordingLabels(ctx context.Context, principal auth.Principal, id string, selection profilequery.OnCPUSelection, name string) ([]string, error) {
+	if err := selection.Validate(); err != nil {
+		return nil, err
+	}
+	var values []string
+	err := s.withRecordingSelection(ctx, principal, id, func(ctx context.Context, recording *oncpu.Recording) error {
+		var err error
+		values, err = profilequery.OnCPULabelValues(ctx, recording, selection, name)
+		return err
+	})
+	return values, err
+}
+
 // RecordingSeries selects the same hits as the flame graph for Grafana's time axis.
 func (s *Service) RecordingSeries(
 	ctx context.Context,
@@ -139,11 +150,10 @@ func (s *Service) recordingURL(ctx context.Context, j *job.Job) *string {
 	if s.recordings == nil {
 		return nil
 	}
-	base, err := grafana.ParseDashboardBaseURL(s.dashboardBaseURL)
-	if err != nil || base == nil {
+	if s.dashboardBaseURL == "" {
 		return nil
 	}
-	bounds, err := s.recordings.source.OnCPUTimeRange(ctx, j.ID)
+	info, err := s.recordings.source.OnCPUInfo(ctx, j.ID)
 	if errors.Is(err, profilingstore.ErrRecordingNotPublished) {
 		return nil
 	}
@@ -155,14 +165,19 @@ func (s *Service) recordingURL(ctx context.Context, j *job.Job) *string {
 	// A query uses a half-open millisecond range. Include an exact end hit
 	// without overflowing the nanosecond conversion in the query layer.
 	const ms = int64(time.Millisecond)
+	bounds := info.TimeRange
 	if bounds == nil || bounds.EndUnixNS/ms >= math.MaxInt64/ms {
 		return nil
 	}
-	view := grafana.DashboardURL(base, string(profilequery.ViewPanelContinuousProfiling), url.Values{
-		"var-recording_id": {j.ID},
-		"from":             {strconv.FormatInt(bounds.StartUnixNS/ms, 10)},
-		"to":               {strconv.FormatInt(bounds.EndUnixNS/ms+1, 10)},
+	view, err := profilequery.BuildViewURL(s.dashboardBaseURL, profilequery.ViewPanelContinuousProfiling, &profilequery.Selector{
+		DocumentFilter: profilingstore.Filter{
+			Region: info.Region, Hostname: info.Hostname, Scope: j.Scope, ContainerID: j.ContainerID, TracerID: j.ID,
+			ProfileType: profilequery.OnCPURecordingView, StartTime: time.UnixMilli(bounds.StartUnixNS / ms), EndTime: time.UnixMilli(bounds.EndUnixNS/ms + 1),
+		},
 	})
+	if err != nil || view == "" {
+		return nil
+	}
 	return &view
 }
 
@@ -203,7 +218,7 @@ func recordingError(ctx context.Context, currentJob *job.Job, err error) error {
 }
 
 type recordingSource interface {
-	OnCPUTimeRange(ctx context.Context, taskID string) (*profilingdomain.RecordingTimeRange, error)
+	OnCPUInfo(ctx context.Context, taskID string) (*profilingstore.RecordingInfo, error)
 	ReadOnCPULimited(ctx context.Context, taskID string, maxBytes int64) ([]byte, error)
 }
 

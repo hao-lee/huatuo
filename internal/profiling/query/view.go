@@ -39,6 +39,9 @@ import (
 type ViewPanel string
 
 const (
+	// OnCPURecordingView distinguishes the dashboard choice from the CPU
+	// window choice. Both request the same native Pyroscope profile type.
+	OnCPURecordingView                     = "native.oncpu"
 	ViewPanelPerf                ViewPanel = "autotracing-flame-redirect"
 	ViewPanelContinuousProfiling ViewPanel = "continuous-profiling"
 )
