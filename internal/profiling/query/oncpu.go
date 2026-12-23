@@ -239,6 +239,10 @@ func OnCPULabelValues(ctx context.Context, recording *oncpu.Recording, selection
 	if err != nil {
 		return nil, err
 	}
+	// The label picker expects a JSON array even if no hits matched.
+	if len(values) == 0 {
+		return []string{}, nil
+	}
 	return slices.Sorted(maps.Keys(values)), nil
 }
 

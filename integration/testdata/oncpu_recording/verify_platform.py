@@ -331,6 +331,10 @@ def verify_discovery(page, item, offcpu, foreign):
             assert offcpu['request_id'] in selected['labelSelector']
         assert result.json()['results']['A']['frames'][0]['data']['values'][1][0] > 0
         page.locator('[data-griditem-key="grid-item-2"] .u-over').first.wait_for()
+        if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
+            page.get_by_role('button', name='Filter comm', exact=True).wait_for()
+            page.wait_for_timeout(600)
+            page.screenshot(path=Path(directory) / (choice.replace(' · ', '-').lower() + '.png'))
         print('Switched', choice, selected['labelSelector'], flush=True)
     print('Single-panel selection and filter reset OK', flush=True)
 
@@ -347,6 +351,7 @@ def verify_discovery(page, item, offcpu, foreign):
         page.get_by_text('Scope', exact=True).first.locator('..').get_by_role('combobox').click()
         page.get_by_text('container', exact=True).last.click()
         page.get_by_text('No profiles in this scope and time range', exact=True).first.wait_for()
+        page.locator('[data-griditem-key="grid-item-1"]').first.wait_for(state='hidden')
         assert not reads, reads
     finally:
         page.remove_listener('request', track)
