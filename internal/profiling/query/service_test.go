@@ -3452,13 +3452,22 @@ func TestSelectOnCPUSeries(t *testing.T) {
 }
 
 func BenchmarkOnCPUSelectedBatch(b *testing.B) {
-	const count = 256
-	const step = 10_101_010
+	const (
+		count = 256
+		step  = 10_101_010
+	)
 	r := &oncpu.Recording{Metadata: oncpu.Metadata{StartNS: 1, EndNS: count*step + 1}, FrequencyHz: 99}
 	for i := 0; i < count; i++ {
 		r.Hits = append(r.Hits, oncpu.RecordedHit{
-			Hit: oncpu.Hit{KernelObservedNS: 1 + uint64(i)*step, PID: 42, TID: uint32(17 + i%2), Comm: "worker", Count: 1,
-				UserFrames: []types.ProfileFrame{{Name: "main"}, {Name: "loop"}}, KernelFrames: []types.ProfileFrame{{Name: "sys_write"}}},
+			Hit: oncpu.Hit{
+				KernelObservedNS: 1 + uint64(i)*step,
+				PID:              42,
+				TID:              uint32(17 + i%2),
+				Comm:             "worker",
+				Count:            1,
+				UserFrames:       []types.ProfileFrame{{Name: "main"}, {Name: "loop"}},
+				KernelFrames:     []types.ProfileFrame{{Name: "sys_write"}},
+			},
 			WeightNS: step,
 		})
 	}
