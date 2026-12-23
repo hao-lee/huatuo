@@ -86,13 +86,15 @@ def process(*args, cwd=None):
         child.wait(timeout=30)
 
 
-def configure(work):
+def configure(work, summary_only=False):
     storage = f'''Address = "{ES.rstrip("/")}"
 Username = "integration"
 Password = "integration"
 Index = "{MAIN}"
 FineGrainedRecordingIndex = "{RECORDINGS}"
 '''
+    if summary_only:
+        storage = storage.replace(f'FineGrainedRecordingIndex = "{RECORDINGS}"', '')
     (work / 'huatuo-bamai.conf').write_text(f'''EnabledModules = ["tracing_status"]
 [HTTPServer]
 ListenAddress = "{NODE}:19704"
@@ -232,7 +234,7 @@ def check_access(item):
 
 
 @contextmanager
-def grafana(work):
+def grafana(work, summary_only=False):
     prov = work / 'provisioning'
     boards = prov / 'dashboards'
     boards.mkdir(parents=True)
@@ -241,7 +243,8 @@ def grafana(work):
     work.chmod(0o755)
     shutil.copy(BOARDS / 'dashboards/dashboad.yaml', boards)
     shutil.copy(BOARDS / 'dashboards/continuous-profiling.json', boards)
-    shutil.copy(BOARDS / 'recording/datasource.yaml', sources)
+    if not summary_only:
+        shutil.copy(BOARDS / 'recording/datasource.yaml', sources)
     # The original summary panels use their own data sources and identity.
     summary = (BOARDS / 'datasources/pyroscope.yaml').read_text()
     (sources / 'pyroscope.yaml').write_text(summary.replace('REPLACE_WITH_RANDOM_HEX', 'summary', 2).replace('REPLACE_WITH_RANDOM_HEX', 'owner'))
@@ -498,7 +501,7 @@ def probe_snapshot_options():
         'tracer_id': task, 'profile_data': {'profile_type': snapshot},
         'started_timestamp': '2026-01-01T00:00:00.000Z',
         'uploaded_timestamp': '2026-01-01T00:00:10.000Z',
-    })
+    }, status=201)
     endpoint = 'http://127.0.0.1:12740/v1/grafana/profiling/options?'
     base = 1767225600000
     for start, end in [(-1, 11), (-1, 1), (9, 11)]:
@@ -553,7 +556,9 @@ def run(work):
             browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), args=['--no-sandbox'])
             page = browser.new_page(viewport={'width': 1500, 'height': 1050})
             try:
-                for label,item in [('summary',alias_summary),('recording',alias_trace)]:
+                corrected = dict(alias_summary)
+                corrected['result_url'] = alias_summary['result_url'].replace('var-hostname='+address, 'var-hostname='+NODE)
+                for label,item in [('summary',alias_summary),('corrected',corrected),('recording',alias_trace)]:
                     assert item.get('result_url'), label
                     requests = []
                     def capture(r):
@@ -561,7 +566,7 @@ def run(work):
                             return
                         q = r.request.post_data_json['queries'][0]
                         if q.get('queryType') == 'profile':
-                            requests.append([q['labelSelector'],r.status,r.text()[:210]])
+                            requests.append([q.get('labelSelector'),r.status,r.text()[:210]])
                     page.on('response', capture)
                     page.goto(item['result_url'])
                     page.wait_for_timeout(4500)
@@ -579,15 +584,52 @@ def run(work):
                 browser.close()
 
 
+def run_summary(work):
+    configure(work, True)
+    with process(BINS / 'huatuo-apiserver', '--config-dir', work):
+        wait_ready(API, 'owner')
+        print('apiserver ready', flush=True)
+        with process(BINS / 'huatuo-bamai', '--config-dir', work, '--disable-kubelet', '--region', 'test',
+                     '--tools-bin-dir', BINS, '--bpf-dir', BINS.parent / 'bpf', cwd=BINS.parent), process('yes') as writer:
+            wait_ready(f'http://{NODE}:19704/readyz', status=204)
+            legacy = job(None)
+            offcpu = job('summary', mode='offcpu')
+            for item in (legacy, offcpu):
+                assert api('/' + item['request_id'] + '/raw')['data']['items']
+        http(ES + MAIN + '/_refresh', 'POST')
+        with grafana(work, True), sync_playwright() as pw:
+            assert all('huatuo-oncpu-recordings' not in path.read_text() for path in (work / 'provisioning/datasources').glob('*.yaml'))
+            browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), args=['--no-sandbox'])
+            try:
+                for label, item in [('oncpu', legacy), ('offcpu', offcpu)]:
+                    page = browser.new_page(viewport={'width': 1500, 'height': 1050})
+                    item = api('/' + item['request_id'])['data']
+                    with page.expect_response(panel_query('huatuo-bamai-es')) as series:
+                        verify_summary(page, item)
+                    assert series.value.ok, series.value.text()[:500]
+                    assert item['request_id'] in series.value.request.post_data_json['queries'][0]['query'].replace(chr(92),'')
+                    frames = series.value.json()['results']['A']['frames']
+                    assert any(sum(v or 0 for v in f['data']['values'][1]) > 0 for f in frames)
+                    page.wait_for_timeout(1200)
+                    print('Summary only', label, page.locator('body').inner_text()[:600], flush=True)
+                    if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
+                        page.screenshot(path=Path(directory) / ('only-'+label+'.png'))
+                    page.close()
+            finally:
+                browser.close()
+
+
 if __name__ == '__main__':
-    mapping = json.loads(Path('docs/configuration/fine-grained-recordings.json').read_text())
-    http(ES + RECORDINGS, 'PUT', mapping)
+    http(ES + MAIN, 'PUT', {'settings': {'number_of_replicas': 0}})
     try:
-        http(ES + MAIN, 'PUT', {'settings': {'number_of_replicas': 0}})
+        with tempfile.TemporaryDirectory() as directory:
+            run_summary(Path(directory))
+        mapping = json.loads(Path('docs/configuration/fine-grained-recordings.json').read_text())
+        http(ES + RECORDINGS, 'PUT', mapping)
         try:
             with tempfile.TemporaryDirectory() as directory:
                 run(Path(directory))
         finally:
-            http(ES + MAIN, 'DELETE')
+            http(ES + RECORDINGS, 'DELETE')
     finally:
-        http(ES + RECORDINGS, 'DELETE')
+        http(ES + MAIN, 'DELETE')
