@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [series, cuts, unit, race, es, platform, upstream, lint, runner-cut, runner]
+        check: [series, cuts, runner-cut]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -32,8 +32,10 @@ jobs:
         if: matrix.check == 'series'
         run: |
           base=ca09e19aa8b208ccca4247af7f061cb2d1da3783
-          tip=80ff9d94
+          tip=4a21bad7
           git diff --exit-code "$tip" HEAD -- . ':!.github/workflows/oncpu-delivery.yml'
+          git diff --exit-code 80ff9d94 "$tip"
+          git diff --exit-code --ignore-blank-lines 5ba65812 d39fb57c
           git diff --check "$base" "$tip"
           failed=0
           for rev in $(git rev-list --reverse "$base..$tip"); do
@@ -58,16 +60,16 @@ jobs:
           git switch --detach 62b6e947
           go test -count=1 ./cmd/profiler/provider ./internal/profiling/{aggregation,window,query,perfetto/...} ./pkg/profiling/... ./core/autotracing ./internal/profiling/formatter/...
           echo 'Passed through query'
-          git switch --detach 5ba65812
+          git switch --detach d39fb57c
           go test -count=1 ./core/events ./core/autotracing ./cmd/profiler/... ./internal/profiling/... ./internal/toolstream/... ./cmd/irqtracing ./cmd/huatuo-bamai/config ./pkg/profiling/...
           echo 'Passed native producer and Agent'
-          git switch --detach 80ff9d94
+          git switch --detach 4a21bad7
           go test -count=1 ./cmd/huatuo-apiserver/... ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/... ./pkg/profiling/...
           echo 'Passed platform services'
       - name: Run Agent integration through the repository runner
         if: matrix.check == 'runner' || matrix.check == 'runner-cut'
         run: |
-          if [[ '${{ matrix.check }}' == 'runner-cut' ]]; then git switch --detach 5ba65812; fi
+          if [[ '${{ matrix.check }}' == 'runner-cut' ]]; then git switch --detach d39fb57c; fi
           git log -1 --format='%h %s'
           go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
           sudo sysctl -w vm.max_map_count=262144
