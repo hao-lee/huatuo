@@ -315,23 +315,28 @@ func (s *Service) ResultURL(
 	if !published {
 		return nil, nil
 	}
-	filter := &profilingstore.Filter{
-		ID:    resultJob.ID,
-		Limit: 1,
-	}
-	regions, err := s.profileStore.Values(ctx, filter, "region")
+	// A Job may route to an IP or alias. Match the labels actually indexed
+	// by the Agent, without downloading a potentially large profile.
+	filter := &profilingstore.Filter{ID: resultJob.ID, Limit: 1}
+	regions, err := s.profileStore.UploadedValues(ctx, filter, "region")
 	if err != nil {
 		return nil, normalizeResultStoreError(ctx, resultJob.ID, err)
 	}
-	profileTypes, err := s.profileStore.Values(ctx, filter, "profile_type")
+	hosts, err := s.profileStore.UploadedValues(ctx, filter, "hostname")
 	if err != nil {
 		return nil, normalizeResultStoreError(ctx, resultJob.ID, err)
 	}
-	if len(regions) == 0 || len(profileTypes) == 0 {
+	profileTypes, err := s.profileStore.UploadedValues(ctx, filter, "profile_type")
+	if err != nil {
+		return nil, normalizeResultStoreError(ctx, resultJob.ID, err)
+	}
+	if len(regions) == 0 || len(hosts) == 0 || len(profileTypes) == 0 {
 		return nil, nil
 	}
-
-	return buildDashboardURL(s.dashboardBaseURL, resultJob, regions[0], profileTypes[0]), nil
+	return buildDashboardURL(s.dashboardBaseURL, resultJob, &profilequery.Selector{DocumentFilter: profilingstore.Filter{
+		Region: regions[0], Hostname: hosts[0], ProfileType: profileTypes[0],
+		StartTime: resultJob.CreatedAt, EndTime: resultJob.EndedAt.Add(time.Second),
+	}}), nil
 }
 
 func (s *Service) isPublished(ctx context.Context, requestID string) (bool, error) {
@@ -356,7 +361,7 @@ func normalizeResultStoreError(ctx context.Context, requestID string, err error)
 	return ErrResultStoreUnavailable
 }
 
-func buildDashboardURL(baseURL string, resultJob *job.Job, region, profileType string) *string {
+func buildDashboardURL(baseURL string, resultJob *job.Job, selection *profilequery.Selector) *string {
 	if baseURL == "" || resultJob == nil || resultJob.Spec.Profiling == nil {
 		return nil
 	}
@@ -365,16 +370,9 @@ func buildDashboardURL(baseURL string, resultJob *job.Job, region, profileType s
 	default:
 		return nil
 	}
-	selection := &profilequery.Selector{DocumentFilter: profilingstore.Filter{
-		Region:      region,
-		Hostname:    resultJob.Hostname,
-		ID:          resultJob.ID,
-		Scope:       resultJob.Scope,
-		ContainerID: resultJob.ContainerID,
-		ProfileType: profileType,
-		StartTime:   resultJob.CreatedAt,
-		EndTime:     resultJob.EndedAt.Add(time.Second),
-	}}
+	selection.DocumentFilter.TracerID = resultJob.ID
+	selection.DocumentFilter.Scope = resultJob.Scope
+	selection.DocumentFilter.ContainerID = resultJob.ContainerID
 	viewURL, err := profilequery.BuildViewURL(baseURL, profilequery.ViewPanelContinuousProfiling, selection)
 	if err != nil || viewURL == "" {
 		return nil
