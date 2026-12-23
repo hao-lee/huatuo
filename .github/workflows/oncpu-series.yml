@@ -1,0 +1,150 @@
+name: OnCPU series checks
+on:
+  push:
+    branches: [profiler-oncpu-series-ci]
+permissions:
+  contents: read
+jobs:
+  recording:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [commits, context, compose, query, delivery, platform]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Select the exact review boundary
+        run: |
+          case "${{ matrix.check }}" in
+            context) rev=1854c5dd ;;
+            compose) rev=7948579c ;;
+            query) rev=b762abc4 ;;
+            delivery) rev=66ca00b9 ;;
+            *) rev=54d3e390 ;;
+          esac
+          test "$(git rev-parse 54d3e390^{tree})" = e54405afc5276bc32204468aad23e1749fe3658e
+          git diff --exit-code 4f633bb0 54d3e390
+          git diff --check ca09e19a..54d3e390
+          cmp <(git diff ca09e19a..7948579c) <(git diff 1854c5dd..ef0db3ca)
+          git switch --detach "$rev"
+          git log -1 --format='Boundary %H %s'
+      - name: Generate test prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+      - name: Compile every logical change
+        if: matrix.check == 'commits'
+        run: |
+          test "$(git rev-list --count ca09e19a..54d3e390)" = 17
+          for rev in $(git rev-list --reverse ca09e19a..54d3e390); do
+            git switch --detach "$rev"
+            git diff --check "$rev^" "$rev"
+            mapfile -t packages < <(git diff --name-only ca09e19a "$rev" -- '*.go' | xargs -n1 dirname | sort -u | sed 's#^#./#')
+            go test -run '^$' "${packages[@]}" ./cmd/huatuo-apiserver ./cmd/huatuo-bamai ./cmd/profiler ./internal/profiling/... ./core/autotracing > "$RUNNER_TEMP/build.log" 2>&1 || { cat "$RUNNER_TEMP/build.log"; exit 1; }
+            echo "Compile PASS $rev"
+          done
+      - name: Exercise Job context reuse independently
+        if: matrix.check == 'context'
+        run: |
+          go test -count=1 ./cmd/huatuo-apiserver/handlers/... ./internal/job
+          go test -race -count=3 -v -run '^TestJobRequestContextSurvivesGinReuse$' ./cmd/huatuo-apiserver/handlers
+      - name: Recreate the API server with only the Compose fix
+        if: matrix.check == 'compose'
+        run: |
+          test "$(git rev-parse --short=8 HEAD^)" = ca09e19a
+          docker compose --project-directory build/docker -f build/docker/docker-compose.yml -f build/docker/docker-compose.dev.yml config --format json | jq -e '
+            .services["huatuo-apiserver"].volumes |
+            any(.[]; .type == "volume" and .source == "apiserver-jobs" and .volume.nocopy == true) and
+            any(.[]; .type == "bind" and .read_only == true and (.source | endswith("/devconf/huatuo-apiserver.conf")))'
+          root="$RUNNER_TEMP/image"
+          mkdir -p "$root/home/huatuo-bamai/bin" "$root/home/huatuo-bamai/conf"
+          app="$root/home/huatuo-bamai/bin/huatuo-apiserver"
+          go build -o "$app" ./cmd/huatuo-apiserver
+          ldd "$app" | awk '/=> \//{print $3}' | xargs -r cp -L --parents -t "$root"
+          touch "$root/home/huatuo-bamai/conf/from-image"
+          printf 'FROM ubuntu:24.04\nCOPY . /\n' | docker build -t huatuo/huatuo-bamai:latest -f - "$root"
+          cat > huatuo-apiserver.conf <<'TOML'
+          [APIServer]
+          ListenAddress = "127.0.0.1:12740"
+          [Agent.Auth]
+          BearerToken = "demo-node"
+          [[Auth.Users]]
+          ID = "demo"
+          BearerToken = "demo"
+          Admin = true
+          TOML
+          compose_jobs() { docker compose --project-directory build/docker -p boundary -f build/docker/docker-compose.yml "$@"; }
+          trap 'compose_jobs logs --tail 15 huatuo-apiserver; compose_jobs down -v' EXIT
+          api=http://127.0.0.1:12740/v1/profiling
+          for phase in initial replaced; do
+            compose_jobs up -d --no-deps --force-recreate --pull never huatuo-apiserver
+            curl --retry 15 --retry-delay 1 --retry-all-errors -fsS http://127.0.0.1:12740/readyz
+            container=$(compose_jobs ps -q huatuo-apiserver)
+            volume=$(docker inspect "$container" | jq -er '.[0].Mounts[]|select(.Type=="volume" and .Destination=="/home/huatuo-bamai/conf")|.Name')
+            if [[ "$phase" == initial ]]; then
+              first=$container
+              original=$volume
+              id=$(curl --fail-with-body -sS -H 'Authorization: Bearer demo' -H 'Content-Type: application/json' -d '{"hostname":"127.0.0.1","duration_seconds":5,"scope":"host","type":"cpu","language":"c","mode":"oncpu"}' "$api" | jq -er '.data.request_id')
+            else
+              test "$first" != "$container"
+              test "$original" = "$volume"
+            fi
+            docker exec "$container" sh -ec 'test -s conf/jobs.db && test ! -e conf/from-image'
+            curl -fsS -H 'Authorization: Bearer demo' "$api/$id" | jq -e --arg id "$id" '.data.request_id == $id'
+            echo "Job PASS $phase $container $volume $id"
+          done
+      - name: Test capture semantics and selection without platform changes
+        if: matrix.check == 'query'
+        run: |
+          go test -count=1 ./cmd/profiler/provider ./internal/profiling/{aggregation,window,query,perfetto/...} ./pkg/profiling/... ./core/autotracing ./internal/profiling/formatter/...
+          if go list -deps ./internal/profiling/aggregation | grep -x github.com/ccfos/huatuo/internal/profiling/oncpu; then exit 1; fi
+      - name: Exercise the producer and Agent before API changes
+        if: matrix.check == 'delivery'
+        run: |
+          go test -count=1 ./core/events ./core/autotracing ./cmd/profiler/... ./internal/profiling/... ./internal/toolstream/... ./cmd/irqtracing ./cmd/huatuo-bamai/config ./pkg/profiling/...
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          sudo sysctl -w vm.max_map_count=262144
+          sudo env PATH="$PATH" GOCACHE="$(go env GOCACHE)" GOFLAGS=-buildvcs=false bash integration/run.sh test_profiler_oncpu_recording.sh 2>&1 | tee "$RUNNER_TEMP/runner.log"
+          grep -E 'PASS: .*test_profiler_oncpu_recording' "$RUNNER_TEMP/runner.log"
+      - name: Exercise the unified picker and platform
+        if: matrix.check == 'platform'
+        run: |
+          go test -count=1 ./cmd/huatuo-apiserver/... ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/... ./pkg/profiling/...
+          go test -v -count=1 -run '^TestDashboardOptions$' ./integration/testdata/oncpu_recording
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          go build -o _output/bin/profiler ./cmd/profiler
+          mkdir -p _output/bpf
+          cp bpf/*.o _output/bpf/
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5
+          google-chrome --version
+          docker pull grafana/grafana-oss:12.0.3
+      - name: Run Agent and selected Elasticsearch integration
+        if: matrix.check == 'platform'
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          sudo env HUATUO_BROWSER_EVIDENCE="$RUNNER_TEMP/evidence" "$RUNNER_TEMP/browser/bin/python" -u integration/testdata/oncpu_recording/verify_platform.py
+      - name: Save Grafana views
+        if: always() && matrix.check == 'platform'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oncpu-browser
+          path: ${{ runner.temp }}/evidence/*.png
+          if-no-files-found: ignore
+          retention-days: 1
