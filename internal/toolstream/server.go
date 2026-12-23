@@ -42,7 +42,14 @@ type Request[T any] struct {
 	Err error
 }
 
-type untypedHandler func(context.Context, *transport.Session, transport.ChunkMsg) error
+// ByteHandler processes frames in order on one connection. Data is borrowed
+// for the duration of the call. Copy any bytes needed after the call returns.
+type ByteHandler func(context.Context, *Request[[]byte]) error
+
+type service struct {
+	jsonHandler    func(context.Context, *transport.Session, transport.ChunkMsg) error
+	newByteHandler func() ByteHandler
+}
 
 // DefaultSockPath is the Unix socket path used by the default server.
 const DefaultSockPath = "/var/run/huatuo-toolstream.sock"
@@ -66,7 +73,7 @@ type Server struct {
 
 	// Handler registry:
 	handlersMu sync.RWMutex
-	handlers   map[string]untypedHandler
+	services   map[string]service
 
 	// Lifecycle of the underlying transport:
 	innerMu sync.Mutex
@@ -81,7 +88,7 @@ func NewServer(sockPath string) (*Server, error) {
 
 	return &Server{
 		sockPath: sockPath,
-		handlers: make(map[string]untypedHandler),
+		services: make(map[string]service),
 	}, nil
 }
 
@@ -104,16 +111,8 @@ func NewServerDefault() (*Server, error) {
 
 // Register binds a typed handler for events from serviceName; safe for concurrent use.
 func Register[T any](srv *Server, serviceName string, handler func(context.Context, *Request[T]) error) {
-	srv.handlersMu.Lock()
-	defer srv.handlersMu.Unlock()
-	srv.handlers[serviceName] = func(ctx context.Context, session *transport.Session, chunk transport.ChunkMsg) error {
-		request := &Request[T]{
-			ServiceName: session.ServiceName, ToolName: session.ToolName, Version: session.Version,
-			TaskID: session.TaskID, End: chunk.End, Commit: chunk.Commit, PriorErr: session.Err,
-		}
-		if chunk.Err != "" {
-			request.Err = errors.New(chunk.Err)
-		}
+	dispatch := func(ctx context.Context, session *transport.Session, chunk transport.ChunkMsg) error {
+		request := frameRequest[T](session, chunk)
 		if len(chunk.Data) != 0 {
 			if err := json.Unmarshal(chunk.Data, &request.Data); err != nil {
 				request.Data = nil
@@ -125,6 +124,28 @@ func Register[T any](srv *Server, serviceName string, handler func(context.Conte
 		frameErr := request.Err
 		return errors.Join(frameErr, handler(ctx, request))
 	}
+	srv.handlersMu.Lock()
+	defer srv.handlersMu.Unlock()
+	srv.services[serviceName] = service{jsonHandler: dispatch}
+}
+
+// RegisterBytes creates a fresh receiver for each connection, including a
+// retry of a previously disconnected task. EOF never implies a commit.
+func RegisterBytes(srv *Server, serviceName string, newHandler func() ByteHandler) {
+	srv.handlersMu.Lock()
+	defer srv.handlersMu.Unlock()
+	srv.services[serviceName] = service{newByteHandler: newHandler}
+}
+
+func frameRequest[T any](session *transport.Session, chunk transport.ChunkMsg) *Request[T] {
+	request := &Request[T]{
+		ServiceName: session.ServiceName, ToolName: session.ToolName, Version: session.Version,
+		TaskID: session.TaskID, End: chunk.End, Commit: chunk.Commit, PriorErr: session.Err,
+	}
+	if chunk.Err != "" {
+		request.Err = errors.New(chunk.Err)
+	}
+	return request
 }
 
 // RegisterDefault binds a typed handler on the default server.
@@ -154,7 +175,7 @@ func (s *Server) Start() error {
 		return err
 	}
 
-	inner, err := transport.Serve(l, s.dispatch)
+	inner, err := transport.Serve(l, s.bind)
 	if err != nil {
 		_ = l.Close()
 		return err
@@ -182,9 +203,28 @@ func (s *Server) Close() error {
 	return inner.Close()
 }
 
+func (s *Server) bind(session *transport.Session) func(transport.ChunkMsg) {
+	s.handlersMu.RLock()
+	newHandler := s.services[session.ServiceName].newByteHandler
+	s.handlersMu.RUnlock()
+	if newHandler == nil {
+		// JSON services keep their existing per-frame handler lookup.
+		return func(chunk transport.ChunkMsg) { s.dispatch(session, chunk) }
+	}
+	handle := newHandler()
+	return func(chunk transport.ChunkMsg) {
+		req := frameRequest[[]byte](session, chunk)
+		if len(chunk.Data) != 0 {
+			req.Data = &chunk.Data
+		}
+		frameErr := req.Err
+		recordFailure(session, errors.Join(frameErr, handle(session.Context, req)))
+	}
+}
+
 func (s *Server) dispatch(session *transport.Session, chunk transport.ChunkMsg) {
 	s.handlersMu.RLock()
-	handler := s.handlers[session.ServiceName]
+	handler := s.services[session.ServiceName].jsonHandler
 	s.handlersMu.RUnlock()
 	var err error
 	if handler == nil {
@@ -195,6 +235,10 @@ func (s *Server) dispatch(session *transport.Session, chunk transport.ChunkMsg) 
 	} else {
 		err = handler(session.Context, session, chunk)
 	}
+	recordFailure(session, err)
+}
+
+func recordFailure(session *transport.Session, err error) {
 	if err != nil {
 		session.Err = errors.Join(session.Err, err)
 		log.Warnf("%s: handler: %v", session.ServiceName, err)
