@@ -54,8 +54,7 @@ func (o profileOptions) list(c *httpserver.Context) error {
 	scope := observation.Scope(q.Get("scope"))
 	if e1 != nil || e2 != nil || from < 0 || from >= to || to > math.MaxInt64/int64(time.Millisecond) ||
 		!slices.Contains([]string{"region", "hostname", "container_id", "profile_type", "id"}, field) ||
-		(scope != "" && scope != observation.ScopeTypeHost && scope != observation.ScopeTypeContainer) ||
-		(field == "id" && q.Get("type") == "") {
+		(scope != "" && scope != observation.ScopeTypeHost && scope != observation.ScopeTypeContainer) {
 		c.JSON(http.StatusBadRequest, map[string]string{"message": "invalid profile field, scope, type or time range"})
 		return nil
 	}
@@ -66,7 +65,10 @@ func (o profileOptions) list(c *httpserver.Context) error {
 	if f.ContainerID == "*" {
 		f.ContainerID = ""
 	}
-	if field == "container_id" && scope == observation.ScopeTypeHost {
+	// Grafana refreshes dependent variables even when a parent is empty.
+	// Missing matches must not turn into an unfiltered cluster query.
+	if (field == "id" && f.ProfileType == "") || (field == "container_id" && scope == observation.ScopeTypeHost) ||
+		(q.Has("region") && f.Region == "") || (q.Has("hostname") && f.Hostname == "") {
 		c.JSON(http.StatusOK, []profileOption{})
 		return nil
 	}
@@ -107,6 +109,9 @@ func (o profileOptions) list(c *httpserver.Context) error {
 		}
 	}
 	slices.SortFunc(rows, func(a, b profileOption) int { return strings.Compare(a.Text, b.Text) })
+	if field == "id" && f.ProfileType == profilequery.OnCPURecordingView {
+		slices.Reverse(rows)
+	}
 	c.JSON(http.StatusOK, rows)
 	return nil
 }
