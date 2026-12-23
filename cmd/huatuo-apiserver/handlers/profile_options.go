@@ -60,7 +60,7 @@ func (o profileOptions) list(c *httpserver.Context) error {
 	}
 	f := &profilingstore.Filter{
 		StartTime: time.UnixMilli(from), EndTime: time.UnixMilli(to), Region: q.Get("region"), Hostname: q.Get("hostname"),
-		Scope: scope, ContainerID: q.Get("container_id"), ProfileType: q.Get("type"), Limit: 5000,
+		Scope: scope, ContainerID: q.Get("container_id"), ProfileType: q.Get("type"), Limit: profilingstore.MaxValuesSize,
 	}
 	if f.ContainerID == "*" {
 		f.ContainerID = ""

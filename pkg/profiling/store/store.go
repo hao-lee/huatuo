@@ -30,7 +30,8 @@ import (
 )
 
 const (
-	maxValuesSize = 1001
+	// MaxValuesSize preserves the original Grafana terms query size.
+	MaxValuesSize = 5000
 )
 
 // Config contains the Elasticsearch settings used by profiling storage.
@@ -337,7 +338,7 @@ func normalizeValuesSize(filter *Filter) int {
 	if filter == nil || filter.Limit <= 0 {
 		return 100
 	}
-	return min(filter.Limit, maxValuesSize)
+	return min(filter.Limit, MaxValuesSize)
 }
 
 func (s *Store) prepareDocument(document *Document) error {
