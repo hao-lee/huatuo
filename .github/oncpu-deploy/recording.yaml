@@ -1,0 +1,12 @@
+services:
+  grafana:
+    environment:
+      HUATUO_RECORDING_TOKEN: ${HUATUO_RECORDING_TOKEN:?required}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD:?required}
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+    volumes:
+      - ./grafana/recording/datasource.yaml:/etc/grafana/provisioning/datasources/recording.yaml:ro
+  huatuo-bamai:
+    pull_policy: never
+  huatuo-apiserver:
+    pull_policy: never

@@ -35,27 +35,62 @@ jobs:
           load: true
           push: false
           cache-from: type=gha,scope=oncpu-deploy-4a21bad7
-          cache-to: type=gha,scope=oncpu-deploy-4a21bad7,mode=max
       - name: Confirm candidate binaries
         run: |
           image=huatuo/huatuo-bamai:latest
           test "$(docker image inspect "$image" -f '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REVISION"
           docker run --rm "$image" sh -ec 'sha256sum bin/huatuo-bamai bin/huatuo-apiserver bin/profiler; ./bin/profiler --help | grep -i result-kind'
-  provisioning:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          ref: ${{ env.REVISION }}
-      - name: Verify base Compose services before enabling recording
-        working-directory: build/docker
+      - name: Fill in the release configuration and add the recording datasource
+        working-directory: ${{ runner.temp }}/product
         run: |
-          sudo sysctl -w vm.max_map_count=262144
-          trap 'docker compose ps -a; docker compose logs --tail=30 grafana; docker compose down -v' EXIT
-          docker compose up -d --wait --wait-timeout 180 elasticsearch prometheus grafana
+          set -a
+          source build/docker/.env
+          set +a
+          echo "ELASTIC_PASSWORD=$ELASTIC_PASSWORD" >> "$GITHUB_ENV"
+          python3 "$GITHUB_WORKSPACE/.github/oncpu-deploy/setup.py"
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5
+          google-chrome --version
+      - name: Provision clean storage before starting the Agent
+        working-directory: ${{ runner.temp }}/product
+        run: |
+          dc() { docker compose --project-directory build/docker -f build/docker/docker-compose.yml -f "$GITHUB_WORKSPACE/.github/oncpu-deploy/recording.yaml" "$@"; }
+          dc config --services
+          dc up -d --wait --wait-timeout 180 elasticsearch prometheus grafana
           curl -fsS http://127.0.0.1:9090/-/ready
           curl -fsS http://127.0.0.1:3000/api/health
-          docker compose exec -T grafana sh -ec 'ls /var/lib/grafana/plugins; ls /etc/grafana/provisioning/datasources'
-          docker compose exec -T elasticsearch sh -ec 'curl -fsS -u "elastic:$ELASTIC_PASSWORD" http://localhost:9200/huatuo_fine_grained_recordings/_count -o /dev/null -w "%{http_code}" || true'
+          es() { curl -fsS -u "elastic:$ELASTIC_PASSWORD" "$@"; }
+          url=http://127.0.0.1:9200
+          es "$url/_cat/indices?format=json" | jq -e 'all(.[]; (.index | startswith("huatuo")) | not)'
+          es -X PUT "$url/huatuo_fine_grained_recordings" -H 'Content-Type: application/json' --data-binary @docs/configuration/fine-grained-recordings.json | jq -e '.acknowledged'
+          dc up -d --wait --wait-timeout 180
+          dc ps
+          curl --retry 60 --retry-delay 2 --retry-all-errors -fsS http://127.0.0.1:12740/readyz
+          curl --retry 60 --retry-delay 2 --retry-all-errors -fsS http://127.0.0.1:19704/readyz
+      - name: Check discovery and selections on the official dashboard
+        working-directory: ${{ runner.temp }}/product
+        run: |
+          export HUATUO_BROWSER_EVIDENCE="$RUNNER_TEMP/evidence"
+          mkdir -p "$HUATUO_BROWSER_EVIDENCE"
+          # Match the region in the shipping Compose command.
+          sed "s/'test'/'pre-test'/g" integration/testdata/oncpu_recording/verify_platform.py > "$RUNNER_TEMP/verify_platform.py"
+          PYTHONPATH="$RUNNER_TEMP" "$RUNNER_TEMP/browser/bin/python" -u "$GITHUB_WORKSPACE/.github/oncpu-deploy/test.py"
+      - name: Inspect local services and release the fresh test project
+        if: always() && env.HUATUO_RECORDING_TOKEN != ''
+        working-directory: ${{ runner.temp }}/product
+        run: |
+          dc() { docker compose --project-directory build/docker -f build/docker/docker-compose.yml -f "$GITHUB_WORKSPACE/.github/oncpu-deploy/recording.yaml" "$@"; }
+          dc ps -a
+          if [[ '${{ job.status }}' != 'success' ]]; then
+            dc logs --tail=100 huatuo-bamai huatuo-apiserver
+            dc logs --tail=30 grafana elasticsearch
+          fi
+          dc down -v
+      - name: Save actual Grafana views
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: deployment-browser
+          path: ${{ runner.temp }}/evidence/*.png
+          if-no-files-found: ignore
+          retention-days: 1
