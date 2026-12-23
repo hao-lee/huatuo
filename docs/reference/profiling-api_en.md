@@ -354,33 +354,43 @@ graph. Capture-wide losses cannot be assigned to individual intervals.
 
 ### Select a time range in Grafana
 
-1. Use an isolated Grafana deployment where everyone allowed to query the
-   data source can share one job owner. Grant that non-admin owner
-   `POST /v1/profiling/recordings/**` and set the Grafana environment variable
-   `HUATUO_RECORDING_TOKEN` to their token. Every viewer uses that identity.
-   Avoid shared admin tokens. Dashboard variables cannot authenticate users.
-   Multi-user deployments need trusted per-user identity forwarding.
-2. Use `build/docker/grafana/dashboards/continuous-profiling.json` with the
-   existing summary data sources. To enable recordings, also provision
-   `build/docker/grafana/recording/datasource.yaml` in the data source directory.
-   Adjust the apiserver address and set its `Grafana.DashboardBaseURL`.
-3. Open `result_url` from the terminal Job detail and expand **OnCPU recording**.
-   The link sets **Recording ID**. Both sections share the dashboard time
-   range. **Task ID** and sample label filters apply only to the summary.
-   The apiserver checks the
-   recording publication marker without loading blocks or querying the main
-   index. The initial range covers the entire recording on the capture
-   host's clock, including intervals without hits at either end. An absent
-   or inaccessible marker or an uncertain wall clock leaves the status
-   available without a link. A valid published recording remains available
-   for download and `elapsed_ns` queries. The list omits links. Drag across
-   the upper chart to recalculate the flame graph.
-
-The built-in Pyroscope data source posts `application/proto` to
-`SelectSeries` and `SelectMergeStacktraces` under
-`/v1/profiling/recordings/querier.v1.QuerierService/`. Both require job access,
-native CPU samples and one exact `{id="<job UUID>"}` matcher. General Pyroscope
-exploration and discovery are outside these two operations.
+1. Provision the Continuous Profiling dashboard and the data sources in
+   `build/docker/grafana/datasources/`. Use Grafana 12 with Infinity 3.4.1
+   and Business Charts 7.2.2. The Infinity source `huatuo-profile-options`
+   requires `GET /v1/grafana/profiling/options`. This permission allows
+   discovery of cluster-wide summary metadata, including automatic profiles.
+   Keep the existing summary and autotracing credentials separate.
+2. To enable recordings, provision `build/docker/grafana/recording/datasource.yaml`.
+   Use the **same non-admin owner** for `huatuo-profile-options` and
+   `huatuo-oncpu-recordings`. In the former, replace the bearer token in
+   `pyroscope.yaml`. The latter reads `HUATUO_RECORDING_TOKEN`. Also grant
+   `GET /v1/profiling/recordings/labels` and `POST /v1/profiling/recordings/**`.
+   Only use shared credentials where all viewers can act as this owner.
+   Configure the apiserver addresses and `Grafana.DashboardBaseURL`.
+3. Before starting the Agent, apply the [recording mapping](../configuration/fine-grained-recordings.json).
+   Existing strict mappings require two additional keyword properties,
+   `region` and `hostname`. The Agent writes them on publication only. The
+   apiserver obtains scope, container and ownership from the persisted Job.
+   Discovery needs a searchable publication with node identity and reliable
+   clock bounds. Allow for ES refresh after publishing. Unprojectable
+   recordings still support downloads and elapsed time queries.
+4. Select time range, **Region**, **Node**, **Scope**, **Container ID**,
+   **Profile type** and **Task ID**, or open a Job's `result_url`.
+   **OnCPU · Recording** selects one capture by overlap. The trend sums
+   sampled CPU time per bucket. **OnCPU · Summary** and **OffCPU · Summary**
+   use summary windows and dropped sample counts. Other profile types retain
+   their existing IDs. The dashboard value `native.oncpu` routes queries to
+   the recording source using the regular CPU profile type. The options
+   endpoint takes `field` (region, hostname, container_id, profile_type or id),
+   `from` and `to` in Unix milliseconds and upstream filters `region`,
+   `hostname`, `scope`, `container_id` and `type`. It returns text/value pairs.
+5. Drag over the trend to recalculate the graph. **Labels** affect the graph
+   only. The recording Pyroscope RPCs `SelectSeries` and `SelectMergeStacktraces`
+   under `/v1/profiling/recordings/querier.v1.QuerierService/` require one
+   exact job UUID. The graph accepts additional exact `comm`, `pid` and `cpu`
+   matchers. Label discovery uses the same selector in `query`, a millisecond
+   range (`start`, `end`) and an optional `label` for values. Job access is
+   checked for every read.
 
 Both panels use half-open Unix millisecond ranges. Each point sums sampled CPU
 nanoseconds in an occupied bucket at its left edge. The requested step in

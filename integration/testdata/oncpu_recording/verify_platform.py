@@ -19,7 +19,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
@@ -120,7 +120,7 @@ Admin = true
 [[Auth.Users]]
 ID = "owner"
 BearerToken = "owner"
-Permissions = ["/v1/profiling", "/v1/profiling/**"]
+Permissions = ["/v1/profiling", "/v1/profiling/**", "GET /v1/grafana/profiling/options"]
 [[Auth.Users]]
 ID = "other"
 BearerToken = "other"
@@ -129,9 +129,9 @@ Permissions = ["/v1/profiling", "/v1/profiling/**"]
 {storage}''')
 
 
-def job(kind='recording', stop=False, outcome='completed', owner='owner'):
+def job(kind='recording', stop=False, outcome='completed', owner='owner', mode='oncpu'):
     body = dict(hostname=NODE, duration_seconds=30 if stop else 5,
-                scope='host', type='cpu', language='c', mode='oncpu')
+                scope='host', type='cpu', language='c', mode=mode)
     if kind is not None:
         body['result_kind'] = kind
     created = api('', 'POST', body, token=owner, status=201)['data']
@@ -198,7 +198,9 @@ def check_access(item):
     job_id = item['request_id']
     params = parse_qs(urlparse(item['result_url']).query)
     assert urlparse(item['result_url']).path == '/d/continuous-profiling'
-    assert params['var-recording_id'] == [job_id] and 'var-task_id' not in params
+    assert params['var-task_id'] == [job_id] and params['var-type'] == ['native.oncpu']
+    assert params['var-hostname'] == [NODE] and params['var-region'] == ['test']
+    assert 'var-recording_id' not in params
     api('/' + job_id + '/results/recording', token='other', status=403)
     for rpc in ('SelectMergeStacktraces', 'SelectSeries'):
         req = Query(profile=PROFILE, selector='{id="' + job_id + '"}',
@@ -227,7 +229,7 @@ def grafana(work):
     shutil.copy(BOARDS / 'recording/datasource.yaml', sources)
     # The original summary panels use their own data sources and identity.
     summary = (BOARDS / 'datasources/pyroscope.yaml').read_text()
-    (sources / 'pyroscope.yaml').write_text(summary.replace('REPLACE_WITH_RANDOM_HEX', 'summary'))
+    (sources / 'pyroscope.yaml').write_text(summary.replace('REPLACE_WITH_RANDOM_HEX', 'summary', 2).replace('REPLACE_WITH_RANDOM_HEX', 'owner'))
     es = (BOARDS / 'datasources/elasticsearch.yaml').read_text()
     (sources / 'elasticsearch.yaml').write_text(
         es.replace('http://localhost:9200', ES.rstrip('/')).replace('huatuo_bamai*', MAIN))
@@ -260,15 +262,75 @@ def panel_query(uid, kind):
 def verify_summary(page, item):
     assert urlparse(item['result_url']).path == '/d/continuous-profiling'
     seen = []
-    page.on('request', lambda r: seen.append(r.post_data) if '/api/ds/query' in r.url else None)
+    page.on('request', lambda r: seen.append(r.post_data_json['queries'][0]['datasource']['uid']) if '/api/ds/query' in r.url else None)
     with page.expect_response(panel_query('huatuo-apiserver-pyroscope', 'profile')) as graph:
         page.goto(item['result_url'])
     result = graph.value
     assert item['request_id'] in result.request.post_data_json['queries'][0]['labelSelector']
     assert result.ok, result.text()[:900]
     assert result.json()['results']['A']['frames'][0]['data']['values'][1][0] > 0
-    assert not any('huatuo-oncpu-recordings' in body for body in seen)
+    assert 'huatuo-oncpu-recordings' not in seen, seen
     print('Summary loaded on Continuous Profiling without recording queries', flush=True)
+
+
+def verify_discovery(page, item, offcpu, foreign):
+    ids = [item['request_id'], foreign['request_id']]
+    bounds = parse_qs(urlparse(item['result_url']).query)
+    whole = {'from': bounds['from'][0], 'to': int(time.time()*1000)}
+    endpoint = 'http://127.0.0.1:12740/v1/grafana/profiling/options?'
+    def options(field, **other):
+        return [v['value'] for v in http(endpoint + urlencode(dict(whole, field=field, **other)), token='owner')]
+
+    http(endpoint + urlencode(dict(whole, field='region')), token='other', status=403)
+    assert options('hostname', region='nonexistent') == []
+    assert options('profile_type', region='test', hostname=NODE, scope='container') == []
+    assert options('id', type='native.oncpu', scope='host', hostname='missing') == []
+    available = options('id', type='native.oncpu', region='test', hostname=NODE, scope='host')
+    assert ids[0] in available and ids[1] not in available, available
+    off = 'process_offcpu:offcpu:nanoseconds:offcpu:nanoseconds'
+    assert set(options('profile_type', region='test', hostname=NODE, scope='host')) == {PROFILE, off, 'native.oncpu'}
+    assert options('id', type=off, region='test', hostname=NODE, scope='host') == [offcpu['request_id']]
+
+    # Only the recording overlaps. Start without any variable or task in the URL.
+    bare = GRAFANA + '/d/continuous-profiling?'
+    recording = panel_query('huatuo-oncpu-recordings', 'profile')
+    summary = panel_query('huatuo-apiserver-pyroscope', 'profile')
+    with page.expect_response(recording) as fg:
+        page.goto(bare + urlencode({'from': whole['from'], 'to': bounds['to'][0]}))
+    assert ids[0] in fg.value.request.post_data_json['queries'][0]['labelSelector']
+    assert fg.value.ok, fg.value.text()[:800]
+    page.get_by_text('OnCPU · Recording', exact=True).first.wait_for()
+    assert page.get_by_text('Recording ID', exact=True).count() == 0
+    assert page.get_by_text(NODE, exact=True).count() > 0
+    print('Recording discovered without a summary or supplied variables', flush=True)
+
+    # Keep the host and expand the date range to include both kinds of summary.
+    with page.expect_response(recording) as fg:
+        page.goto(bare + urlencode(dict(whole, **{'var-type': 'native.oncpu'})))
+    assert fg.value.ok, fg.value.text()[:800]
+    unfiltered = fg.value.json()['results']['A']['frames'][0]['data']['values'][1][0]
+    page.get_by_role('button', name='Filter comm', exact=True).click()
+    with page.expect_response(recording) as picked:
+        page.get_by_role('option', name='yes', exact=True).click()
+    assert ',comm="yes"' in picked.value.request.post_data_json['queries'][0]['labelSelector']
+    filtered = picked.value.json()['results']['A']['frames'][0]['data']['values'][1][0]
+    assert 0 < filtered <= unfiltered
+    print('Selected comm=yes', filtered, 'of', unfiltered, flush=True)
+    for choice, matcher in [('OffCPU · Summary', summary), ('OnCPU · Summary', summary), ('OnCPU · Recording', recording)]:
+        page.get_by_text('Profile type', exact=True).first.locator('..').get_by_role('combobox').click()
+        with page.expect_response(matcher) as graph:
+            page.get_by_text(choice, exact=True).last.click()
+        result = graph.value
+        assert result.ok, result.text()[:800]
+        selected = result.request.post_data_json['queries'][0]
+        assert ',comm=' not in selected['labelSelector'], selected
+        assert selected['profileTypeId'] == (off if choice.startswith('Off') else PROFILE)
+        if choice.startswith('Off'):
+            assert offcpu['request_id'] in selected['labelSelector']
+        assert result.json()['results']['A']['frames'][0]['data']['values'][1][0] > 0
+        page.locator('[data-griditem-key="grid-item-2"] .u-over').first.wait_for()
+        print('Switched', choice, selected['labelSelector'], flush=True)
+    print('Single-panel selection and filter reset OK', flush=True)
 
 
 def verify_browser(page, item, foreign):
@@ -280,9 +342,8 @@ def verify_browser(page, item, foreign):
 
     def open_recording(recording):
         page.goto(recording['result_url'])
-        page.get_by_text('OnCPU recording', exact=True).first.click()
 
-    plot_area = page.locator('[data-griditem-key="grid-item-7"] .u-over').first
+    plot_area = page.locator('[data-griditem-key="grid-item-2"] .u-over').first
 
     def inspect(action, view):
         with page.expect_response(query('profile')) as fg, page.expect_response(query('metrics')) as ts:
@@ -300,7 +361,7 @@ def verify_browser(page, item, foreign):
         total = Reply.FromString(api(path)).graph.total
         assert total == values[1][0] == sum(values[2]) == sum(points[1]) > 0
         plot_area.wait_for()
-        page.get_by_text('OnCPU recording / ' + job_id, exact=True).first.wait_for()
+        page.get_by_text('OnCPU · Recording', exact=True).first.wait_for()
         page.wait_for_timeout(700)
         print('Grafana', start, end, 'buckets', len(points[0]), 'CPU ns', total, flush=True)
         if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
@@ -335,18 +396,21 @@ def verify_browser(page, item, foreign):
             left, right = middle - 20, middle + 20
         lo, hi, selected, stamps = inspect(lambda: drag(left, right), view)
         assert start < lo < hi < end and 0 < selected < total
-        assert parse_qs(urlparse(page.url).query)['var-recording_id'] == [job_id]
+        assert parse_qs(urlparse(page.url).query)['var-task_id'] == [job_id]
         start, end, total = lo, hi, selected
     assert 25 <= end - start <= 55, (start, end)
 
-    # A valid link for another owner must not grant this data source access.
-    with page.expect_response(query('profile')) as fg, page.expect_response(query('metrics')) as ts:
-        open_recording(foreign)
-    for result in (fg.value, ts.value):
-        assert foreign['request_id'] in result.request.post_data_json['queries'][0]['labelSelector']
-        reply = result.json()['results']['A']
-        assert reply.get('error') and not reply.get('frames'), reply
-    print('Grafana rejected both panels for another owner', flush=True)
+    # A link from another owner cannot be used for either graph or label lookups.
+    bounds = parse_qs(urlparse(foreign['result_url']).query)
+    selector = '{id="' + foreign['request_id'] + '"}'
+    api('/recordings/labels?' + urlencode(dict(query=selector, start=bounds['from'][0],
+                                               end=bounds['to'][0])), status=403)
+    for rpc in ('SelectMergeStacktraces', 'SelectSeries'):
+        req = Query(profile=PROFILE, selector=selector, start=int(bounds['from'][0]), end=int(bounds['to'][0]))
+        if rpc == 'SelectSeries':
+            req.step = .01
+        api(RPC + rpc, 'POST', req.SerializeToString(), status=403)
+    print('Foreign recording excluded from options and denied on direct reads', flush=True)
 
 
 def run(work):
@@ -373,6 +437,7 @@ def run(work):
                     path = '/' + legacy['request_id']
                     assert api(path + '/raw')['data']['items']
                     api(path + '/results/recording', status=404)
+            offcpu = job('summary', mode='offcpu')
             foreign = job(owner='other')
             foreign_path = '/' + foreign['request_id'] + '/results/recording'
             assert api(foreign_path, token='other')
@@ -382,11 +447,13 @@ def run(work):
             verify_recording(stopped, published=False)
         print('Agent offline', flush=True)
         http(ES + MAIN + '/_refresh', 'POST')
+        http(ES + RECORDINGS + '/_refresh', 'POST')
         legacy = api('/' + legacy['request_id'])['data']
         with grafana(work), sync_playwright() as pw:
             browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), args=['--no-sandbox'])
             page = browser.new_page(viewport={'width': 1500, 'height': 1050})
             try:
+                verify_discovery(page, only_trace, offcpu, foreign)
                 verify_summary(page, legacy)
                 with blocked(MAIN, 'read'):
                     assert api('/' + only_trace['request_id'])['data']['result_url'] == only_trace['result_url']
