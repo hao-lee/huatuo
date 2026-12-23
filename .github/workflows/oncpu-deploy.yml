@@ -1,0 +1,61 @@
+name: OnCPU clean Compose deployment
+on:
+  push:
+    branches: [profiler-oncpu-deploy-ci]
+permissions:
+  contents: read
+env:
+  REVISION: 4a21bad7ce1835e40bea041ca79ced9527a322d5
+jobs:
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Export the exact product revision
+        run: |
+          git log -1 --format='%H %s' "$REVISION"
+          git diff --exit-code "$REVISION" HEAD -- . ':!.github/workflows/oncpu-deploy.yml' ':!.github/oncpu-deploy'
+          mkdir -p "$RUNNER_TEMP/product"
+          git archive "$REVISION" | tar -xf - -C "$RUNNER_TEMP/product"
+          docker compose version
+          sudo sysctl -w vm.max_map_count=262144
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the official release image from the candidate
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ runner.temp }}/product
+          file: ${{ runner.temp }}/product/Dockerfile
+          build-args: BUILD_MODE=nostatic
+          labels: org.opencontainers.image.revision=${{ env.REVISION }}
+          tags: huatuo/huatuo-bamai:latest
+          load: true
+          push: false
+          cache-from: type=gha,scope=oncpu-deploy-4a21bad7
+          cache-to: type=gha,scope=oncpu-deploy-4a21bad7,mode=max
+      - name: Confirm candidate binaries
+        run: |
+          image=huatuo/huatuo-bamai:latest
+          test "$(docker image inspect "$image" -f '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REVISION"
+          docker run --rm "$image" sh -ec 'sha256sum bin/huatuo-bamai bin/huatuo-apiserver bin/profiler; ./bin/profiler --help | grep -i result-kind'
+  provisioning:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ env.REVISION }}
+      - name: Verify base Compose services before enabling recording
+        working-directory: build/docker
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          trap 'docker compose ps -a; docker compose logs --tail=30 grafana; docker compose down -v' EXIT
+          docker compose up -d --wait --wait-timeout 180 elasticsearch prometheus grafana
+          curl -fsS http://127.0.0.1:9090/-/ready
+          curl -fsS http://127.0.0.1:3000/api/health
+          docker compose exec -T grafana sh -ec 'ls /var/lib/grafana/plugins; ls /etc/grafana/provisioning/datasources'
+          docker compose exec -T elasticsearch sh -ec 'curl -fsS -u "elastic:$ELASTIC_PASSWORD" http://localhost:9200/huatuo_fine_grained_recordings/_count -o /dev/null -w "%{http_code}" || true'
