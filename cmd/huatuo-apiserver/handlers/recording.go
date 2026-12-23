@@ -34,34 +34,34 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// A nil filter map admits only the exact job selector used by the trend.
-func recordingJobID(profileType, selector string, filters map[string]string) (string, error) {
+func parseRecordingSelector(profileType, selector string) (string, map[string]string, error) {
 	matchers, err := parser.ParseMetricSelector(selector)
 	if profileType != profiling.ProfileTypeCpuSample || err != nil {
-		return "", response.ErrInvalidRequest.WithMessage("require a native CPU profile and an exact job selector")
+		return "", nil, response.ErrInvalidRequest.WithMessage("require a native CPU profile and an exact job selector")
 	}
 	var id string
+	filters := make(map[string]string)
 	for _, m := range matchers {
 		if m.Type != labels.MatchEqual {
-			return "", response.ErrInvalidRequest.WithMessage("only exact recording labels are supported")
+			return "", nil, response.ErrInvalidRequest.WithMessage("only exact recording labels are supported")
 		}
 		if m.Name == "id" {
 			parsed, err := uuid.Parse(m.Value)
 			if err != nil || parsed.String() != m.Value || id != "" {
-				return "", response.ErrInvalidRequest.WithMessage("require one canonical job UUID")
+				return "", nil, response.ErrInvalidRequest.WithMessage("require one canonical job UUID")
 			}
 			id = m.Value
 			continue
 		}
-		if _, ok := filters[m.Name]; ok || filters == nil {
-			return "", response.ErrInvalidRequest.WithMessage("unexpected recording label")
+		if _, ok := filters[m.Name]; ok {
+			return "", nil, response.ErrInvalidRequest.WithMessage("duplicate recording label")
 		}
 		filters[m.Name] = m.Value
 	}
 	if id == "" {
-		return "", response.ErrInvalidRequest.WithMessage("missing recording job UUID")
+		return "", nil, response.ErrInvalidRequest.WithMessage("missing recording job UUID")
 	}
-	return id, nil
+	return id, filters, nil
 }
 
 func (h *APIHandler) recordingLabels(c *httpserver.Context) error {
@@ -71,8 +71,7 @@ func (h *APIHandler) recordingLabels(c *httpserver.Context) error {
 	if e1 != nil || e2 != nil {
 		return response.ErrInvalidRequest.WithMessage("require a range in Unix milliseconds")
 	}
-	filters := make(map[string]string)
-	id, err := recordingJobID(profiling.ProfileTypeCpuSample, q.Get("query"), filters)
+	id, filters, err := parseRecordingSelector(profiling.ProfileTypeCpuSample, q.Get("query"))
 	if err != nil {
 		return err
 	}
@@ -94,8 +93,7 @@ func (h *APIHandler) SelectRecordingStacktraces(
 	if err := readProtobufRequest(request.Body, &req); err != nil {
 		return nil, err
 	}
-	filters := make(map[string]string)
-	id, err := recordingJobID(req.ProfileTypeID, req.LabelSelector, filters)
+	id, filters, err := parseRecordingSelector(req.ProfileTypeID, req.LabelSelector)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +122,7 @@ func (h *APIHandler) SelectRecordingSeries(
 	if err := readProtobufRequest(request.Body, &req); err != nil {
 		return nil, err
 	}
-	id, err := recordingJobID(req.ProfileTypeID, req.LabelSelector, nil)
+	id, filters, err := parseRecordingSelector(req.ProfileTypeID, req.LabelSelector)
 	if err != nil {
 		return nil, err
 	}
@@ -133,7 +131,7 @@ func (h *APIHandler) SelectRecordingSeries(
 	}
 	ctx, principal := jobRequestContext(ctx)
 	series, err := h.profiling.RecordingSeries(ctx, principal, id, profilequery.OnCPUSelection{
-		TimeBasis: "unix_ms", Start: req.Start, End: req.End,
+		TimeBasis: "unix_ms", Start: req.Start, End: req.End, Labels: filters,
 	}, req.Step)
 	if err != nil {
 		return nil, serverAPIError(err)

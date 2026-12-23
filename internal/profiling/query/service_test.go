@@ -3081,6 +3081,66 @@ func TestOnCPUSelectionLabels(t *testing.T) {
 	}
 }
 
+func TestOnCPUSeriesAndStacksShareLabels(t *testing.T) {
+	const ms = uint64(time.Millisecond)
+	const wall = 1000
+	const weight = 10_000_000
+	r := &oncpu.Recording{Metadata: oncpu.Metadata{EndNS: 60 * ms, Clocks: []oncpu.ClockSnapshot{
+		{MonotonicNS: 0, RealtimeBeforeNS: wall * ms, RealtimeAfterNS: wall * ms},
+		{MonotonicNS: 60 * ms, RealtimeBeforeNS: (wall + 60) * ms, RealtimeAfterNS: (wall + 60) * ms},
+	}}, FrequencyHz: 100}
+	// CPU 0 stays busy. Only its middle bucket belongs to PID 12.
+	add := func(at uint64, comm string, pid, cpu uint32) {
+		r.Hits = append(r.Hits, oncpu.RecordedHit{
+			Hit: oncpu.Hit{KernelObservedNS: at * ms, Count: 1, Comm: comm, PID: pid, CPU: cpu,
+				UserFrames: []types.ProfileFrame{{Name: comm}}},
+			WeightNS: weight,
+		})
+	}
+	for _, at := range []uint64{0, 10, 40, 50} {
+		add(at, "background", 13, 0)
+	}
+	add(20, "worker", 12, 0)
+	add(30, "worker", 12, 0)
+	add(20, "worker", 12, 1)
+	add(30, "worker", 14, 1)
+	for _, tc := range []struct {
+		name       string
+		start, end int64
+		labels     map[string]string
+		want       map[int64]int
+	}{
+		{"cpu", 0, 60, map[string]string{"cpu": "0"}, map[int64]int{0: 2, 20: 2, 40: 2}},
+		{"pid", 0, 60, map[string]string{"pid": "12"}, map[int64]int{20: 3}},
+		{"intersection", 0, 60, map[string]string{"comm": "worker", "cpu": "0", "pid": "12"}, map[int64]int{20: 2}},
+		{"adjacent", 40, 60, map[string]string{"pid": "12"}, map[int64]int{}},
+		{"conflict", 0, 60, map[string]string{"comm": "background", "pid": "12"}, map[int64]int{}},
+		{"half-open", 20, 30, map[string]string{"comm": "worker"}, map[int64]int{20: 2}},
+		{"cleared", 0, 60, nil, map[int64]int{0: 2, 20: 4, 40: 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sel := OnCPUSelection{TimeBasis: "unix_ms", Start: wall + tc.start, End: wall + tc.end, Labels: tc.labels}
+			series, err := SelectOnCPUSeries(t.Context(), r, sel, .02)
+			if err != nil || len(series.Series) != 1 || len(series.Series[0].Points) != len(tc.want) {
+				t.Fatalf("series = %v, %v", series, err)
+			}
+			var total int64
+			for i, at := range slices.Sorted(maps.Keys(tc.want)) {
+				point := series.Series[0].Points[i]
+				want := int64(tc.want[at]) * weight
+				if point.Timestamp != wall+at || point.Value != float64(want) {
+					t.Fatalf("bucket = %v, want %d ns at %d", point, want, wall+at)
+				}
+				total += want
+			}
+			graph, err := SelectOnCPU(t.Context(), r, sel)
+			if err != nil || graph.Flamegraph.Total != total {
+				t.Fatalf("graph = %v, %v, want %d ns", graph, err, total)
+			}
+		})
+	}
+}
+
 func TestSelectOnCPUAttribution(t *testing.T) {
 	const period = 10_000_000
 	base := oncpu.RecordedHit{

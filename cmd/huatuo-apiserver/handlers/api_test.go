@@ -282,31 +282,27 @@ func TestRecordingIntent(t *testing.T) {
 	}
 }
 
-func TestRecordingJobID(t *testing.T) {
+func TestParseRecordingSelector(t *testing.T) {
 	const id = "d51728b1-8bb5-41cf-930c-198f76408408"
-	const exact = "{id=\"" + id + "\"}"
-	if got, err := recordingJobID(profiling.ProfileTypeCpuSample, exact, nil); err != nil || got != id {
-		t.Fatalf("job ID = %q, %v", got, err)
+	const exact = `{id="` + id + `"}`
+	if got, filters, err := parseRecordingSelector(profiling.ProfileTypeCpuSample, exact); err != nil || got != id || len(filters) != 0 {
+		t.Fatalf("selector = %q %v, %v", got, filters, err)
+	}
+	const filtered = `{comm="yes",id="` + id + `",cpu="0",pid="37"}`
+	got, filters, err := parseRecordingSelector(profiling.ProfileTypeCpuSample, filtered)
+	if err != nil || got != id || !maps.Equal(filters, map[string]string{"comm": "yes", "cpu": "0", "pid": "37"}) {
+		t.Fatalf("selector = %q %v, %v", got, filters, err)
 	}
 	for _, sel := range []string{
-		"", "{}", "{id=\"job-1\"}", strings.ToUpper(exact),
-		strings.Replace(exact, "=", "=~", 1),
-		strings.Replace(exact, "}", ",cpu=\"1\"}", 1),
+		"", "{}", `{id="job-1"}`, strings.ToUpper(exact), strings.Replace(exact, "=", "=~", 1),
+		`{comm="yes"}`, `{id="` + id + `",id="` + id + `"}`,
+		`{id="` + id + `",cpu="0",cpu="1"}`, `{id="` + id + `",pid=~".*"}`,
 	} {
-		if _, err := recordingJobID(profiling.ProfileTypeCpuSample, sel, nil); err == nil {
+		if _, _, err := parseRecordingSelector(profiling.ProfileTypeCpuSample, sel); err == nil {
 			t.Errorf("accepted selector %q", sel)
 		}
 	}
-	filters := map[string]string{}
-	if got, err := recordingJobID(profiling.ProfileTypeCpuSample, strings.TrimSuffix(exact, "}")+`,comm="yes",cpu="0",pid="37"}`, filters); err != nil || got != id || filters["comm"] != "yes" || filters["cpu"] != "0" || filters["pid"] != "37" {
-		t.Fatalf("recording labels: %v, %v", filters, err)
-	}
-	for _, tail := range []string{`,cpu="0",cpu="1"}`, `,pid=~".*"}`, `,id="` + id + `"}`} {
-		if _, err := recordingJobID(profiling.ProfileTypeCpuSample, strings.TrimSuffix(exact, "}")+tail, map[string]string{}); err == nil {
-			t.Errorf("accepted %s", tail)
-		}
-	}
-	if _, err := recordingJobID("offcpu", exact, nil); err == nil {
+	if _, _, err := parseRecordingSelector("offcpu", exact); err == nil {
 		t.Fatal("accepted unrelated profile type")
 	}
 }

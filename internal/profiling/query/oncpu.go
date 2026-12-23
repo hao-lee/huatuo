@@ -155,7 +155,7 @@ func aggregateOnCPUSelection(
 ) (*types.AggregatedProfile, error) {
 	agg := aggregation.New()
 	var total int64
-	err := selection.visit(ctx, recording, func(hit *oncpu.RecordedHit) error {
+	err := selection.visit(ctx, recording, func(hit *oncpu.RecordedHit, _ int64) error {
 		// Bound the whole tree, including sums across distinct stacks.
 		var err error
 		total, err = window.AddValues(total, hit.WeightNS)
@@ -186,8 +186,8 @@ func hitLabel(hit *oncpu.Hit, name string) string {
 	}
 }
 
-// Keep label discovery and the flame graph on the exact same set of hits.
-func (s OnCPUSelection) visit(ctx context.Context, recording *oncpu.Recording, consume func(*oncpu.RecordedHit) error) error {
+// visit selects the same hits for labels, the flame graph and the time series.
+func (s OnCPUSelection) visit(ctx context.Context, recording *oncpu.Recording, consume func(hit *oncpu.RecordedHit, elapsedNS int64) error) error {
 	interval, err := s.interval(ctx, recording)
 	if err != nil {
 		return err
@@ -198,7 +198,8 @@ hits:
 			return err
 		}
 		hit := &recording.Hits[i]
-		included, err := interval.contains(int64(hit.KernelObservedNS))
+		ts := int64(hit.KernelObservedNS)
+		included, err := interval.contains(ts)
 		if err != nil {
 			return err
 		}
@@ -210,7 +211,9 @@ hits:
 				continue hits
 			}
 		}
-		if err := consume(hit); err != nil {
+		// The midpoint only positions an included hit relative to the selection start.
+		elapsedNS := ts + interval.lower - interval.start + (interval.upper-interval.lower)/2
+		if err := consume(hit, elapsedNS); err != nil {
 			return err
 		}
 	}
@@ -223,7 +226,7 @@ func OnCPULabelValues(ctx context.Context, recording *oncpu.Recording, selection
 		return nil, fmt.Errorf("%w: unsupported OnCPU label %q", ErrInvalidQuery, name)
 	}
 	values := make(map[string]struct{})
-	err := selection.visit(ctx, recording, func(hit *oncpu.RecordedHit) error {
+	err := selection.visit(ctx, recording, func(hit *oncpu.RecordedHit, _ int64) error {
 		if name == "" {
 			for _, key := range onCPULabels {
 				values[key] = struct{}{}
@@ -268,34 +271,18 @@ func SelectOnCPUSeries(
 	if err := ValidateSeriesStep(stepSeconds); err != nil {
 		return nil, err
 	}
-	interval, err := selection.interval(ctx, recording)
-	if err != nil {
-		return nil, err
-	}
 
 	const maxPoints = 10000
 	stepMS := max(int64(math.Ceil(stepSeconds*1000)), 1+(selection.End-selection.Start-1)/maxPoints)
 	buckets := make(map[int64]int64)
-	for i := range recording.Hits {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		hit := &recording.Hits[i]
-		ts := int64(hit.KernelObservedNS)
-		included, err := interval.contains(ts)
-		if err != nil {
-			return nil, err
-		}
-		if !included {
-			continue
-		}
-		// The midpoint only positions the point. It never decides membership in the selection.
-		elapsedNS := ts + interval.lower - interval.start + (interval.upper-interval.lower)/2
+	err := selection.visit(ctx, recording, func(hit *oncpu.RecordedHit, elapsedNS int64) error {
 		bucket := selection.Start + elapsedNS/int64(time.Millisecond)/stepMS*stepMS
+		var err error
 		buckets[bucket], err = window.AddValues(buckets[bucket], hit.WeightNS)
-		if err != nil {
-			return nil, err
-		}
+		return err
+	})
+	if err != nil {
+		return nil, err
 	}
 	series := &typesv1.Series{Labels: []*typesv1.LabelPair{{Name: "id", Value: recording.TaskID}}}
 	for timestamp, weight := range buckets {
