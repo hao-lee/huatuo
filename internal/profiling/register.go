@@ -61,7 +61,7 @@ func Register(
 		return store.Close, nil
 	}
 	toolstream.RegisterBytes(server, profiling.RecordingServiceName, func() toolstream.ByteHandler {
-		receiver := &recordingReceiver{store: recordings}
+		receiver := &recordingReceiver{store: recordings, node: metadata}
 		return receiver.handle
 	})
 	return func(ctx context.Context) error {

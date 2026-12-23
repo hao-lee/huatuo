@@ -2,6 +2,8 @@
   "mappings": {
     "dynamic": "strict",
     "properties": {
+      "region":      { "type": "keyword" },
+      "hostname":    { "type": "keyword" },
       "task_id":     { "type": "keyword" },
       "source":      { "type": "keyword" },
       "version":     { "type": "integer" },
