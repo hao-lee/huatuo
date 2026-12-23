@@ -1,0 +1,96 @@
+name: OnCPU history across apiserver replacement
+on:
+  push:
+    branches: [profiler-oncpu-persist-ci]
+permissions:
+  contents: read
+env:
+  EXPECT_JOB_LOSS: "yes"
+  REVISION: 73593de8518c415f98c4023bc93dff64239b35bd
+jobs:
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Export the exact product revision
+        run: |
+          git log -1 --format='%H %s' "$REVISION"
+          git diff --exit-code "$REVISION" HEAD -- . ':!.github/workflows/oncpu-persist.yml' ':!.github/oncpu-deploy'
+          mkdir -p "$RUNNER_TEMP/product"
+          git archive "$REVISION" | tar -xf - -C "$RUNNER_TEMP/product"
+          docker compose version
+          sudo sysctl -w vm.max_map_count=262144
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the official release image from the candidate
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ runner.temp }}/product
+          file: ${{ runner.temp }}/product/Dockerfile
+          build-args: BUILD_MODE=nostatic
+          labels: org.opencontainers.image.revision=${{ env.REVISION }}
+          tags: huatuo/huatuo-bamai:latest
+          load: true
+          push: false
+          cache-from: type=gha,scope=oncpu-deploy-4a21bad7
+      - name: Confirm candidate binaries
+        run: |
+          image=huatuo/huatuo-bamai:latest
+          test "$(docker image inspect "$image" -f '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$REVISION"
+          docker run --rm "$image" sh -ec 'sha256sum bin/huatuo-bamai bin/huatuo-apiserver bin/profiler; ./bin/profiler --help | grep -i result-kind'
+      - name: Fill in the release configuration and add the recording datasource
+        working-directory: ${{ runner.temp }}/product
+        run: |
+          set -a
+          source build/docker/.env
+          set +a
+          echo "ELASTIC_PASSWORD=$ELASTIC_PASSWORD" >> "$GITHUB_ENV"
+          python3 "$GITHUB_WORKSPACE/.github/oncpu-deploy/setup.py"
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5
+          google-chrome --version
+      - name: Provision clean storage before starting the Agent
+        working-directory: ${{ runner.temp }}/product
+        run: |
+          dc() { docker compose --project-directory build/docker -f build/docker/docker-compose.yml -f "$GITHUB_WORKSPACE/.github/oncpu-deploy/recording.yaml" "$@"; }
+          dc config --services
+          dc up -d --wait --wait-timeout 180 elasticsearch prometheus grafana
+          curl -fsS http://127.0.0.1:9090/-/ready
+          curl -fsS http://127.0.0.1:3000/api/health
+          es() { curl -fsS -u "elastic:$ELASTIC_PASSWORD" "$@"; }
+          url=http://127.0.0.1:9200
+          es "$url/_cat/indices?format=json" | jq -e 'all(.[]; (.index | startswith("huatuo")) | not)'
+          es -X PUT "$url/huatuo_fine_grained_recordings" -H 'Content-Type: application/json' --data-binary @docs/configuration/fine-grained-recordings.json | jq -e '.acknowledged'
+          dc up -d --wait --wait-timeout 180
+          dc ps
+          curl --retry 60 --retry-delay 2 --retry-all-errors -fsS http://127.0.0.1:12740/readyz
+          curl --retry 60 --retry-delay 2 --retry-all-errors -fsS http://127.0.0.1:19704/readyz
+      - name: Verify the original task and two Grafana views after restart and replacement
+        working-directory: ${{ runner.temp }}/product
+        run: |
+          export HUATUO_BROWSER_EVIDENCE="$RUNNER_TEMP/evidence"
+          mkdir -p "$HUATUO_BROWSER_EVIDENCE"
+          export PYTHONPATH="$PWD/integration/testdata/oncpu_recording"
+          "$RUNNER_TEMP/browser/bin/python" -u "$GITHUB_WORKSPACE/.github/oncpu-deploy/test.py"
+      - name: Inspect local services and release the fresh test project
+        if: always() && env.HUATUO_RECORDING_TOKEN != ''
+        working-directory: ${{ runner.temp }}/product
+        run: |
+          dc() { docker compose --project-directory build/docker -f build/docker/docker-compose.yml -f "$GITHUB_WORKSPACE/.github/oncpu-deploy/recording.yaml" "$@"; }
+          dc ps -a
+          if [[ '${{ job.status }}' != 'success' ]]; then
+            dc logs --tail=100 huatuo-bamai huatuo-apiserver
+            dc logs --tail=30 grafana elasticsearch
+          fi
+          dc down -v
+      - name: Save actual Grafana views
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oncpu-history
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: ignore
+          retention-days: 2
