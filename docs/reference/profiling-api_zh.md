@@ -285,7 +285,7 @@ curl -sS \
 `virtual_alloc`、`physical_alloc`、`physical_usage`、`object_alloc` 或 `object_usage`，
 同时也是 pprof 样本名。
 可选 `dropped_samples` 按原因记录丢样数，零值可省略。`collection` 非零表示
-限速或采集容量不足导致结果不完整。Grafana 时间线右轴显示该计数，标签筛选只作用于火焰图。
+限速或采集容量不足导致结果不完整。Grafana 汇总趋势图的右轴显示该计数，样本标签不改变窗口数和丢样数。
 已持久发布但内容为空的结果仍返回成功，`items` 为空数组。显式 `limit=0` 返回参数
 错误；只有未传 limit 才使用默认值。`limit` 默认值为 20，
 最大值为 100。编码后的 Profile 数据超过 64 MiB 时返回
@@ -382,10 +382,10 @@ GET /v1/profiling/{request_id}/results/recording/flamegraph?time_basis=elapsed_n
    及上级条件 `region`、`hostname`、`scope`、`container_id`、`type`，返回 text/value 列表。
    一次最多获取 5,000 个不同的汇总字段值和最近 5,000 条匹配的发布记录，再按任务归属和范围筛选录制。
    旧任务未列出时可缩小时间范围。
-5. 在趋势图横向拖选，火焰图随选区更新。**Labels** 只筛选火焰图。
+5. 在趋势图横向拖选，火焰图随选区更新。录制的 **Labels** 同时筛选采样 CPU 时间趋势和火焰图。汇总的标签只筛选火焰图。
    录制数据源通过 `/v1/profiling/recordings/querier.v1.QuerierService/` 下的
    `SelectSeries` 与 `SelectMergeStacktraces` 查询单个精确任务 UUID。
-   火焰图还接受 `comm`、`pid`、`cpu` 精确匹配。标签接口用 `query` 传选择器，
+   两者均接受 `comm`、`pid`、`cpu` 精确匹配，多项条件取交集。标签接口用 `query` 传选择器，
    `start` 和 `end` 传毫秒范围，指定 `label` 时返回该标签的可选值。每次读取都核对任务访问权。
 
 选区为 Unix 毫秒半开区间。上图将每个非空桶的采样 CPU 纳秒数相加，横坐标为桶起点。

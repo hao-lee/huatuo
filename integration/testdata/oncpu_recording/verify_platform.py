@@ -210,8 +210,11 @@ def check_access(item):
         raw = req.SerializeToString()
         for user, code in [(None, 401), ('other', 403), ('owner', 200)]:
             api(RPC + rpc, 'POST', raw, token=user, status=code)
-        req.selector = '{id=~".*"}'
-        api(RPC + rpc, 'POST', req.SerializeToString(), status=400)
+        req.selector = '{id="' + job_id + '",comm="yes"}'
+        api(RPC + rpc, 'POST', req.SerializeToString(), token='other', status=403)
+        for selector in ('{id=~".*"}', '{id="' + job_id + '",cpu=~".*"}', '{id="' + job_id + '",unknown="yes"}'):
+            req.selector = selector
+            api(RPC + rpc, 'POST', req.SerializeToString(), status=400)
     api('/flamegraph/querier.v1.QuerierService/SelectMergeStacktraces', 'POST', b'', status=403)
     print('both RPCs checked for owner, other user, anonymous and broad selector', flush=True)
 
@@ -312,11 +315,15 @@ def verify_discovery(page, item, offcpu, foreign):
     assert fg.value.ok, fg.value.text()[:800]
     unfiltered = fg.value.json()['results']['A']['frames'][0]['data']['values'][1][0]
     page.get_by_role('button', name='Filter comm', exact=True).click()
-    with page.expect_response(recording) as picked:
+    trend = panel_query('huatuo-oncpu-recordings', 'metrics')
+    with page.expect_response(recording) as picked, page.expect_response(trend) as buckets:
         page.get_by_role('option', name='yes', exact=True).click()
-    assert ',comm="yes"' in picked.value.request.post_data_json['queries'][0]['labelSelector']
+    for response in (picked.value, buckets.value):
+        assert response.ok, response.text()[:800]
+        assert ',comm="yes"' in response.request.post_data_json['queries'][0]['labelSelector']
     filtered = picked.value.json()['results']['A']['frames'][0]['data']['values'][1][0]
-    assert 0 < filtered <= unfiltered
+    points = buckets.value.json()['results']['A']['frames'][0]['data']['values'][1]
+    assert 0 < filtered == sum(points) <= unfiltered
     print('Selected comm=yes', filtered, 'of', unfiltered, flush=True)
     for choice, matcher in [('OffCPU · Summary', summary), ('OnCPU · Summary', summary), ('OnCPU · Recording', recording)]:
         page.get_by_text('Profile type', exact=True).first.locator('..').get_by_role('combobox').click()
@@ -370,7 +377,8 @@ def verify_browser(page, item, foreign):
 
     plot_area = page.locator('[data-griditem-key="grid-item-2"] .u-over').first
 
-    def inspect(action, view):
+    def inspect(action, view, labels=''):
+        selector = '{id="' + job_id + '"' + labels + '}'
         with page.expect_response(query('profile')) as fg, page.expect_response(query('metrics')) as ts:
             action()
         params = fg.value.request.post_data_json
@@ -379,11 +387,15 @@ def verify_browser(page, item, foreign):
             assert result.ok, result.text()[:900]
             request = result.request.post_data_json
             assert (int(request['from']), int(request['to'])) == (start, end)
-            assert request['queries'][0]['labelSelector'] == '{id="' + job_id + '"}', request
+            assert request['queries'][0]['labelSelector'] == selector, request
         values = fg.value.json()['results']['A']['frames'][0]['data']['values']
         points = ts.value.json()['results']['A']['frames'][0]['data']['values']
-        path = f'/{job_id}/results/recording/flamegraph?time_basis=unix_ms&start={start}&end={end}'
-        total = Reply.FromString(api(path)).graph.total
+        if labels:
+            req = Query(profile=PROFILE, selector=selector, start=start, end=end)
+            total = Reply.FromString(api(RPC + 'SelectMergeStacktraces', 'POST', req.SerializeToString())).graph.total
+        else:
+            path = f'/{job_id}/results/recording/flamegraph?time_basis=unix_ms&start={start}&end={end}'
+            total = Reply.FromString(api(path)).graph.total
         assert total == values[1][0] == sum(values[2]) == sum(points[1]) > 0
         plot_area.wait_for()
         page.get_by_text('OnCPU · Recording', exact=True).first.wait_for()
@@ -413,17 +425,25 @@ def verify_browser(page, item, foreign):
         page.mouse.up()
         page.mouse.move(510, 39)
 
-    for view in ('selected', 'narrow'):
-        if view == 'selected':
-            left, right = stamps[len(stamps) // 4], stamps[3 * len(stamps) // 4]
-        else:
-            middle = stamps[len(stamps) // 2]
-            left, right = middle - 20, middle + 20
-        lo, hi, selected, stamps = inspect(lambda: drag(left, right), view)
-        assert start < lo < hi < end and 0 < selected < total
-        assert parse_qs(urlparse(page.url).query)['var-task_id'] == [job_id]
-        start, end, total = lo, hi, selected
-    assert 25 <= end - start <= 55, (start, end)
+    def pick_comm(value):
+        page.get_by_role('button', name='Filter comm', exact=True).click()
+        page.get_by_role('option', name=value, exact=True).click()
+
+    left, right = stamps[len(stamps) // 4], stamps[3 * len(stamps) // 4]
+    lo, hi, selected, stamps = inspect(lambda: drag(left, right), 'selected')
+    assert start < lo < hi < end and 0 < selected < total
+    start, end = lo, hi
+    match = ',comm="yes"'
+    lo, hi, filtered, stamps = inspect(lambda: pick_comm('yes'), 'filtered', match)
+    assert (lo, hi) == (start, end) and filtered <= selected
+    middle = stamps[len(stamps) // 2]
+    lo, hi, narrow, _ = inspect(lambda: drag(middle - 20, middle + 20), 'narrow', match)
+    assert start < lo < hi < end and 0 < narrow < filtered
+    assert 25 <= hi - lo <= 55, (lo, hi)
+    start, end, cleared, _ = inspect(lambda: pick_comm('all'), 'cleared')
+    assert (lo, hi) == (start, end) and cleared >= narrow
+    assert parse_qs(urlparse(page.url).query)['var-task_id'] == [job_id]
+    print('Label selection, drag and reset agree on both panels', flush=True)
 
     # A link from another owner cannot be used for either graph or label lookups.
     bounds = parse_qs(urlparse(foreign['result_url']).query)

@@ -268,8 +268,8 @@ The mode is also the pprof sample name.
 
 Optional `dropped_samples` records losses by reason; zero values may be omitted.
 A nonzero `collection` count indicates incomplete results due to rate limiting
-or collection capacity. The Grafana timeline shows this count on the right axis;
-label filters affect only the flame graph.
+or collection capacity. The summary timeline shows this count on the right axis.
+Sample labels leave window and drop counts unchanged.
 
 A durably published empty result succeeds with an empty `items` array. Explicit `limit=0` is invalid; only omission uses the default. `limit` defaults to 20 and is capped at 100. Encoded Profile data above 64 MiB returns `413 result_too_large`; reduce `limit` and retry.
 
@@ -387,11 +387,12 @@ graph. Capture-wide losses cannot be assigned to individual intervals.
    Discovery covers up to 5,000 distinct summary values and the 5,000 most
    recent matching publications before checking Job ownership and scope.
    Narrow the time range if an older capture is missing.
-5. Drag over the trend to recalculate the graph. **Labels** affect the graph
-   only. The recording Pyroscope RPCs `SelectSeries` and `SelectMergeStacktraces`
+5. Drag over the trend to recalculate the graph. For recordings, **Labels** filter both
+   sampled CPU time and the flame graph. For summaries, they filter only
+   the flame graph. The recording Pyroscope RPCs `SelectSeries` and `SelectMergeStacktraces`
    under `/v1/profiling/recordings/querier.v1.QuerierService/` require one
-   exact job UUID. The graph accepts additional exact `comm`, `pid` and `cpu`
-   matchers. Label discovery uses the same selector in `query`, a millisecond
+   exact job UUID. Both accept exact `comm`, `pid` and `cpu` matchers.
+   All conditions must match. Label discovery uses the same selector in `query`, a millisecond
    range (`start`, `end`) and an optional `label` for values. Job access is
    checked for every read.
 
