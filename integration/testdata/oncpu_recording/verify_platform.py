@@ -585,6 +585,61 @@ def run(work):
                 browser.close()
 
 
+def review(work):
+    configure(work)
+    with process(BINS / 'huatuo-apiserver', '--config-dir', work):
+        wait_ready(API, 'owner')
+        with process(BINS / 'huatuo-bamai', '--config-dir', work, '--disable-kubelet', '--region', 'test',
+                     '--tools-bin-dir', BINS, '--bpf-dir', BINS.parent / 'bpf', cwd=BINS.parent), process('yes'):
+            wait_ready(f'http://{NODE}:19704/readyz', status=204)
+            older = job()
+            http(ES + RECORDINGS + '/_refresh', 'POST')
+            http(ES + RECORDINGS + '/_settings', 'PUT', {'index.refresh_interval':'-1'})
+            current = job()
+            verify_recording(current)
+        url = current['result_url']
+        task = current['request_id']
+        begin = parse_qs(urlparse(older['result_url']).query)['from'][0]
+        query = parse_qs(urlparse(url).query)
+        query['from'] = [begin]
+        wide_url = url.split('?')[0] + '?' + urlencode(query, doseq=True)
+        direct = '/' + task + '/results/recording/flamegraph?time_basis=elapsed_ns&start=0&end=9223372036854775807'
+        weight = Reply.FromString(api(direct)).graph.total
+        assert weight > 0
+        print('Review target', task, 'previous', older['request_id'], 'direct_ns', weight)
+        with grafana(work), sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), args=['--no-sandbox'])
+            def inspect(view, link):
+                bounds = parse_qs(urlparse(link).query)
+                params = dict(field='id', type='native.oncpu', scope='host', region='test', hostname=NODE)
+                params.update({k:bounds[k][0] for k in ('from', 'to')})
+                ids = [x['value'] for x in http('http://127.0.0.1:12740/v1/grafana/profiling/options?' + urlencode(params), token='owner')]
+                page = browser.new_page(viewport={'width': 1500, 'height': 1050})
+                graphs = []
+                def capture(response):
+                    if not panel_query('huatuo-oncpu-recordings', 'profile')(response):
+                        return
+                    req = response.request.post_data_json['queries'][0]
+                    graph = response.json()['results']['A']
+                    graphs.append((req['labelSelector'], graph.get('error') or graph['frames'][0]['data']['values'][1][0]))
+                page.on('response', capture)
+                page.goto(link)
+                page.wait_for_timeout(5200)
+                print('Review', view, 'available', ids, 'graphs', graphs, 'url', page.url, flush=True)
+                if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
+                    Path(directory).mkdir(exist_ok=True)
+                    page.screenshot(path=Path(directory) / (view + '.png'))
+                page.close()
+                return graphs
+            inspect('direct-pending', url)
+            inspect('wide-pending', wide_url)
+            http(ES + RECORDINGS + '/_refresh', 'POST')
+            for view, link in [('direct-ready', url), ('wide-ready', wide_url)]:
+                graphs = inspect(view, link)
+                assert graphs and task in graphs[-1][0] and graphs[-1][1] == weight, graphs
+            browser.close()
+
+
 if __name__ == '__main__':
     mapping = json.loads(Path('docs/configuration/fine-grained-recordings.json').read_text())
     http(ES + RECORDINGS, 'PUT', mapping)
@@ -592,7 +647,7 @@ if __name__ == '__main__':
         http(ES + MAIN, 'PUT', {'settings': {'number_of_replicas': 0}})
         try:
             with tempfile.TemporaryDirectory() as directory:
-                run(Path(directory))
+                review(Path(directory))
         finally:
             http(ES + MAIN, 'DELETE')
     finally:

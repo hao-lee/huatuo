@@ -3386,3 +3386,51 @@ func TestSelectOnCPUSeries(t *testing.T) {
 		t.Fatalf("ambiguous boundary: %v", err)
 	}
 }
+
+func TestReviewOnCPUUnrelatedBoundary(t *testing.T) {
+	const ms = uint64(time.Millisecond)
+	clock := func(at uint64) oncpu.ClockSnapshot {
+		return oncpu.ClockSnapshot{MonotonicNS: at * ms, RealtimeBeforeNS: (1000+at)*ms - 5, RealtimeAfterNS: (1000+at)*ms + 5}
+	}
+	hit := func(at uint64, pid uint32) oncpu.RecordedHit {
+		return oncpu.RecordedHit{Hit: oncpu.Hit{PID: pid, TID: pid, Comm: "task", Count: 1, KernelObservedNS: at * ms, UserFrames: []types.ProfileFrame{{Name: "busy"}}}, WeightNS: 10000000}
+	}
+	for _, tc := range []struct {
+		name  string
+		pid   uint32
+		at    uint64
+		first bool
+	}{
+		{"no-other-hit", 0, 0, false},
+		{"other-pid-left", 9, 20, false},
+		{"other-pid-right", 9, 30, true},
+		{"same-pid-left", 7, 20, true},
+		{"other-pid-inside", 9, 23, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &oncpu.Recording{Metadata: oncpu.Metadata{StartNS: 10 * ms, EndNS: 50 * ms, Clocks: []oncpu.ClockSnapshot{clock(10), clock(50)}}, FrequencyHz: 100, Hits: []oncpu.RecordedHit{hit(25, 7)}}
+			if tc.pid != 0 {
+				r.Hits = append(r.Hits, hit(tc.at, tc.pid))
+			}
+			if tc.first {
+				slices.Reverse(r.Hits)
+			}
+			s := OnCPUSelection{TimeBasis: "unix_ms", Start: 1020, End: 1030, Labels: map[string]string{"pid": "7"}}
+			a, e1 := SelectOnCPU(t.Context(), r, s)
+			b, e2 := SelectOnCPUSeries(t.Context(), r, s, 0.001)
+			c, e3 := OnCPULabelValues(t.Context(), r, s, "comm")
+			t.Logf("Review %s graph=%d series=%d labels=%v errors=(%v|%v|%v)", tc.name, a.GetFlamegraph().GetTotal(), len(b.GetSeries()), c, e1, e2, e3)
+			if tc.pid == 7 {
+				for _, err := range []error{e1, e2, e3} {
+					if !errors.Is(err, ErrClockUncertain) {
+						t.Fatal("ambiguous selected sample must fail", err)
+					}
+				}
+			} else if tc.at != 20 && tc.at != 30 {
+				if e1 != nil || e2 != nil || e3 != nil || a.GetFlamegraph().GetTotal() != 10000000 || len(b.GetSeries()) != 1 || !slices.Equal(c, []string{"task"}) {
+					t.Fatal("control failed")
+				}
+			}
+		})
+	}
+}

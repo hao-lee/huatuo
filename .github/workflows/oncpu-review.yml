@@ -1,0 +1,80 @@
+name: OnCPU pre-submission review
+on:
+  push:
+    branches: [profiler-oncpu-review-ci]
+permissions:
+  contents: read
+jobs:
+  recording:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [cuts, clock, platform]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate Huatuo test prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+      - name: Inspect selections with a disjoint label at a clock boundary
+        if: matrix.check == 'clock'
+        run: |
+          go test -count=1 -v -run 'TestReviewOnCPUUnrelatedBoundary|TestSelectOnCPUClock' ./internal/profiling/query
+      - name: Verify candidates with tests at each cut
+        if: matrix.check == 'cuts'
+        run: |
+          git switch --detach 1854c5dd
+          go test -count=1 ./cmd/huatuo-apiserver/handlers/... ./internal/job
+          echo 'Passed isolated context change'
+          git switch --detach 333255a4
+          go test -count=1 ./internal/profiling/{aggregation,window,query} ./pkg/profiling/... ./core/autotracing ./internal/profiling/formatter/...
+          echo 'Passed through query'
+          git switch --detach 14c4201b
+          go test -count=1 ./cmd/profiler/... ./internal/profiling/... ./internal/toolstream/... ./cmd/irqtracing ./cmd/huatuo-bamai/config ./pkg/profiling/...
+          echo 'Passed native producer and Agent'
+          git switch --detach ae8aa398
+          go test -count=1 ./cmd/huatuo-apiserver/... ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/... ./pkg/profiling/...
+          echo 'Passed platform services'
+      - name: Build the Agent and standalone integration test
+        if: matrix.check == 'platform'
+        run: |
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+      - name: Build platform and install browser driver
+        if: matrix.check == 'platform'
+        run: |
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          go build -o _output/bin/profiler ./cmd/profiler
+          mkdir -p _output/bpf
+          cp bpf/*.o _output/bpf/
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5
+          google-chrome --version
+          docker pull grafana/grafana-oss:12.0.3
+      - name: Run Agent and selected Elasticsearch integration
+        if: matrix.check == 'platform'
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          sudo env HUATUO_BROWSER_EVIDENCE="$RUNNER_TEMP/evidence" "$RUNNER_TEMP/browser/bin/python" -u integration/testdata/oncpu_recording/verify_platform.py
+      - name: Save Grafana views
+        if: always() && matrix.check == 'platform'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oncpu-browser
+          path: ${{ runner.temp }}/evidence/*.png
+          if-no-files-found: ignore
+          retention-days: 1
