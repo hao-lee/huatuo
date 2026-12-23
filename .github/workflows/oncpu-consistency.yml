@@ -1,0 +1,36 @@
+name: OnCPU consistency checks
+on:
+  push:
+    branches: [profiler-oncpu-consistency-ci]
+permissions:
+  contents: read
+jobs:
+  comm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Prepare tests
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+      - name: Verify comm and compare native handoff and both outputs
+        run: |
+          go test -count=1 -v -run '^TestNativeOnCPU' ./cmd/profiler/provider
+          for code in fixed labels; do
+            if [[ $code == labels ]]; then
+              git restore --source=fb8c3c16e242d16b66169ffdbd08d524adac78a3 --worktree -- cmd/profiler/provider/native_utils.go
+            fi
+            echo "Benchmark version=$code"
+            go test -run '^$' -bench '^Benchmark(OnCPUResult|NativeOnCPUHandoff|NativeOnCPUPerfetto)$' -benchmem -benchtime=500ms -count=3 ./cmd/profiler/provider ./internal/profiling/profile
+          done
