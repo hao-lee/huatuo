@@ -84,7 +84,11 @@ jobs:
         run: |
           ssh -i "$VM_SSH_KEY" -N -o ExitOnForwardFailure=yes -L 127.0.0.1:19704:127.0.0.1:19704 -R 127.0.0.1:19200:127.0.0.1:19200 "root@$VM_IP" &
           link=$!
-          trap 'kill "$link" || true' EXIT
+          # The apiserver uses a fixed PID path. Keep the driver unprivileged.
+          pidfile=/var/run/huatuo-apiserver.pid
+          test ! -e "$pidfile"
+          sudo install -o "$(id -un)" -m 0600 /dev/null "$pidfile"
+          trap 'kill "$link" || true; sudo rm -f "$pidfile"' EXIT
           export PYTHONPATH="$PWD/integration/testdata/oncpu_recording" HUATUO_BROWSER_EVIDENCE="$RUNNER_TEMP/pair"
           "$RUNNER_TEMP/browser/bin/python" -u .github/oncpu-container/verify.py
       - name: Show diagnostics
