@@ -72,7 +72,12 @@ func (h *APIHandler) profileOptions(c *httpserver.Context) error {
 		}
 	}
 	rows := make([]profileOption, 0, len(options))
-	for value, text := range options {
+	for _, option := range options {
+		value := option.Value
+		text := value
+		if !option.StartedAt.IsZero() {
+			text = option.StartedAt.Format("2006-01-02 15:04:05Z") + " · " + value
+		}
 		if field == "profile_type" {
 			switch value {
 			case profiling.ProfileTypeCpuSample:
@@ -83,13 +88,10 @@ func (h *APIHandler) profileOptions(c *httpserver.Context) error {
 				text = "OnCPU · Recording"
 			}
 		}
-		if value != "" {
-			rows = append(rows, profileOption{Text: text, Value: value})
-		}
+		rows = append(rows, profileOption{Text: text, Value: value})
 	}
-	slices.SortFunc(rows, func(a, b profileOption) int { return strings.Compare(a.Text, b.Text) })
-	if field == "id" && f.ProfileType == profilequery.OnCPURecordingView {
-		slices.Reverse(rows)
+	if field == "profile_type" {
+		slices.SortFunc(rows, func(a, b profileOption) int { return strings.Compare(a.Text, b.Text) })
 	}
 	c.JSON(http.StatusOK, rows)
 	return nil

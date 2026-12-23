@@ -17,6 +17,8 @@ package profiling
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/ccfos/huatuo/internal/httpserver/auth"
@@ -26,32 +28,50 @@ import (
 	profilingstore "github.com/ccfos/huatuo/pkg/profiling/store"
 )
 
-// DashboardOptions returns distinct values and their captions. Automatic
-// summaries may have no Job. Each recording requires a readable Job.
-// During a partial outage the caller can still use the healthy source.
-func (s *Service) DashboardOptions(ctx context.Context, principal auth.Principal, field string, f *profilingstore.Filter) (map[string]string, error) {
-	options := make(map[string]string)
-	var summaryErr, recordingErr error
-	if f.ProfileType != profilequery.OnCPURecordingView {
-		var values []string
-		values, summaryErr = s.profileStore.UploadedValues(ctx, f, field)
-		for _, v := range values {
-			options[v] = v
-		}
-	}
-	if s.recordings != nil && (f.ProfileType == "" || f.ProfileType == profilequery.OnCPURecordingView) {
-		recordingErr = s.addRecordingOptions(ctx, principal, field, f, options)
-	}
-	return options, errors.Join(summaryErr, recordingErr)
+// DashboardOption retains the start time for task IDs until the UI formats it.
+type DashboardOption struct {
+	Value     string
+	StartedAt time.Time
 }
 
-func (s *Service) addRecordingOptions(
-	ctx context.Context, principal auth.Principal, field string, f *profilingstore.Filter, options map[string]string,
-) error {
-	if principal.ID == "" && !principal.IsAdmin {
-		return errors.New("missing recording owner")
+// DashboardOptions keeps distinct choices from each successful source.
+// Automatic summaries may have no Job. Each recording requires a readable Job.
+func (s *Service) DashboardOptions(ctx context.Context, principal auth.Principal, field string, f *profilingstore.Filter) ([]DashboardOption, error) {
+	var summaries []string
+	var options []DashboardOption
+	var summaryErr, recordingErr error
+	if f.ProfileType != profilequery.OnCPURecordingView {
+		summaries, summaryErr = s.profileStore.UploadedValues(ctx, f, field)
 	}
-	return s.recordings.source.SearchOnCPU(ctx, f, func(batch []profilingstore.RecordingInfo) error {
+	if s.recordings != nil && (f.ProfileType == "" || f.ProfileType == profilequery.OnCPURecordingView) {
+		options, recordingErr = s.recordingOptions(ctx, principal, field, f)
+	}
+	if summaryErr == nil {
+		options = slices.Grow(options, len(summaries))
+		for _, value := range summaries {
+			if value != "" {
+				options = append(options, DashboardOption{Value: value})
+			}
+		}
+	}
+
+	slices.SortFunc(options, func(a, b DashboardOption) int {
+		if order := b.StartedAt.Compare(a.StartedAt); order != 0 {
+			return order
+		}
+		return strings.Compare(a.Value, b.Value)
+	})
+	return slices.Compact(options), errors.Join(summaryErr, recordingErr)
+}
+
+func (s *Service) recordingOptions(
+	ctx context.Context, principal auth.Principal, field string, f *profilingstore.Filter,
+) ([]DashboardOption, error) {
+	var options []DashboardOption
+	if principal.ID == "" && !principal.IsAdmin {
+		return nil, errors.New("missing recording owner")
+	}
+	err := s.recordings.source.SearchOnCPU(ctx, f, func(batch []profilingstore.RecordingInfo) error {
 		ids := make([]string, 0, len(batch))
 		publications := make(map[string]*profilingstore.RecordingInfo, len(batch))
 		for i := range batch {
@@ -69,19 +89,29 @@ func (s *Service) addRecordingOptions(
 				continue
 			}
 			p := publications[j.ID]
+			var option DashboardOption
 			switch field {
 			case "region":
-				options[p.Region] = p.Region
+				option.Value = p.Region
 			case "hostname":
-				options[p.Hostname] = p.Hostname
+				option.Value = p.Hostname
 			case "container_id":
-				options[j.ContainerID] = j.ContainerID
+				option.Value = j.ContainerID
 			case "profile_type":
-				options[profilequery.OnCPURecordingView] = profilequery.OnCPURecordingView
+				option.Value = profilequery.OnCPURecordingView
 			case "id":
-				options[j.ID] = time.Unix(0, p.TimeRange.StartUnixNS).UTC().Format("2006-01-02 15:04:05Z") + " · " + j.ID
+				option.Value = j.ID
+				option.StartedAt = time.Unix(0, p.TimeRange.StartUnixNS).UTC()
+			}
+			if option.Value != "" {
+				options = append(options, option)
 			}
 		}
 		return nil
 	})
+	// A page may have been delivered before the search reported a failure.
+	if err != nil {
+		return nil, err
+	}
+	return options, nil
 }
