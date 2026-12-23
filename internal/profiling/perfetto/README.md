@@ -27,8 +27,11 @@ Frames can be shared within a batch. Treat them as immutable.
   Trace Processor. The Huatuo reader returns empty frame lists for this marker.
 - `ProcessTree.Thread` precedes a thread's first hit in a batch and any hit
   with a changed name. Resolve names in packet order before sorting hits.
-  Joining the SQL thread table alone can lose historical names. Thread names
-  must be valid UTF-8.
+  Joining the SQL thread table alone can lose historical names. Linux may
+  truncate a task name inside a UTF-8 character. The native collector keeps
+  valid names unchanged and renders invalid ones as `[comm bytes: 0x...]`
+  using all captured bytes before NUL. This form exceeds the kernel name
+  limit even for one byte. The same label works in summaries and recordings.
 - `StackSample` stores both the estimated CPU time in nanoseconds and the
   original count as a follower counter. Use integer arithmetic for
   `count * floor(1e9 / frequencyHz)`. A sampling point does not establish

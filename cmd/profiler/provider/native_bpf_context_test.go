@@ -1426,6 +1426,53 @@ func onCPURecording(t testing.TB, events []any, frequencyHz int, dropped uint64,
 	}
 }
 
+func TestNativeOnCPUComm(t *testing.T) {
+	for _, tc := range []struct{ raw, label string }{
+		{"xxxxxxxxxxxx中", "xxxxxxxxxxxx中"},
+		{"xxxxxxxxxxxxxx\xe4", "[comm bytes: 0x7878787878787878787878787878e4]"},
+		{"\xff", "[comm bytes: 0xff]"},
+		{"\xfe", "[comm bytes: 0xfe]"},
+		{"\ufffd", "\ufffd"},
+		{"[comm bytes: 0x", "[comm bytes: 0x"},
+		{"worker\x00\xff", "worker"},
+	} {
+		event := onCPUEvent(5, 17)
+		clear(event.Base.Comm[:])
+		copy(event.Base.Comm[:], tc.raw)
+		if tc.raw != tc.label && !strings.ContainsRune(tc.raw, 0) && len(tc.label) <= len(event.Base.Comm) {
+			t.Fatal("an escaped comm can collide with a literal kernel name")
+		}
+		var data bytes.Buffer
+		encoder, err := perfetto.NewOnCPUEncoder(&data, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := nativeOnCPUWindow(t, []any{event}, 100, 0, encoder)
+		labels := window.Labels(&w.Aggregated, &w.Aggregated.Samples[0])
+		if labels[0].Name != types.ProfileLabelComm || labels[0].StringValue != tc.label {
+			t.Fatalf("summary comm for %q: %v", tc.raw, labels)
+		}
+		meta := oncpu.Metadata{TaskID: "test", HostID: "host", BootID: "boot", EndNS: event.KernelObservedNS}
+		if err := encoder.Finish(&meta); err != nil {
+			t.Fatal(err)
+		}
+		recording, err := perfetto.DecodeOnCPU(data.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		selection := query.OnCPUSelection{TimeBasis: "elapsed_ns", End: 6_000_000}
+		names, err := query.OnCPULabelValues(t.Context(), recording, selection, "comm")
+		if err != nil || !slices.Equal(names, []string{tc.label}) {
+			t.Fatalf("recording comm for %q: %q, %v", tc.raw, names, err)
+		}
+		selection.Labels = map[string]string{"comm": tc.label}
+		result, err := query.SelectOnCPU(t.Context(), recording, selection)
+		if err != nil || result.Flamegraph.Total != 10_000_000 {
+			t.Fatalf("select comm %q: %v, %v", tc.label, result, err)
+		}
+	}
+}
+
 func TestNativeOnCPUWindowReplay(t *testing.T) {
 	// Feed the same hits to two summary windows and a single recording.
 	// The last hit arrives before the first, and the TID changes across windows.
