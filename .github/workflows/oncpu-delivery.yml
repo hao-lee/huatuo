@@ -1,0 +1,147 @@
+name: OnCPU delivery checks
+on:
+  push:
+    branches: [profiler-oncpu-delivery-ci]
+permissions:
+  contents: read
+jobs:
+  recording:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [series, cuts, unit, race, es, platform, upstream, lint, runner-cut, runner]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate Huatuo test prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+      - name: Verify the delivery series in order
+        if: matrix.check == 'series'
+        run: |
+          base=ca09e19aa8b208ccca4247af7f061cb2d1da3783
+          tip=80ff9d94
+          git diff --exit-code "$tip" HEAD -- . ':!.github/workflows/oncpu-delivery.yml'
+          git diff --check "$base" "$tip"
+          failed=0
+          for rev in $(git rev-list --reverse "$base..$tip"); do
+            git switch --detach "$rev"
+            git log -1 --format='Checking %h %s'
+            mapfile -t packages < <(git diff --name-only "$base" "$rev" -- '*.go' | xargs -n1 dirname | sort -u | sed 's#^#./#')
+            if go test -run '^$' "${packages[@]}" ./cmd/huatuo-apiserver ./cmd/huatuo-bamai ./cmd/profiler ./internal/profiling/... ./core/autotracing > "$RUNNER_TEMP/build.log" 2>&1; then
+              echo "Compile PASS $rev"
+            else
+              cat "$RUNNER_TEMP/build.log"
+              echo "Compile FAIL $rev"
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Verify candidates with tests at each cut
+        if: matrix.check == 'cuts'
+        run: |
+          git switch --detach 1854c5dd
+          go test -count=1 ./cmd/huatuo-apiserver/handlers/... ./internal/job
+          echo 'Passed isolated context change'
+          git switch --detach 62b6e947
+          go test -count=1 ./cmd/profiler/provider ./internal/profiling/{aggregation,window,query,perfetto/...} ./pkg/profiling/... ./core/autotracing ./internal/profiling/formatter/...
+          echo 'Passed through query'
+          git switch --detach 5ba65812
+          go test -count=1 ./core/events ./core/autotracing ./cmd/profiler/... ./internal/profiling/... ./internal/toolstream/... ./cmd/irqtracing ./cmd/huatuo-bamai/config ./pkg/profiling/...
+          echo 'Passed native producer and Agent'
+          git switch --detach 80ff9d94
+          go test -count=1 ./cmd/huatuo-apiserver/... ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/... ./pkg/profiling/...
+          echo 'Passed platform services'
+      - name: Run Agent integration through the repository runner
+        if: matrix.check == 'runner' || matrix.check == 'runner-cut'
+        run: |
+          if [[ '${{ matrix.check }}' == 'runner-cut' ]]; then git switch --detach 5ba65812; fi
+          git log -1 --format='%h %s'
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          sudo sysctl -w vm.max_map_count=262144
+          sudo env PATH="$PATH" GOCACHE="$(go env GOCACHE)" GOFLAGS=-buildvcs=false bash integration/run.sh test_profiler_oncpu_recording.sh 2>&1 | tee "$RUNNER_TEMP/runner.log"
+          grep -E 'PASS: .*test_profiler_oncpu_recording' "$RUNNER_TEMP/runner.log"
+      - name: Verify API, job and profiling compatibility
+        if: matrix.check == 'unit'
+        run: |
+          go test -count=1 -v -run "TestSelectOnCPUClock|TestServiceBinding|TestNativeOnCPUPerfetto|TestRequestsContinue|TestRequestDecode" ./internal/profiling/query ./internal/toolstream ./cmd/profiler/provider
+          go test -count=1 ./internal/config ./internal/profiling ./internal/toolstream/... ./cmd/huatuo-bamai/config ./cmd/irqtracing ./core/events ./core/autotracing ./internal/profiling/formatter/... ./cmd/profiler/... ./internal/profiling/{profile,pipeline,oncpu} ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/... ./cmd/huatuo-apiserver/... ./internal/profiling/{aggregation,window,query,perfetto/...} ./pkg/profiling/...
+      - name: Race detection
+        if: matrix.check == 'race'
+        run: |
+          go test -race -count=1 ./internal/toolstream/...
+          go test -race -count=1 -run 'TestResultURL|TestBuildDashboardURL|TestPhysicalUsage|TestNewSelects|TestNewRecording|TestNativeOnCPU|TestRunOnCPU|TestOnCPU|TestSelectOnCPU|TestSelectMergeStacktracesUses|TestJobRequestContext|TestPublished|TestRecording|TestServerAPIError|Commit|TestToolstream' ./cmd/profiler/provider ./internal/profiling/{profile,pipeline} ./cmd/huatuo-apiserver/handlers/... ./internal/profiling/query ./pkg/profiling/store ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers
+      - name: Check impacted packages
+        if: matrix.check == 'lint'
+        run: |
+          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
+          golangci-lint run --config .golangci.yaml ./internal/profiling/{aggregation,oncpu,window,formatter/json} ./cmd/huatuo-apiserver/handlers/... ./internal/profiling/query ./internal/profiling/perfetto/... ./internal/job ./internal/nodeagent/profiling ./cmd/huatuo-bamai/handlers ./apis/v1/server ./integration/testdata/oncpu_recording ./internal/profiling/profile ./internal/toolstream/... ./internal/profiling/pipeline ./cmd/profiler/... ./pkg/profiling/...
+      - name: Exercise summary filtering and label metadata
+        if: matrix.check == 'upstream'
+        run: |
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          sudo sysctl -w vm.max_map_count=262144
+          failed=0
+          for suite in filters labels; do
+            echo "Starting dashboard test $suite"
+            if sudo bash -c '
+              source integration/env.sh
+              export HUATUO_BAMAI_ADDR=http://127.0.0.1:19704
+              export WAIT_HUATUO_APISERVER_TIMEOUT=15
+              bash "$1" || { tail -n 8 "$HUATUO_BAMAI_TEST_TMPDIR/apiserver.log" 2>/dev/null; exit 1; }
+            ' _ "integration/test_apiserver_profile_$suite.sh"; then
+              echo "Dashboard PASS $suite"
+            else
+              echo "Dashboard FAIL $suite"
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: Build the Agent and standalone integration test
+        if: matrix.check == 'es' || matrix.check == 'platform'
+        run: |
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          if [[ '${{ matrix.check }}' == 'es' ]]; then go test -race -c -o _output/bin/test-recording ./integration/testdata/oncpu_recording; fi
+      - name: Build platform and install browser driver
+        if: matrix.check == 'platform'
+        run: |
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          go build -o _output/bin/profiler ./cmd/profiler
+          mkdir -p _output/bpf
+          cp bpf/*.o _output/bpf/
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5
+          google-chrome --version
+          docker pull grafana/grafana-oss:12.0.3
+      - name: Run Agent and selected Elasticsearch integration
+        if: matrix.check == 'es' || matrix.check == 'platform'
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          if [[ '${{ matrix.check }}' == 'platform' ]]; then
+            sudo env HUATUO_BROWSER_EVIDENCE="$RUNNER_TEMP/evidence" "$RUNNER_TEMP/browser/bin/python" -u integration/testdata/oncpu_recording/verify_platform.py
+          else
+            sudo env HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 5m
+          fi
+      - name: Save Grafana views
+        if: always() && matrix.check == 'platform'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oncpu-browser
+          path: ${{ runner.temp }}/evidence/*.png
+          if-no-files-found: ignore
+          retention-days: 1
