@@ -280,13 +280,16 @@ func (s *RecordingStore) OnCPUInfo(ctx context.Context, taskID string) (*Recordi
 // SearchOnCPU visits only publications intersecting [start, end). Capture end
 // is inclusive. Blocks and captures without a wall-clock projection cannot match.
 func (s *RecordingStore) SearchOnCPU(ctx context.Context, filter *Filter, visit func([]RecordingInfo) error) error {
-	q := driver.Query{Limit: filter.Limit, BatchSize: 200, Filters: []driver.Filter{
-		{Field: "source", Op: driver.OpEq, Value: "native.oncpu"},
-		{Field: "version", Op: driver.OpEq, Value: 1},
-		{Field: "block_count", Op: driver.OpExists},
-		{Field: "time_range.start_unix_ns", Op: driver.OpLt, Value: filter.EndTime.UnixNano()},
-		{Field: "time_range.end_unix_ns", Op: driver.OpGte, Value: filter.StartTime.UnixNano()},
-	}}
+	q := driver.Query{
+		Limit: filter.Limit, BatchSize: 200,
+		Sorts: []driver.Sort{{Field: "time_range.start_unix_ns", Desc: true, UnmappedType: "long"}},
+		Filters: []driver.Filter{
+			{Field: "source", Op: driver.OpEq, Value: "native.oncpu"},
+			{Field: "version", Op: driver.OpEq, Value: 1},
+			{Field: "block_count", Op: driver.OpExists},
+			{Field: "time_range.start_unix_ns", Op: driver.OpLt, Value: filter.EndTime.UnixNano()},
+			{Field: "time_range.end_unix_ns", Op: driver.OpGte, Value: filter.StartTime.UnixNano()},
+		}}
 	if filter.Region != "" {
 		q.Filters = append(q.Filters, driver.Filter{Field: "region", Op: driver.OpEq, Value: filter.Region})
 	}

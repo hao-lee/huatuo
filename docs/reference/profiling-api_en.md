@@ -384,6 +384,9 @@ graph. Capture-wide losses cannot be assigned to individual intervals.
    endpoint takes `field` (region, hostname, container_id, profile_type or id),
    `from` and `to` in Unix milliseconds and upstream filters `region`,
    `hostname`, `scope`, `container_id` and `type`. It returns text/value pairs.
+   Discovery covers up to 5,000 distinct summary values and the 5,000 most
+   recent matching publications before checking Job ownership and scope.
+   Narrow the time range if an older capture is missing.
 5. Drag over the trend to recalculate the graph. **Labels** affect the graph
    only. The recording Pyroscope RPCs `SelectSeries` and `SelectMergeStacktraces`
    under `/v1/profiling/recordings/querier.v1.QuerierService/` require one

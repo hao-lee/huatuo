@@ -3071,6 +3071,10 @@ func TestOnCPUSelectionLabels(t *testing.T) {
 			t.Fatalf("pid %s: graph %v, %v", pid, graph, err)
 		}
 	}
+	empty := OnCPUSelection{TimeBasis: "elapsed_ns", Start: 11, End: 20}
+	if keys, err := OnCPULabelValues(t.Context(), r, empty, ""); err != nil || keys == nil || len(keys) != 0 {
+		t.Fatalf("expected an empty label list, got %#v, %v", keys, err)
+	}
 	sel.Labels["offcpu_reason"] = "blocked"
 	if sel.Validate() == nil {
 		t.Fatal("unsupported label ignored")
