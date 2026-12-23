@@ -361,24 +361,30 @@ GET /v1/profiling/{request_id}/results/recording/flamegraph?time_basis=elapsed_n
 
 ### 在 Grafana 拖选时间范围
 
-1. 仅在允许共享同一任务所有者身份的隔离 Grafana 中，给该普通用户授予
-   `POST /v1/profiling/recordings/**` 权限。把该用户的令牌作为 Grafana 的
-   `HUATUO_RECORDING_TOKEN` 环境变量。所有能查询此数据源的人都使用这一身份。
-   不要使用共享管理员令牌，也不要把 Dashboard 变量当作身份。多用户隔离部署仍需可信的逐用户身份传递。
-2. 使用 `build/docker/grafana/dashboards/continuous-profiling.json` 和原有汇总数据源。
-   启用录制时，额外将 `build/docker/grafana/recording/datasource.yaml` 放入数据源配置目录。
-   按部署调整 apiserver 地址和 `Grafana.DashboardBaseURL`。
-3. 打开终态任务详情的 `result_url`，展开 **OnCPU recording**。
-   链接填写独立的 **Recording ID**，初始范围按采集节点的时钟快照覆盖整段录制，包括首尾无命中的时段。
-   两区共享看板时间范围。原有 **Task ID** 和标签筛选仅作用于汇总区。
-   详情只读取发布记录，不加载数据块或查询主索引。发布记录缺失、查询失败或无法确定绝对时间范围时，保留任务状态并省略链接。
-   已发布的有效录制仍可下载或用 `elapsed_ns` 查询。列表不查链接。
-   在上方散点图横向拖选，下方火焰图按选区重新计算。
-
-内置 Pyroscope 数据源以 `application/proto` 向
-`/v1/profiling/recordings/querier.v1.QuerierService/` 下的 `SelectSeries` 和
-`SelectMergeStacktraces` 发送 POST。两者都只接受原生 CPU 样本和一个精确的
-`{id="<任务 UUID>"}` 条件，按任务归属校验。仅覆盖这两种查询，未实现通用 Pyroscope 浏览或发现接口。
+1. 在 Grafana 12 中安装 Infinity 3.4.1 和 Business Charts 7.2.2，加载 Continuous Profiling 看板和
+   `build/docker/grafana/datasources/` 内的数据源。新增的 Infinity 数据源
+   `huatuo-profile-options` 需要 `GET /v1/grafana/profiling/options` 权限。
+   这项权限允许列举集群的汇总元数据，覆盖自动触发的汇总。保留原有汇总与自动追踪的管理员数据源。
+2. 启用录制时，额外加载 `build/docker/grafana/recording/datasource.yaml`。
+   `huatuo-profile-options` 和 `huatuo-oncpu-recordings` 使用**同一普通任务所有者**。
+   在 `pyroscope.yaml` 中填写前者的令牌，后者通过 `HUATUO_RECORDING_TOKEN` 读取。
+   另授予 `GET /v1/profiling/recordings/labels` 和 `POST /v1/profiling/recordings/**`。
+   仅在所有查看者均可共用这一身份时共享凭据。按部署调整 apiserver 地址和 `Grafana.DashboardBaseURL`。
+3. 启动 Agent 前应用[明细索引映射](../configuration/fine-grained-recordings.json)。
+   已有严格映射需增加 `region`、`hostname` 两个 keyword 字段。Agent 只在发布记录写入这两个字段。
+   范围、容器和归属取自持久化任务。ES 刷新后即可列举有主机身份和可靠绝对时间的已发布录制。
+   无法对齐绝对时间的录制仍可下载和用相对时间查询。
+4. 依次选时间、**Region**、**Node**、**Scope**、**Container ID**、**Profile type**、**Task ID**，
+   或打开任务详情的 `result_url`。**OnCPU · Recording** 列出与时间范围相交的可读录制，趋势显示每桶的采样 CPU 时间。
+   **OnCPU · Summary** 和 **OffCPU · Summary** 显示汇总窗口数和采集丢样数。其他类型保留原 ID。
+   `native.oncpu` 是看板的录制选项值，底层仍使用原 CPU 类型 ID。
+   选项接口接收 `field`（region、hostname、container_id、profile_type、id）、Unix 毫秒 `from` 和 `to`
+   及上级条件 `region`、`hostname`、`scope`、`container_id`、`type`，返回 text/value 列表。
+5. 在趋势图横向拖选，火焰图随选区更新。**Labels** 只筛选火焰图。
+   录制数据源通过 `/v1/profiling/recordings/querier.v1.QuerierService/` 下的
+   `SelectSeries` 与 `SelectMergeStacktraces` 查询单个精确任务 UUID。
+   火焰图还接受 `comm`、`pid`、`cpu` 精确匹配。标签接口用 `query` 传选择器，
+   `start` 和 `end` 传毫秒范围，指定 `label` 时返回该标签的可选值。每次读取都核对任务访问权。
 
 选区为 Unix 毫秒半开区间。上图将每个非空桶的采样 CPU 纳秒数相加，横坐标为桶起点。
 步长按请求的秒数向上取整到毫秒，每次至多一万个桶。空白无法证明 CPU 空闲。
