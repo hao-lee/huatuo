@@ -75,7 +75,7 @@
 						"axisSoftMin": 0,
 						"barAlignment": 0,
 						"barWidthFactor": 0.6,
-						"drawStyle": "line",
+						"drawStyle": "points",
 						"fillOpacity": 0,
 						"gradientMode": "none",
 						"hideFrom": {
@@ -89,11 +89,11 @@
 							"fill": "solid"
 						},
 						"lineWidth": 1,
-						"pointSize": 8,
+						"pointSize": 5,
 						"scaleDistribution": {
 							"type": "linear"
 						},
-						"showPoints": "auto",
+						"showPoints": "always",
 						"spanNulls": false,
 						"stacking": {
 							"group": "A",
@@ -127,6 +127,18 @@
 						},
 						"properties": [
 							{
+								"id": "custom.drawStyle",
+								"value": "line"
+							},
+							{
+								"id": "custom.showPoints",
+								"value": "auto"
+							},
+							{
+								"id": "custom.pointSize",
+								"value": 8
+							},
+							{
 								"id": "unit",
 								"value": "short"
 							},
@@ -142,6 +154,18 @@
 							"options": "Sum profile_data.metrics.dropped_samples.collection"
 						},
 						"properties": [
+							{
+								"id": "custom.drawStyle",
+								"value": "line"
+							},
+							{
+								"id": "custom.showPoints",
+								"value": "auto"
+							},
+							{
+								"id": "custom.pointSize",
+								"value": 8
+							},
 							{
 								"id": "unit",
 								"value": "short"
@@ -223,7 +247,7 @@
 			],
 			"title": "${trend_source:text}",
 			"type": "timeseries",
-			"description": "Select a range to recompute the flame graph. Recording buckets sum sampled CPU time matching the selected labels. Summary buckets count uploaded windows and collection drops.",
+			"description": "Select a range to recompute the flame graph. Each recording point sums sampled CPU time matching the selected labels in one bucket. Only nonempty buckets have points. Summary buckets count uploaded windows and collection drops.",
 			"interval": "1ms"
 		},
 		{

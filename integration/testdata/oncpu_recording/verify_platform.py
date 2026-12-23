@@ -12,6 +12,7 @@ protobuf. Requires an isolated Elasticsearch on 127.0.0.1:19200 and free ports
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -77,7 +78,7 @@ def wait_ready(url, token=None, status=200):
 def process(*args, cwd=None):
     child = subprocess.Popen(args, cwd=cwd, stdout=subprocess.DEVNULL if args[0] == 'yes' else None)
     try:
-        yield
+        yield child
     finally:
         child.terminate()
         child.wait(timeout=30)
@@ -129,7 +130,7 @@ Permissions = ["/v1/profiling", "/v1/profiling/**"]
 {storage}''')
 
 
-def job(kind='recording', stop=False, outcome='completed', owner='owner', mode='oncpu'):
+def job(kind='recording', stop=False, outcome='completed', owner='owner', mode='oncpu', pause_writer=None):
     body = dict(hostname=NODE, duration_seconds=30 if stop else 5,
                 scope='host', type='cpu', language='c', mode=mode)
     if kind is not None:
@@ -142,6 +143,15 @@ def job(kind='recording', stop=False, outcome='completed', owner='owner', mode='
         current = api(path, token=owner)['data']
         if current['status'] == 'terminal':
             break
+        if pause_writer is not None and current['status'] == 'running':
+            # Leave an observable gap between two bursts of the same process.
+            time.sleep(1.75)
+            pause_writer.send_signal(signal.SIGSTOP)
+            try:
+                time.sleep(.55)
+            finally:
+                pause_writer.send_signal(signal.SIGCONT)
+            pause_writer = None
         if stop and current['status'] == 'running':
             time.sleep(2)
             api(path + '/stop', 'POST', token=owner)
@@ -436,7 +446,10 @@ def verify_browser(page, item, foreign):
     match = ',comm="yes"'
     lo, hi, filtered, stamps = inspect(lambda: pick_comm('yes'), 'filtered', match)
     assert (lo, hi) == (start, end) and filtered <= selected
-    middle = stamps[len(stamps) // 2]
+    gap = max(b - a for a, b in zip(stamps, stamps[1:]))
+    assert gap >= 500, gap
+    print('Gap between filtered buckets (ms)', gap, flush=True)
+    middle = stamps[len(stamps) // 4]
     lo, hi, narrow, _ = inspect(lambda: drag(middle - 20, middle + 20), 'narrow', match)
     assert start < lo < hi < end and 0 < narrow < filtered
     assert 25 <= hi - lo <= 55, (lo, hi)
@@ -464,7 +477,7 @@ def run(work):
         wait_ready(API, 'owner')
         print('apiserver ready', flush=True)
         with process(BINS / 'huatuo-bamai', '--config-dir', work, '--disable-kubelet', '--region', 'test',
-                     '--tools-bin-dir', BINS, '--bpf-dir', BINS.parent / 'bpf', cwd=BINS.parent), process('yes'):
+                     '--tools-bin-dir', BINS, '--bpf-dir', BINS.parent / 'bpf', cwd=BINS.parent), process('yes') as writer:
             wait_ready(f'http://{NODE}:19704/readyz', status=204)
             api('', 'POST', dict(hostname=NODE, duration_seconds=5, scope='host',
                                  type='cpu', language='c', mode='offcpu', result_kind='recording'), status=400)
@@ -472,7 +485,7 @@ def run(work):
                 api('', 'POST', dict(hostname=NODE, duration_seconds=5, scope='host',
                                      type='cpu', language='c', mode='oncpu', result_kind=invalid), status=400)
             with blocked(MAIN, 'write'):
-                only_trace = job()
+                only_trace = job(pause_writer=writer)
             verify_recording(only_trace)
             verify_recording(job())
             with blocked(RECORDINGS, 'write'):
