@@ -218,6 +218,7 @@ func recordingError(ctx context.Context, currentJob *job.Job, err error) error {
 }
 
 type recordingSource interface {
+	SearchOnCPU(ctx context.Context, filter *profilingstore.Filter, visit func([]profilingstore.RecordingInfo) error) error
 	OnCPUInfo(ctx context.Context, taskID string) (*profilingstore.RecordingInfo, error)
 	ReadOnCPULimited(ctx context.Context, taskID string, maxBytes int64) ([]byte, error)
 }

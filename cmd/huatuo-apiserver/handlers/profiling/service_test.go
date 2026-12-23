@@ -611,6 +611,10 @@ func (s *publicationSource) OnCPUInfo(_ context.Context, id string) (*profilings
 // Hold reads and calculations independently so overlaps do not depend on timing.
 type recordingReadFunc func(context.Context, string) ([]byte, error)
 
+func (recordingReadFunc) SearchOnCPU(context.Context, *profilingstore.Filter, func([]profilingstore.RecordingInfo) error) error {
+	panic("direct lookup must not scan publications")
+}
+
 func (recordingReadFunc) OnCPUInfo(context.Context, string) (*profilingstore.RecordingInfo, error) {
 	panic("selection should load the recording directly")
 }

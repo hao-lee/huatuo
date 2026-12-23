@@ -181,11 +181,20 @@ func (s *Store) ListByTracerID(
 }
 
 // Values returns distinct indexed values matching filter.
-func (s *Store) Values(
-	ctx context.Context,
-	filter *Filter,
-	field string,
-) ([]string, error) {
+func (s *Store) Values(ctx context.Context, filter *Filter, field string) ([]string, error) {
+	return s.values(ctx, filter, field, profileTimestamp(filter))
+}
+
+// UploadedValues uses the same upload range for every dashboard filter,
+// including the task picker after a physical usage profile is selected.
+func (s *Store) UploadedValues(ctx context.Context, filter *Filter, field string) ([]string, error) {
+	if filter != nil && filter.Window != nil {
+		return nil, fmt.Errorf("%w: upload range cannot use an observation window", driver.ErrInvalidQuery)
+	}
+	return s.values(ctx, filter, field, types.DocumentFieldUploadedTimestamp)
+}
+
+func (s *Store) values(ctx context.Context, filter *Filter, field, timestampField string) ([]string, error) {
 	if s == nil || s.store == nil {
 		return nil, errors.New("profile storage is not initialized")
 	}
@@ -199,21 +208,26 @@ func (s *Store) Values(
 	return s.store.Values(
 		ctx,
 		normalizedField+".keyword",
-		buildAggregationQuery(filter),
+		buildAggregationQuery(filter, timestampField),
 		normalizeValuesSize(filter),
 	)
 }
 
+// Live snapshots are selected by observation time, independent of delivery lag.
+func profileTimestamp(filter *Filter) string {
+	if filter != nil && (filter.Window != nil || filter.ProfileType == profiling.ProfileTypePhysicalUsage) {
+		return types.DocumentFieldStartedTimestamp
+	}
+	return types.DocumentFieldUploadedTimestamp
+}
+
 func buildSearchQuery(filter *Filter) driver.Query {
-	query := buildAggregationQuery(filter)
+	timestampField := profileTimestamp(filter)
+	query := buildAggregationQuery(filter, timestampField)
 	if filter != nil {
 		query.Limit = filter.Limit
 		query.BatchSize = filter.BatchSize
 		query.Offset = filter.Offset
-	}
-	timestampField := types.DocumentFieldUploadedTimestamp
-	if filter != nil && (filter.Window != nil || filter.ProfileType == profiling.ProfileTypePhysicalUsage) {
-		timestampField = types.DocumentFieldStartedTimestamp
 	}
 	query.Sorts = []driver.Sort{{
 		Field:        timestampField,
@@ -223,7 +237,7 @@ func buildSearchQuery(filter *Filter) driver.Query {
 	return query
 }
 
-func buildAggregationQuery(filter *Filter) driver.Query {
+func buildAggregationQuery(filter *Filter, timestampField string) driver.Query {
 	query := driver.Query{Filters: []driver.Filter{{
 		Field: types.DocumentFieldTracerType + ".keyword",
 		Op:    driver.OpEq,
@@ -231,11 +245,6 @@ func buildAggregationQuery(filter *Filter) driver.Query {
 	}}}
 	if filter == nil {
 		return query
-	}
-	// Live snapshots are selected by observation time, independent of delivery lag.
-	timestampField := types.DocumentFieldUploadedTimestamp
-	if filter.Window != nil || filter.ProfileType == profiling.ProfileTypePhysicalUsage {
-		timestampField = types.DocumentFieldStartedTimestamp
 	}
 	if filter.Window != nil {
 		query.Filters = append(
