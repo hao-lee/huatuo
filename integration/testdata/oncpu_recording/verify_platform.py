@@ -283,6 +283,8 @@ def verify_discovery(page, item, offcpu, foreign):
 
     http(endpoint + urlencode(dict(whole, field='region')), token='other', status=403)
     assert options('hostname', region='nonexistent') == []
+    assert options('hostname', region='') == []
+    assert options('id', type='') == []
     assert options('profile_type', region='test', hostname=NODE, scope='container') == []
     assert options('id', type='native.oncpu', scope='host', hostname='missing') == []
     available = options('id', type='native.oncpu', region='test', hostname=NODE, scope='host')
@@ -331,6 +333,24 @@ def verify_discovery(page, item, offcpu, foreign):
         page.locator('[data-griditem-key="grid-item-2"] .u-over').first.wait_for()
         print('Switched', choice, selected['labelSelector'], flush=True)
     print('Single-panel selection and filter reset OK', flush=True)
+
+    # No container profiles were collected. A blank Task ID must not
+    # produce an unconstrained summary request or replay the host selection.
+    reads = []
+    def track(request):
+        if '/api/ds/query' in request.url:
+            uid = request.post_data_json['queries'][0]['datasource']['uid']
+            if uid in ('huatuo-bamai-es', 'huatuo-apiserver-pyroscope', 'huatuo-oncpu-recordings'):
+                reads.append(uid)
+    page.on('request', track)
+    try:
+        page.get_by_text('Scope', exact=True).first.locator('..').get_by_role('combobox').click()
+        page.get_by_text('container', exact=True).last.click()
+        page.get_by_text('No profiles in this scope and time range', exact=True).first.wait_for()
+        assert not reads, reads
+    finally:
+        page.remove_listener('request', track)
+    print('Empty scope does not query any profile data source', flush=True)
 
 
 def verify_browser(page, item, foreign):
