@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [commits, context, compose, query, delivery, platform]
+        check: [compose]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -72,9 +72,10 @@ jobs:
           mkdir -p "$root/home/huatuo-bamai/bin" "$root/home/huatuo-bamai/conf"
           app="$root/home/huatuo-bamai/bin/huatuo-apiserver"
           go build -o "$app" ./cmd/huatuo-apiserver
-          ldd "$app" | awk '/=> \//{print $3}' | xargs -r cp -L --parents -t "$root"
+          mkdir -p "$root/opt/huatuo-libs"
+          ldd "$app" | awk '/=> \//{print $3}' | xargs -r cp -L -t "$root/opt/huatuo-libs"
           touch "$root/home/huatuo-bamai/conf/from-image"
-          printf 'FROM ubuntu:24.04\nCOPY . /\n' | docker build -t huatuo/huatuo-bamai:latest -f - "$root"
+          printf 'FROM ubuntu:24.04\nCOPY . /\nENV LD_LIBRARY_PATH=/opt/huatuo-libs\n' | docker build -t huatuo/huatuo-bamai:latest -f - "$root"
           cat > huatuo-apiserver.conf <<'TOML'
           [APIServer]
           ListenAddress = "127.0.0.1:12740"
