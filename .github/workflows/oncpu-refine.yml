@@ -1,0 +1,125 @@
+name: OnCPU refinement checks
+on:
+  push:
+    branches: [profiler-oncpu-refine-ci]
+permissions:
+  contents: read
+jobs:
+  recording:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [tests, race, bench, lint, platform, es]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate Huatuo test prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+      - name: Reproduce before the fix and exercise the new API
+        if: matrix.check == 'tests'
+        run: |
+          files=(cmd/huatuo-apiserver/handlers/{profile_options.go,profiling/options.go})
+          git restore --source=aecc7d1f -- "${files[@]}"
+          if go test -count=1 -v -run '^TestDashboardOptions$' ./integration/testdata/oncpu_recording > "$RUNNER_TEMP/before.log" 2>&1; then
+            echo 'regression checks did not detect previous implementation'
+            exit 1
+          fi
+          grep -F 'FAIL: TestDashboardOptions/one_nanosecond_apart' "$RUNNER_TEMP/before.log"
+          grep -F 'FAIL: TestDashboardOptions/both_failed' "$RUNNER_TEMP/before.log"
+          git restore --source=HEAD -- "${files[@]}"
+          go test -count=1 -v -run '^TestDashboardOptions$' ./integration/testdata/oncpu_recording
+          go test -count=1 ./cmd/huatuo-apiserver/handlers/... ./internal/job ./cmd/profiler/... ./internal/profiling/... ./pkg/profiling/...
+      - name: Check concurrency across the HTTP, profile and Job paths
+        if: matrix.check == 'race'
+        run: |
+          go test -race -count=1 -v -run '^TestDashboardOptions$' ./integration/testdata/oncpu_recording
+          go test -race -count=1 -run 'TestNativeOnCPU|TestRunOnCPU|TestOnCPU|TestSelectOnCPU|TestJobRequestContext|TestRecording|TestPublished|TestAggregator' ./cmd/profiler/provider ./internal/profiling/{profile,pipeline,query,aggregation} ./cmd/huatuo-apiserver/handlers/... ./pkg/profiling/store ./internal/job
+      - name: Compare live and replayed 256-hit batches on the same worker
+        if: matrix.check == 'bench'
+        run: |
+          files=(internal/profiling/{aggregation/sample,oncpu/oncpu,pipeline/oncpu,query/oncpu}.go)
+          cd "$GITHUB_WORKSPACE"
+          for version in before after; do
+            ref=HEAD
+            if [[ $version == before ]]; then ref=aecc7d1f; fi
+            git restore --source="$ref" -- "${files[@]}"
+            go test -c -o "$RUNNER_TEMP/$version-live" ./cmd/profiler/provider
+            go test -c -o "$RUNNER_TEMP/$version-selected" ./internal/profiling/query
+          done
+          git diff --exit-code -- "${files[@]}"
+          if go list -deps ./internal/profiling/aggregation | grep -x 'github.com/ccfos/huatuo/internal/profiling/oncpu'; then exit 1; fi
+          for version in before after after before before after after before before after after before before after after before; do
+            for path in live selected; do
+              "$RUNNER_TEMP/$version-$path" -test.run '^$' -test.bench '^Benchmark(NativeOnCPUHandoff|OnCPUSelectedBatch)$' -test.benchmem -test.benchtime 400ms | tee -a "$RUNNER_TEMP/$version.log"
+            done
+          done
+          cd "$RUNNER_TEMP"
+          python3 - <<'PY'
+          import re, statistics
+          for label in ('NativeOnCPUHandoff','OnCPUSelectedBatch'):
+              for version in ('before','after'):
+                  lines=open(version+'.log').read()
+                  rows=re.findall(r'Benchmark'+label+r'(?:-\d+)?\s+\d+\s+([\d.]+) ns/op\s+(\d+) B/op\s+(\d+) allocs/op',lines)
+                  assert len(rows)==8, rows
+                  med=[statistics.median(map(float,col)) for col in zip(*rows)]
+                  print('BATCH',label,version,'median ns/op B/op allocs/op',med)
+                  if version=='before':
+                      baseline=med
+                  else:
+                      assert med[2] <= baseline[2], (label,baseline,med)
+          PY
+      - name: Lint changed packages
+        if: matrix.check == 'lint'
+        run: |
+          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
+          golangci-lint run --config .golangci.yaml ./cmd/huatuo-apiserver/handlers/... ./integration/testdata/oncpu_recording ./internal/profiling/{aggregation,oncpu,pipeline,query}
+      - name: Build the Agent and standalone integration test
+        if: matrix.check == 'es' || matrix.check == 'platform'
+        run: |
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          if [[ '${{ matrix.check }}' == 'es' ]]; then go test -race -c -o _output/bin/test-recording ./integration/testdata/oncpu_recording; fi
+      - name: Build platform and install browser driver
+        if: matrix.check == 'platform'
+        run: |
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          go build -o _output/bin/profiler ./cmd/profiler
+          mkdir -p _output/bpf
+          cp bpf/*.o _output/bpf/
+          python3 -m venv "$RUNNER_TEMP/browser"
+          "$RUNNER_TEMP/browser/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5
+          google-chrome --version
+          docker pull grafana/grafana-oss:12.0.3
+      - name: Run Agent and selected Elasticsearch integration
+        if: matrix.check == 'es' || matrix.check == 'platform'
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          if [[ '${{ matrix.check }}' == 'platform' ]]; then
+            sudo env HUATUO_BROWSER_EVIDENCE="$RUNNER_TEMP/evidence" "$RUNNER_TEMP/browser/bin/python" -u integration/testdata/oncpu_recording/verify_platform.py
+          else
+            sudo env HUATUO_TEST_AGENT="$PWD/_output/bin/huatuo-bamai" HUATUO_TEST_ES=http://127.0.0.1:19200 "$PWD/_output/bin/test-recording" -test.v -test.timeout 5m
+          fi
+      - name: Save Grafana views
+        if: always() && matrix.check == 'platform'
+        uses: actions/upload-artifact@v4
+        with:
+          name: oncpu-browser
+          path: ${{ runner.temp }}/evidence/*.png
+          if-no-files-found: ignore
+          retention-days: 1
