@@ -263,12 +263,12 @@ def grafana(work):
         subprocess.run(['docker', 'rm', '-f', container], check=True)
 
 
-def panel_query(uid, kind):
+def panel_query(uid, kind=None):
     def matches(response):
         if '/api/ds/query' not in response.url:
             return False
         query = response.request.post_data_json['queries'][0]
-        return query.get('datasource', {}).get('uid') == uid and query.get('queryType') == kind
+        return query.get('datasource', {}).get('uid') == uid and (kind is None or query.get('queryType') == kind)
     return matches
 
 
@@ -335,19 +335,36 @@ def verify_discovery(page, item, offcpu, foreign):
     points = buckets.value.json()['results']['A']['frames'][0]['data']['values'][1]
     assert 0 < filtered == sum(points) <= unfiltered
     print('Selected comm=yes', filtered, 'of', unfiltered, flush=True)
+    windows = panel_query('huatuo-bamai-es')
+    panel = page.locator('[data-griditem-key="grid-item-2"]').first
     for choice, matcher in [('OffCPU · Summary', summary), ('OnCPU · Summary', summary), ('OnCPU · Recording', recording)]:
         page.get_by_text('Profile type', exact=True).first.locator('..').get_by_role('combobox').click()
-        with page.expect_response(matcher) as graph:
+        series = windows if matcher is summary else trend
+        with page.expect_response(matcher) as graph, page.expect_response(series) as chart:
             page.get_by_text(choice, exact=True).last.click()
         result = graph.value
         assert result.ok, result.text()[:800]
+        assert chart.value.ok, chart.value.text()[:800]
         selected = result.request.post_data_json['queries'][0]
         assert ',comm=' not in selected['labelSelector'], selected
         assert selected['profileTypeId'] == (off if choice.startswith('Off') else PROFILE)
         if choice.startswith('Off'):
             assert offcpu['request_id'] in selected['labelSelector']
-        assert result.json()['results']['A']['frames'][0]['data']['values'][1][0] > 0
-        page.locator('[data-griditem-key="grid-item-2"] .u-over').first.wait_for()
+        total = result.json()['results']['A']['frames'][0]['data']['values'][1][0]
+        assert total > 0
+        frames = chart.value.json()['results']['A']['frames']
+        target = chart.value.request.post_data_json['queries'][0]
+        if matcher is summary:
+            # A failed switch can leave the last recording visible under the new title.
+            task = selected['labelSelector'].split(',id="')[1].split('"')[0]
+            assert task in target['query'].replace('\\', ''), target
+            assert any(sum(v or 0 for v in f['data']['values'][1]) > 0 for f in frames), frames
+            for legend in ('Profiling windows', 'Dropped samples (collection)'):
+                panel.get_by_text(legend, exact=True).first.wait_for()
+        else:
+            assert target['labelSelector'] == selected['labelSelector']
+            assert sum(frames[0]['data']['values'][1]) == total
+        panel.locator('.u-over').first.wait_for()
         if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
             page.get_by_role('button', name='Filter comm', exact=True).wait_for()
             page.wait_for_timeout(600)

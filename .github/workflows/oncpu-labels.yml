@@ -46,38 +46,6 @@ jobs:
           "$RUNNER_TEMP/browser/bin/pip" install -q playwright==1.51.0 protobuf==5.29.5
           google-chrome --version
           docker pull grafana/grafana-oss:12.0.3
-      - name: Inspect dashboard trend queries while switching profile types
-        if: matrix.check == 'platform'
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path('integration/testdata/oncpu_recording/verify_platform.py')
-          source = p.read_text()
-          inspect = """
-              def inspect_response(response):
-                  if '/api/ds/query' in response.url:
-                      query = response.request.post_data_json['queries'][0]
-                      if query.get('datasource', {}).get('uid') == 'huatuo-bamai-es':
-                          print('ES TREND', query, response.status, response.text()[:1300], flush=True)
-                  elif 'msearch' in response.url:
-                      print('ES MSEARCH', response.request.post_data[:1500], response.status, response.text()[:800], flush=True)
-              page.on('response', inspect_response)
-              page.on('pageerror', lambda exc: print('Page error', str(exc)[:500], flush=True))
-              page.on('console', lambda msg: print('Console error', msg.text[:500], flush=True) if msg.type == 'error' else None)
-              print('Timestamp mapping', http(ES + MAIN + '/_mapping/field/uploaded_timestamp'), flush=True)
-          """
-          source = source.replace('def verify_discovery(page, item, offcpu, foreign):', 'def verify_discovery(page, item, offcpu, foreign):' + inspect)
-          source = source.replace('            page.wait_for_timeout(600)', '''            page.wait_for_timeout(1000)
-                      panel = page.locator('[data-griditem-key="grid-item-2"]').first
-                      print('TREND METADATA', panel.evaluate("""el => [...el.querySelectorAll('[aria-label],[title],[data-testid]')].slice(0,16).map(e => [e.title,e.ariaLabel,e.dataset.testid])"""), flush=True)
-                      warning = panel.locator('[aria-label*="error" i], [data-testid*="error" i], [aria-label*="alert" i], [data-testid*="alert" i]').first
-                      if warning.count():
-                          warning.hover(timeout=3000)
-                          page.wait_for_timeout(600)
-                          print('TREND WARNING', page.locator('body').inner_text()[-1300:], flush=True)''')
-          p.write_text(source)
-          compile(source, str(p), 'exec')
-          PY
       - name: Run Agent and selected Elasticsearch integration
         if: matrix.check == 'es' || matrix.check == 'platform'
         run: |
