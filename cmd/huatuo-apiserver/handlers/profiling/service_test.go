@@ -212,7 +212,7 @@ func TestBuildDashboardURL(t *testing.T) {
 	newJob := func(scope observation.Scope, profileType profilingdomain.Type) *job.Job {
 		return &job.Job{
 			ID:          "job-1",
-			Hostname:    "node+1&debug",
+			Hostname:    "127.0.0.1",
 			Scope:       scope,
 			ContainerID: "container+1&debug",
 			CreatedAt:   base,
@@ -281,7 +281,10 @@ func TestBuildDashboardURL(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := buildDashboardURL(tt.baseURL, tt.input, "example", "process_offcpu:offcpu:nanoseconds:offcpu:nanoseconds")
+			got := buildDashboardURL(tt.baseURL, tt.input, &profilequery.Selector{DocumentFilter: profilingstore.Filter{
+				Region: "example", Hostname: "node+1&debug", ProfileType: profilingdomain.ProfileTypeOffCpuSample,
+				StartTime: base, EndTime: base.Add(time.Minute + time.Second),
+			}})
 			if tt.wantPath == "" {
 				if got != nil {
 					t.Fatalf("buildDashboardURL() = %q, want nil", *got)
@@ -385,7 +388,7 @@ func TestNormalizeResultStoreErrorHidesBackend(t *testing.T) {
 }
 
 func TestResultURLHidesStorageFailures(t *testing.T) {
-	for _, field := range []string{"region", "profile_type"} {
+	for _, field := range []string{"region", "hostname", "profile_type"} {
 		backendField := field
 		if field == "profile_type" {
 			backendField = "profile_data.profile_type"
@@ -483,7 +486,7 @@ func TestRecordingURL(t *testing.T) {
 	task := &job.Job{
 		ID: "task", Scope: observation.ScopeTypeHost, CreatedAt: time.Unix(100, 0), EndedAt: time.Unix(103, 0),
 		Status: job.StatusTerminal, Terminal: &job.TerminalResult{},
-		Spec: job.Spec{Profiling: &profilingdomain.Spec{ResultKind: profilingdomain.ResultRecording}},
+		Spec: job.Spec{Profiling: &profilingdomain.Spec{Type: profilingdomain.TypeCPU, ResultKind: profilingdomain.ResultRecording}},
 	}
 	source := &publicationSource{bounds: &profilingdomain.RecordingTimeRange{StartUnixNS: 14_000_000_001, EndUnixNS: 17_000_000_000}}
 	s := &Service{dashboardBaseURL: "https://grafana.example/team/d", recordings: newRecordingReader(source)}
@@ -557,7 +560,7 @@ func TestRecordingURLCoversCapture(t *testing.T) {
 		task := &job.Job{
 			ID: meta.TaskID, Scope: observation.ScopeTypeHost, CreatedAt: time.Unix(100+shift, 0), EndedAt: time.Unix(107+shift, 0),
 			Status: job.StatusTerminal, Terminal: &job.TerminalResult{},
-			Spec: job.Spec{Profiling: &profilingdomain.Spec{ResultKind: profilingdomain.ResultRecording}},
+			Spec: job.Spec{Profiling: &profilingdomain.Spec{Type: profilingdomain.TypeCPU, ResultKind: profilingdomain.ResultRecording}},
 		}
 		link, err := s.ResultURL(t.Context(), task)
 		if err != nil || link == nil {

@@ -169,16 +169,10 @@ func (s *Service) recordingURL(ctx context.Context, j *job.Job) *string {
 	if bounds == nil || bounds.EndUnixNS/ms >= math.MaxInt64/ms {
 		return nil
 	}
-	view, err := profilequery.BuildViewURL(s.dashboardBaseURL, profilequery.ViewPanelContinuousProfiling, &profilequery.Selector{
-		DocumentFilter: profilingstore.Filter{
-			Region: info.Region, Hostname: info.Hostname, Scope: j.Scope, ContainerID: j.ContainerID, TracerID: j.ID,
-			ProfileType: profilequery.OnCPURecordingView, StartTime: time.UnixMilli(bounds.StartUnixNS / ms), EndTime: time.UnixMilli(bounds.EndUnixNS/ms + 1),
-		},
-	})
-	if err != nil || view == "" {
-		return nil
-	}
-	return &view
+	return buildDashboardURL(s.dashboardBaseURL, j, &profilequery.Selector{DocumentFilter: profilingstore.Filter{
+		Region: info.Region, Hostname: info.Hostname, ProfileType: profilequery.OnCPURecordingView,
+		StartTime: time.UnixMilli(bounds.StartUnixNS / ms), EndTime: time.UnixMilli(bounds.EndUnixNS/ms + 1),
+	}})
 }
 
 func (s *Service) withRecordingSelection(
