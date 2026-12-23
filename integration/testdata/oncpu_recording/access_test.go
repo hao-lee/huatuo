@@ -22,9 +22,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -392,5 +394,132 @@ func checkSelectionError(t *testing.T, body []byte, want apiv1.ErrorCode) {
 	var result apiv1.ErrorResponse
 	if err := json.Unmarshal(body, &result); err != nil || result.Error.Code != want {
 		t.Fatalf("expected %s, got %s (%v)", want, body, err)
+	}
+}
+
+// Probe current HTTP responses without changing the application. Both jobs belong to the same owner.
+func TestAuditDashboardDiscovery(t *testing.T) {
+	ctx := t.Context()
+	dsn := filepath.Join(t.TempDir(), "jobs.db")
+	policy := job.Policy{MaxJobsPerHost: 10, MaxTotalJobs: 10}
+	jobs, err := job.NewManager(ctx, resultNode{}, &job.ManagerConfig{
+		StoreDSN: dsn, ProfilingPolicy: policy, TracingPolicy: policy,
+		StatusPollInterval: 20 * time.Millisecond, PendingTimeout: time.Minute,
+		CompletionGracePeriod: time.Minute, NodeUnavailableGracePeriod: time.Second, JobRetentionPeriod: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := jobs.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	create := func(host string, kind profiling.ResultKind) string {
+		t.Helper()
+		j, err := jobs.Create(ctx, &job.CreateRequest{
+			UserID: "owner", Hostname: host, Duration: time.Minute, Scope: observation.ScopeTypeHost,
+			Spec: job.Spec{Profiling: &profiling.Spec{
+				Type: profiling.TypeCPU, Language: profiling.LanguageC,
+				Mode: profiling.ModeOnCPU, ResultKind: kind,
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j.ID
+	}
+	ids := []string{create("probe", profiling.ResultRecording), create("probe", profiling.ResultRecording)}
+	slices.Sort(ids)
+	newer, older := ids[0], ids[1]
+	t.Logf("Expected newest %s at 1.900, older %s at 1.100", newer, older)
+	hit := func(id string, ms int64) map[string]any {
+		return map[string]any{"_id": id + ":native.oncpu:1:published", "_index": "recordings",
+			"_source": map[string]any{"source": "native.oncpu", "version": 1, "task_id": id,
+				"region": "lab", "hostname": "probe", "block_count": 1, "total_bytes": 1, "sha256": strings.Repeat("1", 64),
+				"time_range": map[string]int64{"start_unix_ns": ms * 1000000, "end_unix_ns": (ms + 5000) * 1000000}}}
+	}
+	var scenario atomic.Value
+	scenario.Store("ok")
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Elastic-Product", "Elasticsearch")
+		mode := scenario.Load().(string)
+		switch r.URL.Path {
+		case "/":
+			io.WriteString(w, `{"version":{"number":"8.15.5"}}`)
+		case "/summaries/_search":
+			if mode == "summary-down" || mode == "both-down" {
+				io.WriteString(w, `{"timed_out":true,"_shards":{"failed":0},"aggregations":{"sterms#terms":{"buckets":[{"key":"summary-host","doc_count":1}]}}}`)
+			} else {
+				io.WriteString(w, `{"timed_out":false,"_shards":{"failed":0},"aggregations":{"sterms#terms":{"buckets":[{"key":"summary-host","doc_count":1}]}}}`)
+			}
+		case "/recordings/_search":
+			rows := []any{hit(newer, 1900), hit(older, 1100)}
+			if mode == "different-seconds" {
+				rows = []any{hit(newer, 2100), hit(older, 1100)}
+			}
+			if mode == "timeout-empty" {
+				rows = nil
+			}
+			if mode == "timeout-hits" || mode == "failed-shard" || mode == "both-down" || mode == "scroll-failed" {
+				rows = []any{hit(older, 1100)}
+			}
+			failed := 0
+			if mode == "failed-shard" {
+				failed = 1
+			}
+			json.NewEncoder(w).Encode(map[string]any{"_scroll_id": "probe", "timed_out": strings.HasPrefix(mode, "timeout") || mode == "both-down",
+				"_shards": map[string]int{"failed": failed}, "hits": map[string]any{"hits": rows}})
+		case "/_search/scroll":
+			if r.Method == "DELETE" {
+				io.WriteString(w, `{"succeeded":true,"num_freed":1}`)
+			} else if mode == "scroll-failed" {
+				http.Error(w, `{"error":{"type":"search_context_missing_exception","reason":"next page unavailable"}}`, 400)
+			} else {
+				io.WriteString(w, `{"_scroll_id":"probe","timed_out":false,"_shards":{"failed":0},"hits":{"hits":[]}}`)
+			}
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(backend.Close)
+	cfg := store.Config{Addresses: []string{backend.URL}, Index: "summaries"}
+	summaries, err := store.NewFromConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = summaries.Close(context.Background()) })
+	recordings, err := store.NewRecordingStore(ctx, cfg, "recordings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = recordings.Close(context.Background()) })
+	endpoint := strings.TrimSuffix(startResultAPI(t, jobs, summaries, recordings), "/v1/profiling/") + "/v1/grafana/profiling/options?from=1000&to=8000&"
+	for _, mode := range []string{"ok", "different-seconds", "timeout-empty", "timeout-hits", "failed-shard", "scroll-failed", "summary-down", "both-down"} {
+		scenario.Store(mode)
+		for _, query := range []string{"field=id&scope=host&type=native.oncpu", "field=hostname"} {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+query, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer admin")
+			res, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("OBS %s %s -> %d %s", mode, query, res.StatusCode, b)
+			if mode == "ok" && (res.StatusCode != 200 || (strings.HasPrefix(query, "field=id") &&
+				(!bytes.Contains(b, []byte(newer)) || !bytes.Contains(b, []byte(older)))) ||
+				(query == "field=hostname" && (!bytes.Contains(b, []byte("summary-host")) || !bytes.Contains(b, []byte("probe"))))) {
+				t.Fatal("invalid control")
+			}
+		}
 	}
 }

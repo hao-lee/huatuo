@@ -1,0 +1,33 @@
+name: OnCPU dashboard audit
+on:
+  push:
+    branches: [profiler-oncpu-final-audit-ci]
+permissions:
+  contents: read
+jobs:
+  recording:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate Huatuo test prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+      - name: Run the API and SQLite with deterministic search responses
+        run: |
+          go test -count=1 -v -run '^TestAuditDashboardDiscovery$' ./integration/testdata/oncpu_recording
+      - name: Recheck affected services and the selection model
+        if: success() || failure()
+        run: |
+          go test -count=1 ./cmd/huatuo-apiserver/handlers/... ./internal/profiling/query ./pkg/profiling/store ./internal/job
