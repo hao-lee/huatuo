@@ -466,6 +466,27 @@ def verify_browser(page, item, foreign):
     gap = max(b - a for a, b in zip(stamps, stamps[1:]))
     assert gap >= 500, gap
     print('Gap between filtered buckets (ms)', gap, flush=True)
+    left, right = max(zip(stamps, stamps[1:]), key=lambda pair: pair[1] - pair[0])
+    assert right - left >= 500
+    filtered_url = page.url
+    with page.expect_response(query('profile')) as fg, page.expect_response(query('metrics')) as ts:
+        drag(left + 90, right - 90)
+    for panel in (fg.value, ts.value):
+        params = panel.request.post_data_json
+        print("Gap probe", panel.status, params["queries"][0]["labelSelector"], params['from'], params['to'], panel.text()[:1200], flush=True)
+        assert panel.ok and left < int(params['from']) < int(params['to']) < right
+        assert params["queries"][0]["labelSelector"] == '{id="' + job_id + '"' + match + '}'
+    req = Query(profile=PROFILE, selector='{id="' + job_id + '"' + match + '}', start=int(params['from']), end=int(params['to']))
+    assert Reply.FromString(api(RPC + 'SelectMergeStacktraces', 'POST', req.SerializeToString())).graph.total == 0
+    page.wait_for_timeout(1400)
+    print('Gap display', page.locator('body').inner_text()[-850:], flush=True)
+    print('Gap URL', page.url, flush=True)
+    if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
+        page.screenshot(path=Path(directory) / 'empty.png')
+    assert parse_qs(urlparse(page.url).query)['var-task_id'] == [job_id]
+    lo, hi, recovered, stamps = inspect(lambda: page.goto(filtered_url), 'recovered', match)
+    assert (lo, hi, recovered) == (start, end, filtered)
+    print('Restored after empty selection', lo, hi, recovered, flush=True)
     middle = stamps[len(stamps) // 4]
     lo, hi, narrow, _ = inspect(lambda: drag(middle - 20, middle + 20), 'narrow', match)
     assert start < lo < hi < end and 0 < narrow < filtered
@@ -534,6 +555,26 @@ def run(work):
                     assert api('/' + only_trace['request_id'])['data']['result_url'] == only_trace['result_url']
                     check_access(only_trace)
                     verify_browser(page, only_trace, foreign)
+                    retry_path = '/' + only_trace['request_id'] + '/results/recording/flamegraph?time_basis=elapsed_ns&start=0&end=9223372036854775807'
+                    before = Reply.FromString(api(retry_path)).graph.total
+                    with blocked(RECORDINGS, 'read'):
+                        api(retry_path, status=503)
+                    after = Reply.FromString(api(retry_path)).graph.total
+                    assert before == after > 0
+                    assert api('/'+only_trace['request_id'])['data']['terminal']['outcome'] == 'completed'
+                    print('Query retry after 503 preserved published job', before, after, flush=True)
+                # Probe a shared time range containing both summaries and recordings.
+                url = only_trace['result_url']
+                query = parse_qs(urlparse(url).query)
+                query['to'] = [str(int(time.time()*1000))]
+                url = urlparse(url)._replace(query=urlencode(query, doseq=True)).geturl()
+                with blocked(RECORDINGS, 'read'):
+                    page.goto(url)
+                    page.wait_for_timeout(5500)
+                    print('Unavailable recording, URL', page.url, flush=True)
+                    print('Unavailable display', page.locator('body').inner_text()[:620], flush=True)
+                    if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
+                        page.screenshot(path=Path(directory) / 'unavailable.png')
             except Exception:
                 print('Dashboard:', page.url, flush=True)
                 if directory := os.environ.get('HUATUO_BROWSER_EVIDENCE'):
