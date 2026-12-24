@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [check]
+        target: [unit]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,7 +72,7 @@ jobs:
         if: matrix.target == 'unit'
         run: |
           set -o pipefail
-          make unit 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          sudo env PATH="$PATH" HOME="$HOME" GOPATH="$(go env GOPATH)" GOCACHE="$(go env GOCACHE)" make unit 2>&1 | tee "$RUNNER_TEMP/unit.log"
           git diff --exit-code
           echo "Unit packages $(grep -c '^ok[[:space:]]' "$RUNNER_TEMP/unit.log")"
           echo 'PASS make unit'
