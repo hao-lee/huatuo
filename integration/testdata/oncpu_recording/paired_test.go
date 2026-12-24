@@ -121,8 +121,8 @@ func TestPairedOnCPU(t *testing.T) {
 					} `json:"_all"`
 				}
 				check(json.Unmarshal(es(t, "GET", base+"/_stats/segments", ""), &segments))
-				var rows []map[string]string
-				check(json.Unmarshal(es(t, "GET", base+"/_cat/segments?format=json&bytes=b", ""), &rows))
+				var rows []map[string]any
+				check(json.Unmarshal(es(t, "GET", address+"/_cat/segments/"+index+"?format=json&bytes=b", ""), &rows))
 				t.Logf("PAIR storage mode=%s docs=%d before=%d merged=%d segments=%d rows=%v", mode, docs, before, size(), segments.All.Primaries.Segments.Count, rows)
 			}
 			for _, seconds := range []int{10, 1} {
