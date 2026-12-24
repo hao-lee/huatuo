@@ -21,6 +21,7 @@ import (
 	"github.com/ccfos/huatuo/pkg/profiling/store"
 	"github.com/ccfos/huatuo/pkg/types"
 	"github.com/google/uuid"
+	querierv1 "github.com/grafana/pyroscope/api/gen/proto/go/querier/v1"
 )
 
 func TestPairedOnCPU(t *testing.T) {
@@ -36,6 +37,7 @@ func TestPairedOnCPU(t *testing.T) {
 			const address = "http://127.0.0.1:19200"
 			const epoch = 1735732800000
 			const weight = 1000000000 / 99
+			maxNodes := int64(5000)
 			id := uuid.NewString()
 			cfg := store.Config{Addresses: []string{address}, Username: "integration", Password: "integration", Index: "paired-" + id}
 			node := observation.Metadata{Region: "test", Hostname: "worker"}
@@ -159,8 +161,32 @@ func TestPairedOnCPU(t *testing.T) {
 					t.Fatal(total, ok)
 				}
 				t.Logf("PAIR summary seconds=%d agg_us=%d pprof_us=%d weight=%d", seconds, aggUS, pprofUS, total)
-				check(db.Close(ctx))
 				measure(cfg.Index, fmt.Sprintf("summary%d", seconds), 10/seconds+1)
+				svc, e := query.NewProfileQueryService(db)
+				check(e)
+				for _, filter := range []string{"", `,cpu="1"`} {
+					want := total
+					if filter != "" {
+						want /= int64(c.cpus)
+					}
+					var elapsed []int64
+					for i := 0; i < 6; i++ {
+						start := time.Now()
+						graph, err := svc.SelectMergeStacktraces(ctx, &querierv1.SelectMergeStacktracesRequest{
+							MaxNodes: &maxNodes, ProfileTypeID: profiling.ProfileTypeCpuSample, LabelSelector: fmt.Sprintf(`{scope="host",id="%s"%s}`, id, filter), Start: start.Add(-time.Hour).UnixMilli(), End: start.Add(time.Hour).UnixMilli(),
+						})
+						check(err)
+						if graph.Flamegraph.Total != want {
+							t.Fatalf("summary readback %q got %d want %d", filter, graph.Flamegraph.Total, want)
+						}
+						if i > 0 {
+							elapsed = append(elapsed, time.Since(start).Microseconds())
+						}
+					}
+					slices.Sort(elapsed)
+					t.Logf("PAIR summary_read seconds=%d filtered=%t read_graph_us=%d", seconds, filter != "", elapsed[2])
+				}
+				check(db.Close(ctx))
 			}
 			index := "recording-" + id
 			create(index, true)
@@ -184,13 +210,13 @@ func TestPairedOnCPU(t *testing.T) {
 			rec, e := perfetto.DecodeOnCPU(ctx, data, profiling.MaxRecordingHits)
 			check(e)
 			t.Logf("PAIR load read_us=%d decode_us=%d", read.Microseconds(), time.Since(start).Microseconds())
-			check(recDB.Close(ctx))
+			defer recDB.Close(ctx)
 			for _, q := range []struct {
 				mode          string
 				offset, width int64
 				labels        map[string]string
 			}{{"full", 0, 10000, nil}, {"comm", 0, 10000, map[string]string{"comm": "worker"}}, {"cpu", 0, 10000, map[string]string{"cpu": "1"}}, {"short", 5000, 20, nil}, {"shortCPU", 5000, 20, map[string]string{"cpu": "1"}}} {
-				sel := query.OnCPUSelection{TimeBasis: "unix_ms", Start: epoch + q.offset, End: epoch + q.offset + q.width, Labels: q.labels, MaxNodes: 5000}
+				sel := query.OnCPUSelection{TimeBasis: "unix_ms", Start: epoch + q.offset, End: epoch + q.offset + q.width, Labels: q.labels, MaxNodes: maxNodes}
 				var want int64
 				for _, h := range hits {
 					ms := int64(h.KernelObservedNS / 1e6)
@@ -225,6 +251,26 @@ func TestPairedOnCPU(t *testing.T) {
 				slices.Sort(series)
 				slices.Sort(graphs)
 				t.Logf("PAIR query mode=%s hits=%d trend_us=%d graph_us=%d", q.mode, want/weight, series[2], graphs[2])
+				if q.mode == "full" || q.mode == "cpu" || q.mode == "short" {
+					var elapsed []int64
+					for i := 0; i < 6; i++ {
+						begin := time.Now()
+						payload, err := recDB.ReadOnCPU(ctx, id, profiling.MaxRecordingBytes)
+						check(err)
+						decoded, err := perfetto.DecodeOnCPU(ctx, payload, profiling.MaxRecordingHits)
+						check(err)
+						graph, err := query.SelectOnCPU(ctx, decoded, sel)
+						check(err)
+						if graph.Flamegraph.Total != want {
+							t.Fatal(q.mode)
+						}
+						if i > 0 {
+							elapsed = append(elapsed, time.Since(begin).Microseconds())
+						}
+					}
+					slices.Sort(elapsed)
+					t.Logf("PAIR recording_read mode=%s read_graph_us=%d", q.mode, elapsed[2])
+				}
 			}
 		})
 	}
