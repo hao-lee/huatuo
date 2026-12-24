@@ -1,0 +1,34 @@
+name: OnCPU paired storage and aggregation
+on:
+  push:
+    branches: [profiler-oncpu-paired-ci]
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+          mkdir -p _output/bin _output/bpf measurements
+          cp bpf/*.o _output/bpf/
+          go test -c -o _output/bin/pair ./integration/testdata/oncpu_recording
+      - name: Compare equal input on ES
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name paired-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms1g -Xmx1g' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker rm -f paired-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          _output/bin/pair -test.v -test.run '^TestPairedOnCPU$' -test.timeout=10m
