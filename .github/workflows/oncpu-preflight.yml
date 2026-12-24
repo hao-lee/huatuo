@@ -1,0 +1,76 @@
+name: OnCPU single PR preflight
+on:
+  push:
+    branches: [profiler-oncpu-preflight-ci]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [check, unit, messages]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the exact PR head
+        run: |
+          git switch --detach d8f804882fca19983ce81ab83b80379dd2bfb717
+          git log -1 --format='Candidate %H %s'
+          git diff --check ca09e19a..HEAD
+          git diff --exit-code 54d3e390 HEAD -- . ':!docs/best-practice/datasource_en.md' ':!docs/best-practice/datasource_zh.md'
+      - name: Check PR title, 17 commits and DCO
+        if: matrix.target == 'messages'
+        run: |
+          npm install --no-save --ignore-scripts @commitlint/lint@18.6.1 @commitlint/load@18.6.1 @commitlint/config-conventional@18.6.2
+          node <<'JS'
+          const git = (...args) => require("child_process").execFileSync("git",args,{encoding:"utf8"}).trim()
+          const load = require('@commitlint/load').default
+          const lint = require('@commitlint/lint').default
+          ;(async () => {
+            const opts=await load({extends:['./commitlint.config.js']})
+            const refs=git('rev-list','--reverse','ca09e19a..HEAD').split('\n')
+            if(refs.length!==17) throw Error('unexpected series length')
+            for(const ref of ['title',...refs]){
+              const msg=ref==='title'?'feat(profiling): add time range selection for native OnCPU recordings':git('show','-s','--format=%B',ref)
+              const r=await lint(msg,opts.rules,{parserOpts:opts.parserPreset?.parserOpts})
+              if(!r.valid) throw Error(ref+' '+JSON.stringify(r.errors))
+              if(ref!=='title' && !msg.endsWith('Signed-off-by: Hao Li <haoli.tcs@gmail.com>')) throw Error('DCO '+ref)
+              console.log('PASS',ref,msg.split('\n')[0])
+            }
+          })().catch(e=>{console.error(e);process.exit(1)})
+          JS
+      - uses: actions/setup-go@v5
+        if: matrix.target != 'messages'
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Install generator dependencies
+        if: matrix.target != 'messages'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto jq
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+      - name: Check generated files, formatting, vendor and lint
+        if: matrix.target == 'check'
+        run: |
+          go install mvdan.cc/gofumpt@v0.8.0
+          go install mvdan.cc/sh/v3/cmd/shfmt@v3.11.0
+          go install golang.org/x/tools/cmd/goimports@v0.36.0
+          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
+          make check
+          git diff --exit-code
+          echo 'PASS make check'
+      - name: Run the repository unit suite
+        if: matrix.target == 'unit'
+        run: |
+          set -o pipefail
+          make unit 2>&1 | tee "$RUNNER_TEMP/unit.log"
+          git diff --exit-code
+          echo "Unit packages $(grep -c '^ok[[:space:]]' "$RUNNER_TEMP/unit.log")"
+          echo 'PASS make unit'
