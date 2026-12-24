@@ -132,7 +132,8 @@ func TestPairedOnCPU(t *testing.T) {
 				check(e)
 				var total, aggUS, pprofUS int64
 				n := c.cpus * 99 * seconds
-				for i, chunk := range slices.Chunk(hits, n) {
+				for i := 0; i < 10/seconds; i++ {
+					chunk := hits[i*n : (i+1)*n]
 					start := time.Now()
 					agg := aggregation.New()
 					for j := range chunk {
