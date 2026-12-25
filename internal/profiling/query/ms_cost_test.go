@@ -60,7 +60,11 @@ func TestLabelCost(t *testing.T) {
 		}
 		return b
 	}
-	es("PUT", "/"+index, `{"settings":{"number_of_shards":1,"number_of_replicas":0,"refresh_interval":"250ms"}}`)
+	schema := `{"settings":{"number_of_shards":1,"number_of_replicas":0,"refresh_interval":"250ms"}}`
+	if os.Getenv("MAPPING") == "opaque" {
+		schema = `{"settings":{"number_of_shards":1,"number_of_replicas":0,"refresh_interval":"250ms"},"mappings":{"properties":{"profile_data":{"properties":{"profile":{"type":"object","enabled":false}}}}}}`
+	}
+	es("PUT", "/"+index, schema)
 	db, e := store.NewFromConfig(ctx, store.Config{Addresses: []string{address}, Username: "integration", Password: "integration", Index: index})
 	check(e)
 	defer db.Close(ctx)
@@ -115,6 +119,7 @@ func TestLabelCost(t *testing.T) {
 				return err
 			}
 			docBytes += len(b)
+			t.Logf("PREWRITE %s wire=%d doc=%d", name, len(*r.Data), len(b))
 			start = time.Now()
 			if err = db.SaveSync(ctx, doc); err != nil {
 				t.Logf("save error %.400s", err.Error())
@@ -201,7 +206,7 @@ func TestLabelCost(t *testing.T) {
 	svc, e := NewProfileQueryService(db)
 	check(e)
 	svc.measureTagged = tag == 1
-	for _, off := range []int64{-1, 5000, 5040} {
+	for _, off := range []int64{-1, 5000, 5040, 1000} {
 		if tag == 0 && off >= 0 {
 			continue
 		}
@@ -209,6 +214,9 @@ func TestLabelCost(t *testing.T) {
 		if off >= 0 {
 			from = epoch + off
 			to = from + 40
+			if off == 1000 {
+				to = from + 5
+			}
 		}
 		want := int64(0)
 		for j := 0; j < 990; j++ {
@@ -222,7 +230,11 @@ func TestLabelCost(t *testing.T) {
 			to = from + 7200000
 		}
 		var times, calc []int64
-		for i := 0; i < 4; i++ {
+		rounds := 4
+		if off == 1000 || off == 5040 {
+			rounds = 2
+		}
+		for i := 0; i < rounds; i++ {
 			svc.cpuTime = 0
 			start := time.Now()
 			g, err := svc.SelectMergeStacktraces(ctx, &querierv1.SelectMergeStacktracesRequest{ProfileTypeID: profiling.ProfileTypeCpuSample, LabelSelector: fmt.Sprintf(`{scope="host",id="%s"}`, id), Start: from, End: to})
@@ -238,6 +250,6 @@ func TestLabelCost(t *testing.T) {
 		}
 		slices.Sort(times)
 		slices.Sort(calc)
-		t.Logf("COST query %s offset=%d hits=%d us=%d filter_merge_us=%d rss_kib=%d", name, off, want/weight, times[1], calc[1], rss())
+		t.Logf("COST query %s offset=%d hits=%d us=%d filter_merge_us=%d rss_kib=%d", name, off, want/weight, times[len(times)/2], calc[len(calc)/2], rss())
 	}
 }

@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  measure:
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -25,15 +25,41 @@ jobs:
           mkdir -p _output/bin _output/bpf measurements
           cp bpf/*.o _output/bpf/
           go test -c -o _output/bin/pair ./internal/profiling/query
+      - uses: actions/upload-artifact@v4
+        with:
+          name: testbinary
+          path: _output/bin/pair
+          retention-days: 1
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shape: ["64-128-32", "256-128-32", "512-128-32"]
+        mapping: [opaque, dynamic]
+        include:
+          - shape: "64-1-8"
+            mapping: opaque
+    env:
+      MAPPING: ${{ matrix.mapping }}
+      SHAPE: ${{ matrix.shape }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: testbinary
+          path: _output/bin
       - name: Compare equal input on ES
         run: |
+          chmod +x _output/bin/pair
           sudo sysctl -w vm.max_map_count=262144
           docker run -d --name paired-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms1g -Xmx1g' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
-          trap 'docker rm -f paired-es' EXIT
+          trap 'docker inspect -f "{{.State.Status}} {{.State.OOMKilled}}" paired-es; docker logs paired-es 2>&1 | grep -Ei "outofmemory|fatal|gc overhead|circuit.break|heap space|exiting" | cut -c1-400 | tail -12 || true; docker rm -f paired-es' EXIT
           curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
           failed=0
-          for shape in 64-1-8 64-128-32 256-128-32 512-128-32; do
-            for secs in 10 1; do
+          for shape in "$SHAPE"; do
+            for secs in 1 10; do
               for tag in 0 1; do
                 CASE=$shape-$secs-$tag _output/bin/pair -test.v -test.run '^TestLabelCost$' -test.timeout=3m || failed=1
               done
