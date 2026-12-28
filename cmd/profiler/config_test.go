@@ -101,6 +101,28 @@ func TestLoadConfig(t *testing.T) {
 	if cfg.Provider.PID() != 123 || len(cfg.Provider.PIDs) != 2 || len(cfg.Provider.CPUIDs) != 1 || cfg.Provider.CPUIDs[0] != 0 {
 		t.Fatalf("incorrect target selection: %+v", cfg.Provider)
 	}
+	if cfg.Provider.TimestampSamples {
+		t.Fatal("local output must retain ordinary aggregation")
+	}
+	if err := set.Set("output-format", "remote-store"); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = loadConfig(cli.NewContext(nil, set, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Provider.TimestampSamples || cfg.Provider.AggregationInterval != time.Second {
+		t.Fatalf("remote native CPU config: %+v", cfg.Provider)
+	}
+	set.String("cpu-mode", "offcpu", "")
+	cfg, err = loadConfig(cli.NewContext(nil, set, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Provider.TimestampSamples || cfg.Provider.AggregationInterval != 10*time.Second {
+		t.Fatalf("unexpected OffCPU config: %+v", cfg.Provider)
+	}
+
 }
 
 func TestParseSeconds(t *testing.T) {

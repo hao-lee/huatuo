@@ -1,0 +1,13 @@
+{
+  "mappings": {
+    "properties": {
+      "profile_data": {
+        "properties": {
+          "first_ms": { "type": "long" },
+          "last_ms": { "type": "long" },
+          "profile": { "type": "object", "enabled": false }
+        }
+      }
+    }
+  }
+}
