@@ -113,7 +113,7 @@ func (s *Store) SaveForExperiment(ctx context.Context, document *Document) error
 	if err := s.prepareDocument(document); err != nil {
 		return err
 	}
-	return s.store.Save(ctx, document, driver.SaveOptions{})
+	return s.store.Save(ctx, document, driver.SaveOptions{Mode: driver.SaveModeCreateOnly})
 }
 
 // Close releases the underlying storage client.

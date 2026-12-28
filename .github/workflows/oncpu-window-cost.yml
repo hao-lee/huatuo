@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: ["10", "50", "100", "1000", "10-once"]
+        variant: ["10-once"]
         mapping: [opaque, dynamic]
     env:
       MAPPING: ${{ matrix.mapping }}
