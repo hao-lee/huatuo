@@ -226,6 +226,12 @@ func validateProfileLabel(label *ProfileLabel) error {
 		return fmt.Errorf("profiling label %q has invalid kind %d", label.Name, label.Kind)
 	}
 
+	if label.Name == ProfileLabelTimestampMS {
+		if label.Kind != ProfileLabelNumber || label.NumberValue <= 0 || label.NumberUnit != "" {
+			return fmt.Errorf("label %q requires a positive Unix millisecond value", label.Name)
+		}
+		return nil
+	}
 	if !singleProfileLabel(label.Name) {
 		return nil
 	}
