@@ -21,6 +21,7 @@ import (
 )
 
 type Config struct {
+	TimestampSamples     bool
 	PIDs                 []int
 	Freq                 int
 	Duration             time.Duration
