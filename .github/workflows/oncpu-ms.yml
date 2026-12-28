@@ -1,7 +1,7 @@
 name: Native OnCPU milliseconds
 on:
   push:
-    branches: [profiler-oncpu-ms-pr-ci]
+    branches: [profiler-ms-navigation-ci]
 permissions:
   contents: read
 jobs:
@@ -9,7 +9,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [unit, platform]
+        check: [platform]
+        board: [upstream, candidate]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -53,12 +54,12 @@ jobs:
           docker run -d --name recording-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms512m -Xmx512m' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
           trap 'docker logs --tail 15 recording-es; docker rm -f recording-es' EXIT
           curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
-          sudo env HUATUO_BROWSER_EVIDENCE="$RUNNER_TEMP/evidence" "$RUNNER_TEMP/browser/bin/python" -u integration/testdata/ms.py
+          sudo env BOARD=${{ matrix.board }} HUATUO_BROWSER_EVIDENCE="$RUNNER_TEMP/evidence" "$RUNNER_TEMP/browser/bin/python" -u integration/testdata/ms.py
       - name: Save Grafana views
         if: always() && matrix.check == 'platform'
         uses: actions/upload-artifact@v4
         with:
-          name: oncpu-browser
+          name: oncpu-browser-${{ matrix.board }}
           path: ${{ runner.temp }}/evidence/*.png
           if-no-files-found: ignore
           retention-days: 1

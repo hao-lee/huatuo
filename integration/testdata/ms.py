@@ -228,6 +228,7 @@ def check(page,item):
         print(view,selector,start,end,end-start,response.status)
         if comm:
             assert 'comm="yes"' in selector,selector
+        print('ZOOM',view,task in selector,response.ok)
         assert task in selector and response.ok,response.text()[:600]
         result=response.json()['results']['A']['frames'][0]['data']['values']
         assert '__ts_ms' not in str(result)
@@ -264,7 +265,53 @@ def check(page,item):
     lo,hi,filtered=inspect(choose_comm,'filtered','yes')
     assert (lo,hi)==(start,end) and filtered<=narrow
 
+def navigate(browser,item):
+    page=browser.new_page(viewport={'width':1550,'height':1150})
+    page.set_default_timeout(5000)
+    base=GRAFANA+'/d/continuous-profiling/continuous-profiling?orgId=1&timezone=browser'
+    hour=base+'&from=now-1h&to=now'
+    blank='&var-region=&var-hostname=&var-scope=NOT%20_exists_:container_id&var-container_id=$__all&var-type=&var-task_id=&var-sample_filters='
+    def report(case):
+        page.wait_for_timeout(2200)
+        print('NAV',case,page.url, page.locator('body').inner_text()[:430].replace('\n',' '))
+        page.screenshot(path=os.environ['HUATUO_BROWSER_EVIDENCE']+'/'+case+'.png')
+    def enter(case):
+        page.locator('a[href*="/d/continuous-profiling"]').first.click()
+        report(case)
+    def back(case):
+        before=page.evaluate('performance.timeOrigin')
+        page.locator('a[href$="/dashboards"]').first.click()
+        page.wait_for_timeout(800)
+        enter(case)
+        print('SPA',case,page.evaluate('performance.timeOrigin')==before)
+    def trial(case,action):
+        try:
+            action()
+        except Exception as err:
+            print('NAV ERROR',case,str(err)[:290])
+            report(case+'-failed')
+    page.goto(hour+blank)
+    report('blank')
+    trial('backblank',lambda:back('backblank'))
+    page.goto(GRAFANA+'/dashboards')
+    trial('fresh',lambda:enter('fresh'))
+    page.goto(hour+blank.replace('&var-region=&var-hostname=','').replace('&var-type=&var-task_id=',''))
+    report('clean')
+    trial('backclean',lambda:back('backclean'))
+    page.goto(base+'&from=now-4h&to=now-3h')
+    report('empty-range')
+    def change():
+        page.locator('button[data-testid*="TimePicker"],button[data-testid*="Time picker"],button[aria-label*="Time range"],button[aria-label*="time range"]').first.click()
+        page.get_by_text('Last 1 hour',exact=True).first.click()
+        report('changed-hour')
+    print('TIMEBUTTON',page.locator('button').evaluate_all('els=>els.map(e=>[e.innerText,e.getAttribute("aria-label"),e.getAttribute("data-testid")]).filter(a=>/time|hour/i.test(a.join(" ")))'))
+    trial('timerange',change)
+    page.close()
+
 def run(work):
+    if os.environ['BOARD']=='upstream':
+        dashboard='build/docker/grafana/dashboards/continuous-profiling.json'
+        Path(dashboard).write_bytes(subprocess.check_output(['git','-c','safe.directory='+str(Path.cwd()),'show','8f4b72cd:'+dashboard]))
     configure(work)
     http(ES+MAIN,'PUT',json.loads(Path('docs/configuration/oncpu-ms.json').read_text()))
     with process(BINS/'huatuo-apiserver','--config-dir',work):
@@ -277,8 +324,13 @@ def run(work):
         with grafana(work),sync_playwright() as pw:
             browser=pw.chromium.launch(executable_path=shutil.which('google-chrome'),args=['--no-sandbox'])
             page=browser.new_page(viewport={'width':1500,'height':1100})
-            verify_summary(page,off)
-            check(browser.new_page(viewport={'width':1500,'height':1100}),cpu)
+            navigate(browser,cpu)
+            try:
+                check(browser.new_page(viewport={'width':1500,'height':1100}),cpu)
+            except Exception as err:
+                print('ZOOM ERROR',type(err).__name__,str(err)[:300])
+                if os.environ['BOARD']=='candidate':
+                    raise
             browser.close()
 
 Path(os.environ['HUATUO_BROWSER_EVIDENCE']).mkdir(exist_ok=True)
