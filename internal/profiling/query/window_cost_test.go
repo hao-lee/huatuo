@@ -233,11 +233,23 @@ func TestWindowCost(t *testing.T) {
 	es("POST", "/"+index+"/_refresh", "")
 	es("POST", "/"+index+"/_flush?force=true", "")
 	es("POST", "/"+index+"/_forcemerge?max_num_segments=1&flush=true", "")
+	var total struct{ Count int }
+	check(json.Unmarshal(es("GET", "/"+index+"/_count", ""), &total))
+	if total.Count != 1+count {
+		t.Fatal("searchable documents", total.Count, count+1)
+	}
 	var rows []map[string]string
-	check(json.Unmarshal(es("GET", "/_cat/segments/"+index+"?format=json&bytes=b&h=size,docs.count", ""), &rows))
+	for attempt := 0; attempt < 30; attempt++ {
+		es("POST", "/"+index+"/_refresh", "")
+		check(json.Unmarshal(es("GET", "/_cat/segments/"+index+"?format=json&bytes=b&h=size,docs.count,searchable,committed", ""), &rows))
+		if len(rows) == 1 && rows[0]["docs.count"] == fmt.Sprint(count+1) {
+			break
+		}
+		time.Sleep(time.Second)
+	}
 	t.Logf("COST segments %s %v", name, rows)
 	if len(rows) != 1 || rows[0]["docs.count"] != fmt.Sprint(1+count) {
-		t.Fatal(rows)
+		t.Errorf("unexpected segments %v", rows)
 	}
 	svc, e := NewProfileQueryService(db)
 	check(e)
@@ -265,7 +277,7 @@ func TestWindowCost(t *testing.T) {
 		}
 		want := len(expected)
 		docs := 0
-		f := &store.Filter{ID: id, ProfileType: profiling.ProfileTypeCpuSample, Window: &observation.TimeRange{Start: time.UnixMilli(from), End: time.UnixMilli(to)}}
+		f := &store.Filter{Limit: count + 1, ID: id, ProfileType: profiling.ProfileTypeCpuSample, Window: &observation.TimeRange{Start: time.UnixMilli(from), End: time.UnixMilli(to)}}
 		check(db.Search(ctx, f, func(batch []*store.Document) error {
 			for _, d := range batch {
 				docs++
