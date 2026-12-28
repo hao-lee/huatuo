@@ -74,6 +74,7 @@ jq -c '.[] | {index:{_id:.tracer_id}}, .' \
 	"${ROOT_DIR}/integration/testdata/test_apiserver_profile_samples.json" \
 	> "${HUATUO_BAMAI_TEST_TMPDIR}/labels.ndjson"
 # Distinct task, node, Region, scope, type and time values expose leaked windows.
+# Bulk bypasses SaveSync. Untimed CPU profiles use upload time for both bounds.
 jq -c --arg type "$PROFILE_LABEL_TYPE" '
  .[0] as $base | [
   {container_id:"container-a",pid:901,key:"container_a"},
@@ -89,6 +90,10 @@ jq -c --arg type "$PROFILE_LABEL_TYPE" '
   .observed_timestamp = ($case.observed // $base.observed_timestamp) |
   .uploaded_timestamp = ($case.uploaded // $base.uploaded_timestamp) |
   .profile_data.profile_type = ($case.profile_type // $type) |
+  if .profile_data.profile_type == $type then
+    .profile_data.first_ms = (.uploaded_timestamp | fromdateiso8601 * 1000) |
+    .profile_data.last_ms = .profile_data.first_ms
+  else . end |
   .profile_data.profile.string_table[1] = (if $case.profile_type then "offcpu" else "cpu" end) |
   .profile_data.profile.string_table += [$case.key] |
   .profile_data.profile.sample[0].label = [{key:4,num:$case.pid},{key:9,str:6}])
