@@ -42,6 +42,7 @@ type ProfileLabel struct {
 const (
 	ProfileLabelPID          = "pid"
 	ProfileLabelCPU          = "cpu"
+	ProfileLabelTimestampMS  = "__ts_ms"
 	ProfileLabelComm         = "comm"
 	ProfileLabelOffCPUReason = "offcpu_reason"
 	ProfileLabelLockAddress  = "lock_address"
@@ -200,7 +201,7 @@ func ValidateLabels(labels []ProfileLabel) error {
 
 func singleProfileLabel(name string) bool {
 	switch name {
-	case ProfileLabelPID, ProfileLabelCPU, ProfileLabelComm, ProfileLabelLockAddress, ProfileLabelIRQContext, ProfileLabelIRQType, ProfileLabelIRQVector, ProfileLabelOffCPUReason, ProfileLabelStackScope:
+	case ProfileLabelTimestampMS, ProfileLabelPID, ProfileLabelCPU, ProfileLabelComm, ProfileLabelLockAddress, ProfileLabelIRQContext, ProfileLabelIRQType, ProfileLabelIRQVector, ProfileLabelOffCPUReason, ProfileLabelStackScope:
 		return true
 	default:
 		return false

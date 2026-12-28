@@ -32,6 +32,7 @@ import (
 	"github.com/ccfos/huatuo/pkg/observation"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	profilingstore "github.com/ccfos/huatuo/pkg/profiling/store"
+	"github.com/ccfos/huatuo/pkg/types"
 )
 
 const (
@@ -180,6 +181,10 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 	}
 
 	filter.Limit = maxProfileQueryRecords + 1
+	if filter.ProfileType == profiling.ProfileTypeCpuSample && filter.ID != "" && filter.Window == nil && !filter.StartTime.IsZero() && !filter.EndTime.IsZero() {
+		filter.SampleRange = &observation.TimeRange{Start: filter.StartTime, End: filter.EndTime}
+		filter.StartTime, filter.EndTime = time.Time{}, time.Time{}
+	}
 	records, samples, labelCount := 0, 0, 0
 	var latest *profilingstore.Document
 	err = s.profileStorage.Search(ctx, filter, func(batch []*profilingstore.Document) error {
@@ -260,6 +265,30 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 				}
 			}
 
+			if document.ProfileData.ProfileType == profiling.ProfileTypeCpuSample {
+				// The merger ignores numeric label values. Remove the private key before grouping.
+				keep := profile.Sample[:0]
+				for _, sample := range profile.Sample {
+					if sample == nil {
+						continue
+					}
+					selected := true
+					for i, label := range sample.Label {
+						if profile.StringTable[label.Key] != types.ProfileLabelTimestampMS {
+							continue
+						}
+						if span := filter.SampleRange; span != nil {
+							selected = span.Start.UnixMilli() <= label.Num && label.Num < span.End.UnixMilli()
+						}
+						sample.Label = slices.Delete(sample.Label, i, i+1)
+						break
+					}
+					if selected {
+						keep = append(keep, sample)
+					}
+				}
+				profile.Sample = keep
+			}
 			if latestOnly {
 				if latest == nil || profile.TimeNanos > latest.ProfileData.Profile.TimeNanos {
 					latest = document
@@ -275,6 +304,15 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 		return fmt.Errorf("query profiles: %w", err)
 	}
 
+	if records == 0 && filter.SampleRange != nil {
+		published, err := s.profileStorage.IsCommitted(ctx, filter.ID)
+		if err != nil {
+			return err
+		}
+		if published {
+			return nil
+		}
+	}
 	if records == 0 {
 		return ErrProfilesAbsent
 	}
