@@ -39,6 +39,7 @@ const drainInterval = 100 * time.Millisecond
 // It encapsulates all the common infrastructure needed for dual-buffer profiling
 // (readers, state map, stack maps) so profilers don't need to pass these around.
 type ringBufferContext struct {
+	timestampSamples   bool
 	bpf                bpf.BPF
 	readerA            bpf.PerfEventReader
 	readerB            bpf.PerfEventReader
@@ -252,7 +253,8 @@ func (r *ringBufferContext) drainRingBuffer(
 	convert func(int64) (int64, error),
 ) (accounted, expected uint64, returnErr error) {
 	processor := nativeSampleProcessor{
-		mode: r.mode,
+		timestampSamples: r.timestampSamples,
+		mode:             r.mode,
 		stacks: nativeStackResolver{
 			bpf:                r.bpf,
 			usym:               r.usym,

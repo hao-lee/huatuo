@@ -15,6 +15,7 @@
 package query
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,6 +33,7 @@ import (
 	"github.com/ccfos/huatuo/pkg/observation"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	profilingstore "github.com/ccfos/huatuo/pkg/profiling/store"
+	"github.com/ccfos/huatuo/pkg/types"
 )
 
 const (
@@ -164,7 +166,8 @@ func matchSampleLabels(profile *googlev1.Profile, sample *googlev1.Sample, match
 	return true, nil
 }
 
-func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context, filter *profilingstore.Filter, visit func(*profilingstore.Document) error) error {
+func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context, selection *profilingstore.Filter, visit func(*profilingstore.Document) error) error {
+	filter := *selection
 	var metadata []string
 	var err error
 	if filter.ProfileType != "" {
@@ -180,9 +183,17 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 	}
 
 	filter.Limit = maxProfileQueryRecords + 1
+	taskID := cmp.Or(filter.TaskID, filter.ID)
+	// Omitted protobuf bounds become Unix epoch timestamps. Keep the original
+	// upload-time query when the caller did not select a sample range.
+	hasRange := filter.StartTime.UnixMilli() != 0 || filter.EndTime.UnixMilli() != 0
+	if filter.ProfileType == profiling.ProfileTypeCpuSample && taskID != "" && filter.Window == nil && hasRange {
+		filter.SampleRange = &observation.TimeRange{Start: filter.StartTime, End: filter.EndTime}
+		filter.StartTime, filter.EndTime = time.Time{}, time.Time{}
+	}
 	records, samples, labelCount := 0, 0, 0
 	var latest *profilingstore.Document
-	err = s.profileStorage.Search(ctx, filter, func(batch []*profilingstore.Document) error {
+	err = s.profileStorage.Search(ctx, &filter, func(batch []*profilingstore.Document) error {
 		if len(batch) > maxProfileQueryRecords-records {
 			return fmt.Errorf("%w: matching profiles exceed %d records; narrow the time range or filters", ErrInvalidQuery, maxProfileQueryRecords)
 		}
@@ -230,6 +241,7 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 			}
 
 			samples += len(profile.Sample)
+			selected := profile.Sample[:0]
 			for _, sample := range profile.Sample {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -244,7 +256,8 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 				}
 
 				labelCount += len(sample.Label)
-				for _, label := range sample.Label {
+				timeIndex := -1
+				for i, label := range sample.Label {
 					if label == nil {
 						return errors.New("stored sample contains a nil label")
 					}
@@ -254,12 +267,29 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 						return fmt.Errorf("stored sample label has invalid key index %d", label.Key)
 					}
 
+					if name == types.ProfileLabelTimestampMS && document.ProfileData.ProfileType == profiling.ProfileTypeCpuSample {
+						if timeIndex != -1 || label.Str != 0 || label.Num <= 0 {
+							return errors.New("invalid stored CPU sample timestamp")
+						}
+						timeIndex = i
+						continue
+					}
 					if _, err := profileLabelValue(profile, label); err != nil {
 						return err
 					}
 				}
+				if timeIndex >= 0 {
+					ms := sample.Label[timeIndex].Num
+					if span := filter.SampleRange; span != nil && (ms < span.Start.UnixMilli() || ms >= span.End.UnixMilli()) {
+						continue
+					}
+					// Numeric label values are ignored by the merger. Time only selects hits.
+					sample.Label = slices.Delete(sample.Label, timeIndex, timeIndex+1)
+				}
+				selected = append(selected, sample)
 			}
 
+			profile.Sample = selected
 			if latestOnly {
 				if latest == nil || profile.TimeNanos > latest.ProfileData.Profile.TimeNanos {
 					latest = document
@@ -275,6 +305,15 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 		return fmt.Errorf("query profiles: %w", err)
 	}
 
+	if records == 0 && filter.SampleRange != nil {
+		published, err := s.profileStorage.IsCommitted(ctx, taskID)
+		if err != nil {
+			return err
+		}
+		if published {
+			return nil
+		}
+	}
 	if records == 0 {
 		return ErrProfilesAbsent
 	}
