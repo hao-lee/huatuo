@@ -42,6 +42,7 @@ type ProfileLabel struct {
 const (
 	ProfileLabelPID          = "pid"
 	ProfileLabelCPU          = "cpu"
+	ProfileLabelTimestampMS  = "__ts_ms"
 	ProfileLabelComm         = "comm"
 	ProfileLabelOffCPUReason = "offcpu_reason"
 	ProfileLabelLockAddress  = "lock_address"
@@ -200,7 +201,7 @@ func ValidateLabels(labels []ProfileLabel) error {
 
 func singleProfileLabel(name string) bool {
 	switch name {
-	case ProfileLabelPID, ProfileLabelCPU, ProfileLabelComm, ProfileLabelLockAddress, ProfileLabelIRQContext, ProfileLabelIRQType, ProfileLabelIRQVector, ProfileLabelOffCPUReason, ProfileLabelStackScope:
+	case ProfileLabelTimestampMS, ProfileLabelPID, ProfileLabelCPU, ProfileLabelComm, ProfileLabelLockAddress, ProfileLabelIRQContext, ProfileLabelIRQType, ProfileLabelIRQVector, ProfileLabelOffCPUReason, ProfileLabelStackScope:
 		return true
 	default:
 		return false
@@ -225,6 +226,12 @@ func validateProfileLabel(label *ProfileLabel) error {
 		return fmt.Errorf("profiling label %q has invalid kind %d", label.Name, label.Kind)
 	}
 
+	if label.Name == ProfileLabelTimestampMS {
+		if label.Kind != ProfileLabelNumber || label.NumberValue <= 0 || label.NumberUnit != "" {
+			return fmt.Errorf("label %q requires a positive Unix millisecond value", label.Name)
+		}
+		return nil
+	}
 	if !singleProfileLabel(label.Name) {
 		return nil
 	}
