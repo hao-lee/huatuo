@@ -136,7 +136,7 @@ def job(mode):
         current=api('/'+task)['data']
         if current['status']=='terminal':
             assert current['terminal']['outcome']=='completed', current
-            print(mode,current['result_url'])
+            print(mode,current['flamegraph_view_url'])
             return current
         time.sleep(.5)
     raise TimeoutError(task)
@@ -184,12 +184,12 @@ def panel_query(uid, kind=None):
 
 
 def verify_summary(page, item):
-    assert urlparse(item['result_url']).path == '/d/continuous-profiling'
-    assert parse_qs(urlparse(item['result_url']).query)['var-hostname'] == [NODE]
+    assert urlparse(item['flamegraph_view_url']).path == '/d/continuous-profiling'
+    assert parse_qs(urlparse(item['flamegraph_view_url']).query)['var-hostname'] == [NODE]
     seen = []
     page.on('request', lambda r: seen.append(r.post_data_json['queries'][0]['datasource']['uid']) if '/api/ds/query' in r.url else None)
     with page.expect_response(panel_query('huatuo-apiserver-pyroscope', 'profile')) as graph:
-        page.goto(item['result_url'])
+        page.goto(item['flamegraph_view_url'])
     result = graph.value
     assert item['request_id'] in result.request.post_data_json['queries'][0]['labelSelector']
     assert result.ok, result.text()[:900]
@@ -239,7 +239,7 @@ def check(page,item):
         page.wait_for_timeout(500)
         page.screenshot(path=os.environ['HUATUO_BROWSER_EVIDENCE']+'/'+view+'.png')
         return start,end,want
-    start,end,total=inspect(lambda:page.goto(item['result_url']),'full')
+    start,end,total=inspect(lambda:page.goto(item['flamegraph_view_url']),'full')
     assert total==sum(v for _,v,_ in hits)
     def drag(left,right):
         box=plot.bounding_box()
