@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -297,5 +298,9 @@ func TestLabelCost(t *testing.T) {
 			slices.Sort(calc)
 			t.Logf("COST query %s range=%v pre=%t docs=%d hits=%d n=%d us=%d filter_merge_us=%d rss_kib=%d", name, bounds, pre, svc.docsRead, len(expected), len(times), times[len(times)/2], calc[len(calc)/2], rss())
 		}
+	}
+	_, err := svc.SelectMergeStacktraces(ctx, &querierv1.SelectMergeStacktracesRequest{ProfileTypeID: profiling.ProfileTypeCpuSample, LabelSelector: fmt.Sprintf(`{scope="host",id="%s"}`, uuid.NewString()), Start: epoch, End: epoch + 40})
+	if !errors.Is(err, ErrProfilesAbsent) {
+		t.Fatalf("unknown task returned %v", err)
 	}
 }

@@ -186,6 +186,15 @@ func (s *ProfileQueryService) SelectMergeStacktraces(ctx context.Context, req *q
 
 		return nil
 	})
+	if filter.EndMS > 0 && errors.Is(err, ErrProfilesAbsent) {
+		published, checkErr := s.profileStorage.IsCommitted(ctx, filter.ID)
+		if checkErr != nil {
+			return nil, checkErr
+		}
+		if published {
+			err = nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
