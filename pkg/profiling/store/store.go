@@ -108,6 +108,14 @@ func (s *Store) SaveSync(ctx context.Context, document *Document) error {
 	return s.store.Save(ctx, document, driver.SaveOptions{WaitForVisibility: true})
 }
 
+// SaveForExperiment keeps one synchronous write per document, deferring search visibility.
+func (s *Store) SaveForExperiment(ctx context.Context, document *Document) error {
+	if err := s.prepareDocument(document); err != nil {
+		return err
+	}
+	return s.store.Save(ctx, document, driver.SaveOptions{})
+}
+
 // Close releases the underlying storage client.
 func (s *Store) Close(ctx context.Context) error {
 	if s == nil || s.store == nil {
