@@ -68,7 +68,7 @@ func (p *nativeSampleProcessor) enqueueSamples(
 	}
 
 	for _, record := range events {
-		base, cpu, err := extractNativeEvent(record)
+		base, onCPU, err := extractNativeEvent(record)
 		if err != nil {
 			return err
 		}
@@ -78,7 +78,7 @@ func (p *nativeSampleProcessor) enqueueSamples(
 			return err
 		}
 
-		if err := p.appendSymbolizedSample(&builder, base, cpu, value, enqueue); err != nil {
+		if err := p.appendSymbolizedSample(&builder, base, onCPU, value, enqueue); err != nil {
 			return err
 		}
 	}
@@ -106,7 +106,7 @@ func extractNativeEvent(record any) (*abi.ProfilerEventBase, *abi.ProfilerOnCPUE
 func (p *nativeSampleProcessor) appendSymbolizedSample(
 	builder *pipeline.BatchBuilder,
 	base *abi.ProfilerEventBase,
-	cpu *abi.ProfilerOnCPUEvent,
+	onCPU *abi.ProfilerOnCPUEvent,
 	value int64,
 	enqueue func(*pipeline.SampleBatch) error,
 ) error {
@@ -139,14 +139,18 @@ func (p *nativeSampleProcessor) appendSymbolizedSample(
 	}
 
 	labels := nativeProcessLabels(pid, taskCommString(base.Comm))
-	if cpu != nil {
-		labels = append(labels, types.ProfileCPULabel(cpu.CPU))
+	if onCPU != nil {
+		labels = append(labels, types.ProfileCPULabel(onCPU.CPU))
 		if p.timestampSamples {
-			at, err := timeutil.KtimeToTime(cpu.KernelObservedNS)
+			at, err := timeutil.KtimeToTime(onCPU.KernelObservedNS)
 			if err != nil {
 				return fmt.Errorf("convert OnCPU sample time: %w", err)
 			}
-			labels = append(labels, types.ProfileLabel{Name: types.ProfileLabelTimestampMS, Kind: types.ProfileLabelNumber, NumberValue: at.UnixMilli()})
+			labels = append(labels, types.ProfileLabel{
+				Name:        types.ProfileLabelTimestampMS,
+				Kind:        types.ProfileLabelNumber,
+				NumberValue: at.UnixMilli(),
+			})
 		}
 	}
 

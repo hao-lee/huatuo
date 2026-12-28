@@ -157,6 +157,10 @@ curl -fsS -H "Authorization: Bearer ${API_TOKEN}" \
 3. 查看所选任务和时间范围内的聚合调用栈，使用 Focus block 聚焦目标栈帧
 4. 选择 Both 同时展示火焰图和函数统计表
 
+查看原生 OnCPU 任务时，在 **Profiling Windows and Dropped Samples** 上拖选时间段。火焰图按采样命中的毫秒筛选，包含起点，不含终点。上图统计窗口上传和丢样，选区内没有窗口上传，火焰图仍可能有样本。99 Hz 下，每个忙碌的 CPU 平均约 10 ms 采样一次，放大不会增加样本。
+
+看板变量在加载页面时刷新，以便放大时保留当前任务。要查找其他任务，请选择覆盖其上传时刻的时间范围并重新加载看板。
+
 ![宿主机 CPU 火焰图与函数统计](/docs/img/continuous-profiling-grafana-host.png)
 
 #### 标签过滤
@@ -403,6 +407,8 @@ main;handleRequest;writeResponse 172
 ### 采集窗口
 
 `--duration` 控制总采集时长，`--aggr-interval` 控制聚合周期。原生 CPU、内存和 Java 采集按周期处理数据；Python 在采集结束后输出一次。窗口时间描述接收和聚合区间，不是精确的逐样本执行时间。
+
+原生 OnCPU 使用 `remote-store` 时，聚合周期最长为 1 秒。内部数字标签 `__ts_ms` 保留命中时间，能合并的样本变少，存储量随之增加。新建 Elasticsearch 主索引时，可采用[示例映射](/docs/configuration/oncpu-ms.json)，为时间边界建立索引，pprof 内容仅保存在 `_source` 中。
 
 调用栈按用户栈、内核栈和完整标签组聚合。CPU 时间和等待时间使用纳秒，内存使用字节。`comm` 仅表示进程命令名，Java、Python 入口分别保存在 `java_entry`、`python_entry` 标签中。
 

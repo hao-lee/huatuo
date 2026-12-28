@@ -165,7 +165,8 @@ func matchSampleLabels(profile *googlev1.Profile, sample *googlev1.Sample, match
 	return true, nil
 }
 
-func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context, filter *profilingstore.Filter, visit func(*profilingstore.Document) error) error {
+func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context, selection *profilingstore.Filter, visit func(*profilingstore.Document) error) error {
+	filter := *selection
 	var metadata []string
 	var err error
 	if filter.ProfileType != "" {
@@ -181,13 +182,14 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 	}
 
 	filter.Limit = maxProfileQueryRecords + 1
-	if filter.ProfileType == profiling.ProfileTypeCpuSample && filter.ID != "" && filter.Window == nil && !filter.StartTime.IsZero() && !filter.EndTime.IsZero() {
+	if filter.ProfileType == profiling.ProfileTypeCpuSample && filter.ID != "" && filter.Window == nil &&
+		!filter.StartTime.IsZero() && !filter.EndTime.IsZero() {
 		filter.SampleRange = &observation.TimeRange{Start: filter.StartTime, End: filter.EndTime}
 		filter.StartTime, filter.EndTime = time.Time{}, time.Time{}
 	}
 	records, samples, labelCount := 0, 0, 0
 	var latest *profilingstore.Document
-	err = s.profileStorage.Search(ctx, filter, func(batch []*profilingstore.Document) error {
+	err = s.profileStorage.Search(ctx, &filter, func(batch []*profilingstore.Document) error {
 		if len(batch) > maxProfileQueryRecords-records {
 			return fmt.Errorf("%w: matching profiles exceed %d records; narrow the time range or filters", ErrInvalidQuery, maxProfileQueryRecords)
 		}
