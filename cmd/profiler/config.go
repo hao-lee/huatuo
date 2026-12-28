@@ -26,6 +26,7 @@ import (
 	"github.com/ccfos/huatuo/cmd/profiler/provider"
 	profilefmt "github.com/ccfos/huatuo/internal/profiling/formatter"
 	"github.com/ccfos/huatuo/internal/toolcli"
+	"github.com/ccfos/huatuo/internal/toolcli/output"
 	"github.com/ccfos/huatuo/pkg/profiling"
 )
 
@@ -82,6 +83,12 @@ func loadConfig(cliCtx *cli.Context, out toolcli.OutputOptions) (*commandConfig,
 	offCPUPhase, err := profiling.ParseOffCPUPhase(offCPUPhaseValue)
 	if err != nil {
 		return nil, err
+	}
+	implementation, _ := profiling.ImplementationFor(language, typ)
+	if out.Format == output.Stream && implementation == profiling.ImplementationNative &&
+		typ == profiling.TypeCPU && mode == profiling.ModeOnCPU {
+		// Timestamped samples rarely coalesce. Bound each remote pprof to one second of input.
+		interval = min(interval, time.Second)
 	}
 	cfg := &commandConfig{
 		Provider: provider.Config{
