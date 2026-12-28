@@ -47,6 +47,7 @@ type Config struct {
 
 // Filter selects profiling aggregation windows.
 type Filter struct {
+	SampleRange        *observation.TimeRange
 	Scope              observation.Scope
 	Region             string
 	Hostname           string
@@ -118,6 +119,13 @@ func (s *Store) SaveSync(ctx context.Context, document *Document) error {
 	}
 	candidate := *document
 	candidate.UploadedTimestamp = timeutil.Now()
+	if data := document.ProfileData; data != nil && data.ProfileType == profiling.ProfileTypeCpuSample && data.Profile != nil {
+		profileData := *data
+		if err := profileData.setSampleBounds(candidate.UploadedTimestamp.UnixMilli()); err != nil {
+			return err
+		}
+		candidate.ProfileData = &profileData
+	}
 	err := s.store.Save(ctx, &candidate, driver.SaveOptions{
 		Mode:              driver.SaveModeCreateOnly,
 		WaitForVisibility: true,
@@ -134,6 +142,7 @@ func (s *Store) SaveSync(ctx context.Context, document *Document) error {
 		return err
 	}
 	document.UploadedTimestamp = candidate.UploadedTimestamp
+	document.ProfileData = candidate.ProfileData
 	return nil
 }
 
@@ -258,6 +267,11 @@ func buildAggregationQuery(filter *Filter) driver.Query {
 	}}}
 	if filter == nil {
 		return query
+	}
+	if span := filter.SampleRange; span != nil {
+		query.Filters = append(query.Filters,
+			driver.Filter{Field: "profile_data.first_ms", Op: driver.OpLt, Value: span.End.UnixMilli()},
+			driver.Filter{Field: "profile_data.last_ms", Op: driver.OpGte, Value: span.Start.UnixMilli()})
 	}
 	// Live snapshots are selected by observation time, independent of delivery lag.
 	timestampField := types.DocumentFieldUploadedTimestamp

@@ -182,6 +182,7 @@ func (p *cpuNativeProfiler) Start(ctx context.Context) error {
 	}
 
 	p.bpf = b
+	ringCtx.timestampSamples = cfg.TimestampSamples
 	p.ringCtx = ringCtx
 	p.dbg = dbg
 	p.offCPUStatsEnabled = offCPU && cfg.OffCPUStatsEnabled

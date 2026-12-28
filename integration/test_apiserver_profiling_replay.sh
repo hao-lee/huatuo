@@ -7,6 +7,17 @@ set -euo pipefail
 
 source "${ROOT_DIR}/integration/lib_apiserver.sh"
 
+# Older jq versions emit nanosecond timestamps in scientific notation,
+# which the probe cannot decode into int64 fields.
+replay_window() {
+	cat << EOF
+{"tracer_id":"$1","started_unix_nano":1700000000000000000,
+ "profile_type":"process_cpu:cpu:nanoseconds:cpu:nanoseconds",
+ "aggregated":{"time_nanos":1700000001000000000,"frames":[{"name":"duplicate_window_fixture"}],
+ "stacks":[[0]],"samples":[{"user_stack":1,"value":$2}]}}
+EOF
+}
+
 main() {
 	local task index first="d0000000000000005110" second="d0000000000000005120" other="d0000000000000005130"
 	local window changed before stored retained marker
@@ -18,11 +29,9 @@ main() {
 	wait_job "$task" completed
 	index=$(storage_test_index huatuo_continuous_profiling_test)
 
-	window=$(jq -nc --arg id "$first" '{tracer_id:$id,started_unix_nano:1700000000000000000,
-		profile_type:"process_cpu:cpu:nanoseconds:cpu:nanoseconds",aggregated:{time_nanos:1700000001000000000,
-		frames:[{name:"duplicate_window_fixture"}],stacks:[[0]],samples:[{user_stack:1,value:7}]}}')
+	window=$(replay_window "$first" 7)
 	"$PROBE" submit-window "$task" <<< "$window" || fatal "first window was rejected"
-	jq -c --arg id "$second" '.tracer_id=$id' <<< "$window" | "$PROBE" submit-window "$task" || fatal "second window was rejected"
+	replay_window "$second" 7 | "$PROBE" submit-window "$task" || fatal "second window was rejected"
 	request GET "/v1/profiling/$task/raw?limit=2" 200
 	before=$RESPONSE
 	jq -e --arg first "$first" --arg second "$second" '.data.items | (map(.tracer_id)|sort)==[$first,$second]' "$before" > /dev/null \
@@ -30,7 +39,7 @@ main() {
 	stored="$HUATUO_BAMAI_TEST_TMPDIR/first-window.json"
 	storage_request "$stored" "$STORAGE_ADDR/$index/_doc/$first" || fatal "cannot read the first stored window"
 
-	changed=$(jq -c '.aggregated.samples[0].value=19' <<< "$window")
+	changed=$(replay_window "$first" 19)
 	"$PROBE" submit-window "$task" <<< "$window" || fatal "identical replay blocked publication"
 	"$PROBE" submit-window "$task" <<< "$changed" || fatal "changed replay blocked publication"
 	"$PROBE" submit-window "$other" <<< "$changed" || fatal "cross-task duplicate blocked publication"

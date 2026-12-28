@@ -157,6 +157,10 @@ Steps:
 3. Inspect aggregated stacks for the task and time range; use Focus block to focus on a frame.
 4. Choose Both to show the flame graph and function statistics together.
 
+For a native OnCPU task, drag across **Profiling Windows and Dropped Samples** to zoom in. The flame graph counts hits from the start millisecond (inclusive) to the end millisecond (exclusive). The chart counts uploads and drops, so the flame graph can show samples even when no window was uploaded in that range. At a sampling frequency of f Hz, each continuously busy CPU produces a sample roughly every 1/f seconds. At 99 Hz, the average interval is about 10.1 ms. Zooming in to 1 ms shows only stacks actually sampled in that millisecond.
+
+Dashboard variables refresh on page load to keep the selected task during zoom. To discover other tasks, select a range covering their uploads and reload the dashboard.
+
 ![Host CPU flame graph and function statistics](/docs/img/continuous-profiling-grafana-host.png)
 
 #### Label filters
@@ -406,6 +410,8 @@ main;handleRequest;writeResponse 172
 ### Collection Windows
 
 `--duration` sets total collection time; `--aggr-interval` sets the aggregation period. Native CPU, memory, and Java collectors process data periodically; Python outputs once at the end. Window times describe receipt and aggregation intervals, not exact per-sample execution times.
+
+Native OnCPU with `stream` caps the aggregation interval at one second and stores each hit’s Unix timestamp in milliseconds in a private numeric label (`__ts_ms`). The sampling frequency stays the same. Fewer samples merge, increasing storage use. For a new Elasticsearch main index, use the [example mapping](/docs/configuration/oncpu-ms.json) to index the time bounds and keep the pprof payload in `_source` without indexing its contents.
 
 Stacks are aggregated by user stack, kernel stack, and the complete label set. CPU and wait times use nanoseconds; memory uses bytes. `comm` is only the process command name. Java and Python entry points are stored in `java_entry` and `python_entry` labels.
 
