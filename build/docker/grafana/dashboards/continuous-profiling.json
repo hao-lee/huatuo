@@ -368,7 +368,7 @@
 				},
 				"query": "{\n  \"find\": \"terms\",\n  \"field\": \"task_id.keyword\",\n  \"query\": \"region.keyword:${region:lucene} AND hostname.keyword:${hostname:lucene} AND (${scope:raw}) AND (container_id.keyword:${container_id:lucene} OR (*:* AND NOT _exists_:container_id)) AND profile_data.profile_type.keyword:${type:lucene}\",\n  \"size\": 5000\n}",
 				"definition": "{\n  \"find\": \"terms\",\n  \"field\": \"task_id.keyword\",\n  \"query\": \"region.keyword:${region:lucene} AND hostname.keyword:${hostname:lucene} AND (${scope:raw}) AND (container_id.keyword:${container_id:lucene} OR (*:* AND NOT _exists_:container_id)) AND profile_data.profile_type.keyword:${type:lucene}\",\n  \"size\": 5000\n}",
-				"refresh": 2,
+				"refresh": 1,
 				"options": [],
 				"allowCustomValue": false,
 				"multi": false,
