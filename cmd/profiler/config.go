@@ -85,8 +85,16 @@ func loadConfig(cliCtx *cli.Context) (*commandConfig, error) {
 	if err != nil {
 		return nil, err
 	}
+	implementation, _ := profiling.ImplementationFor(language, typ)
+	timed := implementation == profiling.ImplementationNative && typ == profiling.TypeCPU &&
+		mode == profiling.ModeOnCPU && outputFormat == output.FormatRemoteStore
+	if timed {
+		// Timestamped samples rarely coalesce. Bound each remote pprof to one second of input.
+		interval = min(interval, time.Second)
+	}
 	cfg := &commandConfig{
 		Provider: provider.Config{
+			TimestampSamples:     timed,
 			PIDs:                 pids,
 			Freq:                 cliCtx.Int("freq"),
 			Duration:             duration,
