@@ -37,6 +37,8 @@ type Metrics struct {
 
 // ProfileData contains one Pyroscope-compatible profile and its diagnostics.
 type ProfileData struct {
+	FirstMS     int64              `json:"first_ms,omitempty"`
+	LastMS      int64              `json:"last_ms,omitempty"`
 	ProfileType string             `json:"profile_type"`
 	Profile     *profilev1.Profile `json:"profile"`
 	Metrics     *Metrics           `json:"metrics,omitempty"`

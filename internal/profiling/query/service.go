@@ -41,6 +41,11 @@ const maxProfileQueryRecords = 100000
 // ProfileQueryService provides Pyroscope-compatible profile queries.
 type ProfileQueryService struct {
 	profileStorage *profilingstore.Store
+	measureTagged  bool
+	prefilter      bool
+	docsRead       int
+	checkSample    func(string, int64)
+	cpuTime        time.Duration
 }
 
 // NewProfileQueryService initializes a profile query service.
@@ -102,12 +107,49 @@ func (s *ProfileQueryService) SelectMergeStacktraces(ctx context.Context, req *q
 		return nil, fmt.Errorf("%w: id, hostname, or container must be specified", ErrInvalidQuery)
 	}
 
+	if s.measureTagged && filter.ID != "" {
+		filter.StartTime, filter.EndTime = time.Time{}, time.Time{}
+		if s.prefilter {
+			filter.MinMS, filter.EndMS = req.Start, req.End
+		}
+	}
 	grouping := flameGraphGroupingForType(filter.ProfileType)
 	var profilesMerge pprof.ProfileMerge
 	var sampleCount int
 	var latest *googlev1.Profile
 	err = s.visitSelectedProfileDocuments(ctx, filter, func(document *profilingstore.Document) error {
+		s.docsRead++
+		begin := time.Now()
+		defer func() { s.cpuTime += time.Since(begin) }()
 		profile := document.ProfileData.Profile
+		if s.measureTagged {
+			keep := profile.Sample[:0]
+			for _, sample := range profile.Sample {
+				found := false
+				for j, l := range sample.Label {
+					if profile.StringTable[l.Key] != "__ts_ms" {
+						continue
+					}
+					found = true
+					if req.Start <= l.Num && l.Num < req.End {
+						if s.checkSample != nil {
+							for _, label := range sample.Label {
+								if profile.StringTable[label.Key] == "cpu" {
+									s.checkSample(profile.StringTable[label.Str], l.Num)
+								}
+							}
+						}
+						sample.Label = append(sample.Label[:j], sample.Label[j+1:]...)
+						keep = append(keep, sample)
+					}
+					break
+				}
+				if !found {
+					return errors.New("timestamp missing")
+				}
+			}
+			profile.Sample = keep
+		}
 		if len(selector.SampleMatchers) > 0 {
 			// The merger does not distinguish numeric label values. Filter before
 			// merging, using this query's exclusively owned decoded samples.

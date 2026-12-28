@@ -43,6 +43,7 @@ type Config struct {
 
 // Filter selects profiling aggregation windows.
 type Filter struct {
+	MinMS, EndMS       int64
 	Scope              observation.Scope
 	ID                 string
 	Region             string
@@ -230,6 +231,11 @@ func buildAggregationQuery(filter *Filter) driver.Query {
 	}}}
 	if filter == nil {
 		return query
+	}
+	if filter.EndMS > 0 {
+		query.Filters = append(query.Filters,
+			driver.Filter{Field: "profile_data.first_ms", Op: driver.OpLt, Value: filter.EndMS},
+			driver.Filter{Field: "profile_data.last_ms", Op: driver.OpGte, Value: filter.MinMS})
 	}
 	// Live snapshots are selected by observation time, independent of delivery lag.
 	timestampField := types.DocumentFieldUploadedTimestamp
