@@ -1070,7 +1070,7 @@ func TestExtractNativeEvent(t *testing.T) {
 	}
 	onCPU := &abi.ProfilerOnCPUEvent{CPU: 0}
 	got, cpu, err = extractNativeEvent(onCPU)
-	if err != nil || got != &onCPU.Base || cpu == nil || *cpu != 0 {
+	if err != nil || got != &onCPU.Base || cpu != onCPU || cpu.CPU != 0 {
 		t.Fatalf("on-CPU source=%p cpu=%v err=%v", got, cpu, err)
 	}
 	for _, record := range []any{nil, 42, (*abi.ProfilerEventBase)(nil), (*abi.ProfilerOnCPUEvent)(nil)} {

@@ -3014,3 +3014,46 @@ func TestProfileQueryErrorContract(t *testing.T) {
 		t.Fatalf("backend deadline misclassified as caller deadline: %v", err)
 	}
 }
+
+func TestOnCPUSelectionByHitTime(t *testing.T) {
+	const typ = profiling.ProfileTypeCpuSample
+	var doc profilingstore.Document
+	if err := json.Unmarshal(labelQueryDocument(t, typ, 1), &doc); err != nil {
+		t.Fatal(err)
+	}
+	profile := doc.ProfileData.Profile
+	key := int64(len(profile.StringTable))
+	profile.StringTable = append(profile.StringTable, types.ProfileLabelTimestampMS)
+	for i, ms := range []int64{5005, 4994, 5045} {
+		sample := profile.Sample[i]
+		sample.Label = append(sample.Label, &googlev1.Label{Key: key, Num: ms})
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewProfileQueryService(newProfileQueryStore(t, 1, false, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		start, end int64
+		matcher    string
+		want       int64
+	}{
+		{4994, 5005, "", 11},
+		{5005, 5045, "", 7},
+		{5006, 5045, "", 0},
+		{4994, 5046, `,comm="worker"`, 20},
+		{4994, 5045, `,comm="worker"`, 7},
+	} {
+		resp, err := service.SelectMergeStacktraces(t.Context(), &querierv1.SelectMergeStacktracesRequest{
+			ProfileTypeID: typ, LabelSelector: `{scope="host",id="job-1"` + tc.matcher + `}`, Start: tc.start, End: tc.end})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := resp.GetFlamegraph().GetTotal(); got != tc.want {
+			t.Fatalf("%+v: got %d", tc, got)
+		}
+	}
+}

@@ -43,6 +43,7 @@ type Config struct {
 
 // Filter selects profiling aggregation windows.
 type Filter struct {
+	SampleRange        *observation.TimeRange
 	Scope              observation.Scope
 	ID                 string
 	Region             string
@@ -231,6 +232,11 @@ func buildAggregationQuery(filter *Filter) driver.Query {
 	if filter == nil {
 		return query
 	}
+	if span := filter.SampleRange; span != nil {
+		query.Filters = append(query.Filters,
+			driver.Filter{Field: "profile_data.first_ms", Op: driver.OpLt, Value: span.End.UnixMilli()},
+			driver.Filter{Field: "profile_data.last_ms", Op: driver.OpGte, Value: span.Start.UnixMilli()})
+	}
 	// Live snapshots are selected by observation time, independent of delivery lag.
 	timestampField := types.DocumentFieldUploadedTimestamp
 	if filter.Window != nil || filter.ProfileType == profiling.ProfileTypePhysicalUsage {
@@ -346,6 +352,9 @@ func (s *Store) prepareDocument(document *Document) error {
 	}
 	if document != nil {
 		document.UploadedTimestamp = timeutil.Now()
+		if data := document.ProfileData; data != nil && data.ProfileType == profiling.ProfileTypeCpuSample && data.Profile != nil {
+			return data.setSampleBounds(document.UploadedTimestamp.UnixMilli())
+		}
 	}
 	return nil
 }
