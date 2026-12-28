@@ -3061,3 +3061,66 @@ func TestSelectStacksSeparatesUnresolvedLocationsAcrossWindows(t *testing.T) {
 		t.Fatalf("unresolved windows merged: %+v", result.Stacks)
 	}
 }
+
+func TestOnCPUSelectionByHitTime(t *testing.T) {
+	const typ = profiling.ProfileTypeCpuSample
+	var doc profilingstore.Document
+	if err := json.Unmarshal(labelQueryDocument(t, typ, 1), &doc); err != nil {
+		t.Fatal(err)
+	}
+	profile := doc.ProfileData.Profile
+	key := int64(len(profile.StringTable))
+	profile.StringTable = append(profile.StringTable, types.ProfileLabelTimestampMS)
+	for i, ms := range []int64{5005, 4994, 5045} {
+		sample := profile.Sample[i]
+		sample.Label = append(sample.Label, &googlev1.Label{Key: key, Num: ms})
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := NewProfileQueryService(newProfileQueryStore(t, 1, false, raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A single millisecond is inclusive for label discovery but empty for a flame graph.
+	values, err := service.LabelValues(t.Context(), &typesv1.LabelValuesRequest{
+		Name:     "pid",
+		Matchers: []string{`{__profile_type__="` + typ + `",scope="host",id="job-1"}`},
+		Start:    5005,
+		End:      5005,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(values.Names, []string{"123"}) {
+		t.Fatalf("labels at 5005 ms = %v, want [123]", values.Names)
+	}
+	for _, tc := range []struct {
+		start, end int64
+		selector   string
+		want       int64
+	}{
+		{0, 0, `id="job-1",comm="worker"`, 20},
+		{0, 5005, `id="job-1"`, 11},
+		{5005, 5005, `id="job-1"`, 0},
+		{4994, 5005, `id="job-1"`, 11},
+		{5005, 5045, `task_id="job-1"`, 7},
+		{5006, 5045, `tracer_id="job-1"`, 0},
+		{4994, 5046, `task_id="job-1",tracer_id="job-1",comm="worker"`, 20},
+		{4994, 5045, `task_id="job-1",tracer_id="job-1",comm="worker"`, 7},
+	} {
+		resp, err := service.SelectMergeStacktraces(t.Context(), &querierv1.SelectMergeStacktracesRequest{
+			ProfileTypeID: typ,
+			LabelSelector: `{scope="host",` + tc.selector + `}`,
+			Start:         tc.start,
+			End:           tc.end,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := resp.GetFlamegraph().GetTotal(); got != tc.want {
+			t.Fatalf("%+v: got %d", tc, got)
+		}
+	}
+}

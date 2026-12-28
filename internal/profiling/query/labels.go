@@ -15,9 +15,11 @@
 package query
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -32,6 +34,7 @@ import (
 	"github.com/ccfos/huatuo/pkg/observation"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	profilingstore "github.com/ccfos/huatuo/pkg/profiling/store"
+	"github.com/ccfos/huatuo/pkg/types"
 )
 
 const (
@@ -164,6 +167,19 @@ func matchSampleLabels(profile *googlev1.Profile, sample *googlev1.Sample, match
 	return true, nil
 }
 
+// selectCPUSamples uses a half-open hit-time range for a single CPU task.
+// Omitted protobuf bounds (0, 0) retain the upload-time query.
+func selectCPUSamples(filter *profilingstore.Filter) {
+	if filter.ProfileType != profiling.ProfileTypeCpuSample || (filter.TaskID == "" && filter.ID == "") {
+		return
+	}
+	if filter.StartTime.UnixMilli() == 0 && filter.EndTime.UnixMilli() == 0 {
+		return
+	}
+	filter.SampleRange = &observation.TimeRange{Start: filter.StartTime, End: filter.EndTime}
+	filter.StartTime, filter.EndTime = time.Time{}, time.Time{}
+}
+
 func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context, filter *profilingstore.Filter, visit func(*profilingstore.Document) error) error {
 	var metadata []string
 	var err error
@@ -230,6 +246,7 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 			}
 
 			samples += len(profile.Sample)
+			selected := profile.Sample[:0]
 			for _, sample := range profile.Sample {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -244,7 +261,8 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 				}
 
 				labelCount += len(sample.Label)
-				for _, label := range sample.Label {
+				timeIndex := -1
+				for i, label := range sample.Label {
 					if label == nil {
 						return errors.New("stored sample contains a nil label")
 					}
@@ -254,12 +272,29 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 						return fmt.Errorf("stored sample label has invalid key index %d", label.Key)
 					}
 
+					if name == types.ProfileLabelTimestampMS && document.ProfileData.ProfileType == profiling.ProfileTypeCpuSample {
+						if timeIndex != -1 || label.Str != 0 || label.Num <= 0 {
+							return errors.New("invalid stored CPU sample timestamp")
+						}
+						timeIndex = i
+						continue
+					}
 					if _, err := profileLabelValue(profile, label); err != nil {
 						return err
 					}
 				}
+				if timeIndex >= 0 {
+					ms := sample.Label[timeIndex].Num
+					if span := filter.SampleRange; span != nil && (ms < span.Start.UnixMilli() || ms >= span.End.UnixMilli()) {
+						continue
+					}
+					// Numeric label values are ignored by the merger. Time only selects hits.
+					sample.Label = slices.Delete(sample.Label, timeIndex, timeIndex+1)
+				}
+				selected = append(selected, sample)
 			}
 
+			profile.Sample = selected
 			if latestOnly {
 				if latest == nil || profile.TimeNanos > latest.ProfileData.Profile.TimeNanos {
 					latest = document
@@ -275,6 +310,15 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 		return fmt.Errorf("query profiles: %w", err)
 	}
 
+	if records == 0 && filter.SampleRange != nil {
+		published, err := s.profileStorage.IsCommitted(ctx, cmp.Or(filter.TaskID, filter.ID))
+		if err != nil {
+			return err
+		}
+		if published {
+			return nil
+		}
+	}
 	if records == 0 {
 		return ErrProfilesAbsent
 	}
@@ -432,7 +476,16 @@ func (s *ProfileQueryService) collectSampleLabels(ctx context.Context, selector 
 		documentNames[definitions[i].Name] = true
 	}
 	documentNames["id"] = true
-	err = s.visitSelectedProfileDocuments(ctx, &selector.DocumentFilter, func(document *profilingstore.Document) error {
+	filter := selector.DocumentFilter
+	selectCPUSamples(&filter)
+	if span := filter.SampleRange; span != nil {
+		// LabelNames and LabelValues include the final millisecond.
+		if span.End.UnixMilli() == math.MaxInt64 {
+			return nil, fmt.Errorf("%w: label end time out of range", ErrInvalidQuery)
+		}
+		span.End = span.End.Add(time.Millisecond)
+	}
+	err = s.visitSelectedProfileDocuments(ctx, &filter, func(document *profilingstore.Document) error {
 		profileType := document.ProfileData.ProfileType
 		for _, matcher := range selector.SampleMatchers {
 			if !profiling.SupportsStoredSampleLabel(profileType, matcher.Name) {

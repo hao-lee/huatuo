@@ -41,14 +41,23 @@ assert_sample_label_filters() {
 	done
 }
 
+# Direct ES writes bypass SaveSync. CPU samples without timestamps use the
+# upload time for both bounds, including when a test moves a window in time.
+untimed_cpu_window() {
+	jq -c --arg upload "$1" '.[0] |
+	    .uploaded_timestamp=$upload | .observed_timestamp=$upload | .started_timestamp=$upload |
+	    .profile_data.first_ms=($upload | fromdateiso8601 * 1000) |
+	    .profile_data.last_ms=.profile_data.first_ms' \
+		"$ROOT_DIR/integration/testdata/test_apiserver_profile_samples.json"
+}
+
 assert_raw_profile_page_bytes() {
 	local completed=$1 index=$2
 	local -a CURL_TIMEOUT=(--connect-timeout 2 --max-time 60)
 	local i large_profile="${HUATUO_BAMAI_TEST_TMPDIR}/large-window.json" merge_request
-	jq -c --arg task "$completed" '.[0] | .task_id=$task | .tracer_id=("raw-page-"+$task)
-        | .uploaded_timestamp="2099-02-01T00:00:00Z" | .started_timestamp=.uploaded_timestamp
-        | .observed_timestamp=.uploaded_timestamp | .profile_data.profile.string_table += [" " * (22*1024*1024)]' \
-		"$ROOT_DIR/integration/testdata/test_apiserver_profile_samples.json" > "$large_profile"
+	untimed_cpu_window "2099-02-01T00:00:00Z" \
+		| jq -c --arg task "$completed" '.task_id=$task | .tracer_id=("raw-page-"+$task)
+		    | .profile_data.profile.string_table += [" " * (22*1024*1024)]' > "$large_profile"
 	for i in 1 2 3; do
 		storage_request "${HUATUO_BAMAI_TEST_TMPDIR}/seed-window-$i.json" -X POST -H 'Content-Type: application/json' \
 			--data-binary "@$large_profile" "${STORAGE_ADDR}/${index}/_doc?refresh=true" || fatal "cannot seed large profiling window $i"
@@ -121,9 +130,8 @@ functional_cases() {
 	CURRENT_CASE=profiling-task-type-isolation
 	local index window sibling
 	index=$(storage_test_index huatuo_continuous_profiling_test)
-	window=$(jq -c --arg id "$completed" '.[0] | .task_id=$id | .tracer_id="independent-window" |
-	    .uploaded_timestamp="2099-01-01T00:00:00Z" | .started_timestamp=.uploaded_timestamp |
-	    .observed_timestamp=.uploaded_timestamp' "$ROOT_DIR/integration/testdata/test_apiserver_profile_samples.json")
+	window=$(untimed_cpu_window "2099-01-01T00:00:00Z" \
+		| jq -c --arg id "$completed" '.task_id=$id | .tracer_id="independent-window"')
 	for sibling in "$window" "$(jq -c --arg id "$completed" '.tracer_id=$id | .tracer_type="tracing" | del(.profile_data)' <<< "$window")"; do
 		storage_request "${HUATUO_BAMAI_TEST_TMPDIR}/mixed-window.json" -X POST -H 'Content-Type: application/json' \
 			--data-binary "$sibling" "${STORAGE_ADDR}/${index}/_doc?refresh=true" || fatal "cannot seed shared index"
@@ -221,12 +229,10 @@ functional_cases() {
 	CURRENT_CASE=task-and-window-selectors
 	# Later windows with this task ID share the existing publication marker.
 	local fixtures="$HUATUO_BAMAI_TEST_TMPDIR/window-selectors.ndjson" selector response="$HUATUO_BAMAI_TEST_TMPDIR/window-selectors.json"
-	jq -c --arg task "$completed" '.[0] as $window |
-	    range(1;4) as $i | {index:{}}, ($window |
-	    .uploaded_timestamp="2099-12-01T00:00:00Z" | .observed_timestamp=.uploaded_timestamp |
-	    .started_timestamp=.uploaded_timestamp | .task_id=(if $i==3 then "other-task" else $task end) |
-	    .id=("window-"+($i|tostring)) | .tracer_id=.id)' \
-		"$ROOT_DIR/integration/testdata/test_apiserver_profile_samples.json" > "$fixtures"
+	untimed_cpu_window "2099-12-01T00:00:00Z" \
+		| jq -c --arg task "$completed" 'range(1;4) as $i | {index:{}}, (
+		    .task_id=(if $i==3 then "other-task" else $task end) |
+		    .id=("window-"+($i|tostring)) | .tracer_id=.id)' > "$fixtures"
 	storage_request "$response" -X POST -H 'Content-Type: application/x-ndjson' --data-binary "@$fixtures" \
 		"$STORAGE_ADDR/$index/_bulk?refresh=true" || fatal "cannot seed independent windows"
 	jq -e '.errors==false' "$response" > /dev/null || fatal "window fixture was rejected"

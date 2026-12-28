@@ -76,6 +76,10 @@ func (mapper) Fields(document *Document) (map[string]any, error) {
 	if document.TaskID != "" {
 		fields[types.DocumentFieldTaskID] = document.TaskID
 	}
+	if document.ProfileData.FirstMS != 0 {
+		fields["profile_data.first_ms"] = document.ProfileData.FirstMS
+		fields["profile_data.last_ms"] = document.ProfileData.LastMS
+	}
 	document.Metadata.AddFields(fields)
 
 	return fields, nil
