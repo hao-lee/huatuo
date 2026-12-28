@@ -161,6 +161,7 @@ def grafana(work):
         'docker', 'run', '-d', '--network=host', '-v', f'{prov}:/etc/grafana/provisioning:ro',
         '-e', 'GF_SERVER_HTTP_ADDR=127.0.0.1', '-e', 'GF_SERVER_HTTP_PORT=13000',
         '-e', 'GF_AUTH_ANONYMOUS_ENABLED=true', '-e', 'GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer',
+        '-e', 'GF_PLUGINS_PREINSTALL_DISABLED=true',
         '-e', 'GF_INSTALL_PLUGINS=yesoreyeram-infinity-datasource 3.4.1,volkovlabs-echarts-panel 7.2.2',
         'grafana/grafana-oss:12.0.3'], text=True).strip()
     try:
@@ -225,6 +226,8 @@ def check(page,item):
         start,end=int(params['from']),int(params['to'])
         selector=params['queries'][0]['labelSelector']
         print(view,selector,start,end,end-start,response.status)
+        if comm:
+            assert 'comm="yes"' in selector,selector
         assert task in selector and response.ok,response.text()[:600]
         result=response.json()['results']['A']['frames'][0]['data']['values']
         assert '__ts_ms' not in str(result)
@@ -250,8 +253,11 @@ def check(page,item):
     assert part<total
     start,end,narrow=inspect(lambda:drag(center-20,center+20),'narrow')
     assert end-start<55 and narrow<part
-    url=item['result_url']+'&'+urlencode({'var-sample_filters':',comm="yes"'})
-    inspect(lambda:page.goto(url),'filtered','yes')
+    def choose_comm():
+        page.get_by_role('button',name='Filter comm',exact=True).click()
+        page.get_by_role('option',name='yes',exact=True).click()
+    lo,hi,filtered=inspect(choose_comm,'filtered','yes')
+    assert (lo,hi)==(start,end) and filtered<=narrow
 
 def run(work):
     configure(work)
