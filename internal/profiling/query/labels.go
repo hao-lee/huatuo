@@ -235,6 +235,7 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 			}
 
 			samples += len(profile.Sample)
+			selected := profile.Sample[:0]
 			for _, sample := range profile.Sample {
 				if err := ctx.Err(); err != nil {
 					return err
@@ -249,7 +250,8 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 				}
 
 				labelCount += len(sample.Label)
-				for _, label := range sample.Label {
+				timeIndex := -1
+				for i, label := range sample.Label {
 					if label == nil {
 						return errors.New("stored sample contains a nil label")
 					}
@@ -259,36 +261,29 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 						return fmt.Errorf("stored sample label has invalid key index %d", label.Key)
 					}
 
+					if name == types.ProfileLabelTimestampMS && document.ProfileData.ProfileType == profiling.ProfileTypeCpuSample {
+						if timeIndex != -1 || label.Str != 0 || label.Num <= 0 {
+							return errors.New("invalid stored CPU sample timestamp")
+						}
+						timeIndex = i
+						continue
+					}
 					if _, err := profileLabelValue(profile, label); err != nil {
 						return err
 					}
 				}
-			}
-
-			if document.ProfileData.ProfileType == profiling.ProfileTypeCpuSample {
-				// The merger ignores numeric label values. Remove the private key before grouping.
-				keep := profile.Sample[:0]
-				for _, sample := range profile.Sample {
-					if sample == nil {
+				if timeIndex >= 0 {
+					ms := sample.Label[timeIndex].Num
+					if span := filter.SampleRange; span != nil && (ms < span.Start.UnixMilli() || ms >= span.End.UnixMilli()) {
 						continue
 					}
-					selected := true
-					for i, label := range sample.Label {
-						if profile.StringTable[label.Key] != types.ProfileLabelTimestampMS {
-							continue
-						}
-						if span := filter.SampleRange; span != nil {
-							selected = span.Start.UnixMilli() <= label.Num && label.Num < span.End.UnixMilli()
-						}
-						sample.Label = slices.Delete(sample.Label, i, i+1)
-						break
-					}
-					if selected {
-						keep = append(keep, sample)
-					}
+					// Numeric label values are ignored by the merger. Time only selects hits.
+					sample.Label = slices.Delete(sample.Label, timeIndex, timeIndex+1)
 				}
-				profile.Sample = keep
+				selected = append(selected, sample)
 			}
+
+			profile.Sample = selected
 			if latestOnly {
 				if latest == nil || profile.TimeNanos > latest.ProfileData.Profile.TimeNanos {
 					latest = document
