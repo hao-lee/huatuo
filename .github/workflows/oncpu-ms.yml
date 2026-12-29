@@ -1,0 +1,45 @@
+name: Native OnCPU milliseconds
+on:
+  push:
+    branches: [profiler-ms-busy-capacity-ci]
+permissions:
+  contents: read
+jobs:
+  recording:
+    strategy:
+      fail-fast: false
+      matrix:
+        seconds: [60, 90]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate Huatuo test prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+      - name: Build platform and isolated query probe
+        run: |
+          mkdir -p _output/bin _output/bpf
+          cp bpf/*.o _output/bpf/
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          go build -o _output/bin/profiler ./cmd/profiler
+          go test -c -o _output/bin/cost ./internal/profiling/query
+      - name: Capture and replay on ES
+        run: |
+          sudo sysctl -w vm.max_map_count=262144
+          docker run -d --name busy-es -p 127.0.0.1:19200:9200 -e discovery.type=single-node -e xpack.security.enabled=false -e 'ES_JAVA_OPTS=-Xms3g -Xmx3g' docker.elastic.co/elasticsearch/elasticsearch:8.15.5
+          trap 'docker inspect -f "{{.State.OOMKilled}}" busy-es; docker rm -f busy-es' EXIT
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://127.0.0.1:19200/
+          sudo python3 -u integration/testdata/busy.py ${{ matrix.seconds }}
