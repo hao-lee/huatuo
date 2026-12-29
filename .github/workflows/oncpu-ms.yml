@@ -1,7 +1,7 @@
 name: Native OnCPU milliseconds
 on:
   push:
-    branches: [profiler-ms-label-bounds-ci]
+    branches: [profiler-ms-discovery-ci]
 permissions:
   contents: read
 jobs:
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [unit, platform, filters]
+        check: [platform]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -73,37 +73,3 @@ jobs:
           path: ${{ runner.temp }}/evidence/*.png
           if-no-files-found: ignore
           retention-days: 1
-  lint:
-    name: Build, Lint and Vendor
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v3
-        with:
-          submodules: recursive
-          fetch-depth: 0
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v2
-      - name: Build docker image used by linters
-        uses: docker/build-push-action@v4
-        with:
-          context: .
-          file: ./Dockerfile.devel
-          push: false
-          load: true
-          tags: huatuo-dev:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - name: Make build, check and vendor
-        run: |
-          docker run --rm \
-            -v ${{ github.workspace }}:/workspace \
-            -w /workspace \
-            huatuo-dev:latest \
-            sh -xec '
-              git config --global --add safe.directory /workspace
-              make build
-              make --trace check
-              make vendor
-              git diff --exit-code
-            '

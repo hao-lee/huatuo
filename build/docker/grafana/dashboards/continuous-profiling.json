@@ -24,7 +24,18 @@
 	"editable": false,
 	"fiscalYearStartMonth": 0,
 	"graphTooltip": 0,
-	"links": [],
+	"links": [
+		{
+			"type": "link",
+			"title": "Find profiles in range",
+			"tooltip": "Reload profile choices for the current time range and clear filters",
+			"icon": "search",
+			"url": "/d/continuous-profiling",
+			"keepTime": true,
+			"includeVars": false,
+			"targetBlank": true
+		}
+	],
 	"panels": [
 		{
 			"id": 5,

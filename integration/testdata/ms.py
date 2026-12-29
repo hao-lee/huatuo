@@ -264,6 +264,57 @@ def check(page,item):
     lo,hi,filtered=inspect(choose_comm,'filtered','yes')
     assert (lo,hi)==(start,end) and filtered<=narrow
 
+def navigate(browser,item):
+    page=browser.new_page(viewport={'width':1550,'height':1150})
+    page.set_default_timeout(5000)
+    base=GRAFANA+'/d/continuous-profiling/continuous-profiling?orgId=1&timezone=browser'
+    hour=base+'&from=now-1h&to=now'
+    blank='&var-region=&var-hostname=&var-scope=NOT%20_exists_:container_id&var-container_id=$__all&var-type=&var-task_id=&var-sample_filters='
+    def report(case):
+        page.wait_for_timeout(2200)
+        print('NAV',case,page.url, page.locator('body').inner_text()[:430].replace('\n',' '))
+        page.screenshot(path=os.environ['HUATUO_BROWSER_EVIDENCE']+'/'+case+'.png')
+    def enter(case):
+        page.locator('a[href*="/d/continuous-profiling"]').first.click()
+        report(case)
+    def back(case):
+        before=page.evaluate('performance.timeOrigin')
+        page.locator('a[href$="/dashboards"]').first.click()
+        page.wait_for_timeout(800)
+        enter(case)
+        print('SPA',case,page.evaluate('performance.timeOrigin')==before)
+    def recover(case):
+        link=page.get_by_text('Find profiles in range',exact=True).first
+        link.wait_for(timeout=10000)
+        print('Link',link.evaluate('e => e.outerHTML').strip()[:400])
+        with page.expect_popup(timeout=10000) as popup:
+            link.click()
+        fresh=popup.value
+        fresh.wait_for_function("() => new URLSearchParams(location.search).get('var-hostname') === " +json.dumps(NODE),timeout=20000)
+        fresh.wait_for_timeout(1000)
+        print('Recovered',case,fresh.url,fresh.locator('body').inner_text()[:450])
+        params=parse_qs(urlparse(fresh.url).query)
+        assert params['var-region']==['test'] and params['var-type'][0].startswith('process_')
+        assert params['from'][0]=='now-1h' or 3590000<int(params['to'][0])-int(params['from'][0])<3610000
+        assert not params.get('var-sample_filters')
+        fresh.screenshot(path=os.environ['HUATUO_BROWSER_EVIDENCE']+'/'+case+'-recovered.png')
+        fresh.close()
+    page.goto(hour+blank)
+    report('blank')
+    recover('blank')
+    back('backblank')
+    recover('backblank')
+    page.goto(GRAFANA+'/dashboards')
+    enter('fresh')
+    assert parse_qs(urlparse(page.url).query)['var-hostname']==[NODE]
+    page.goto(base+'&from=now-4h&to=now-3h')
+    report('empty-range')
+    page.locator('button[data-testid*="TimePicker"],button[data-testid*="Time picker"],button[aria-label*="Time range"],button[aria-label*="time range"]').first.click()
+    page.get_by_text('Last 1 hour',exact=True).first.click()
+    report('changed-hour')
+    recover('changed-hour')
+    page.close()
+
 def run(work):
     configure(work)
     http(ES+MAIN,'PUT',json.loads(Path('docs/configuration/oncpu-ms.json').read_text()))
@@ -279,6 +330,7 @@ def run(work):
             page=browser.new_page(viewport={'width':1500,'height':1100})
             verify_summary(page,off)
             check(browser.new_page(viewport={'width':1500,'height':1100}),cpu)
+            navigate(browser,cpu)
             browser.close()
 
 Path(os.environ['HUATUO_BROWSER_EVIDENCE']).mkdir(exist_ok=True)
