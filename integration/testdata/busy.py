@@ -156,13 +156,13 @@ def mem(pid):
     lines=Path(f'/proc/{pid}/status').read_text().splitlines()
     return {k[:-1]:int(v) for k,v,*_ in (line.split() for line in lines if line.startswith(('VmRSS:', 'VmHWM:')))}
 
-def cpu(pid):
+def process_cpu(pid):
     fields=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
     return [int(x)/os.sysconf('SC_CLK_TCK') for x in fields[11:15]]
 
 def snapshot(agent,server):
-    a=cpu(agent.pid)
-    return time.monotonic(),a[:2]+a[2:]+cpu(server.pid)[:2]
+    a=process_cpu(agent.pid)
+    return time.monotonic(),a[:2]+a[2:]+process_cpu(server.pid)[:2]
 
 def report(phase,previous,agent,server):
     end,current=snapshot(agent,server)
@@ -170,7 +170,7 @@ def report(phase,previous,agent,server):
 
 bpf={}
 def inspect_profiler(pid,peak):
-    peak['profiler_seconds']=max(peak.get('profiler_seconds',0),sum(cpu(pid)[:2]))
+    peak['profiler_seconds']=max(peak.get('profiler_seconds',0),sum(process_cpu(pid)[:2]))
     for fd in Path(f'/proc/{pid}/fdinfo').iterdir():
         try:
             info=dict(row.split(':',1) for row in fd.read_text().splitlines() if ':' in row)
@@ -309,7 +309,7 @@ def replay(work,docs,timed):
             wait_ready(API,'owner')
             time.sleep(2)
             base=mem(server.pid)
-            prev=cpu(server.pid)
+            prev=process_cpu(server.pid)
             start=time.monotonic()
             try:
                 result=api('/flamegraph/querier.v1.QuerierService/'+method,'POST',body,token='summary')
@@ -319,7 +319,7 @@ def replay(work,docs,timed):
                 print('RSS error',str(err)[:450])
                 assert n>1000000 and mode=='full' and '1000000' in str(err)
             finally:
-                print("PROC",seconds,"query",mode,"elapsed",round(time.monotonic()-start,4),"api user+sys",[round(x-y,4) for x,y in zip(cpu(server.pid),prev)][:2])
+                print("PROC",seconds,"query",mode,"elapsed",round(time.monotonic()-start,4),"api user+sys",[round(x-y,4) for x,y in zip(process_cpu(server.pid),prev)][:2])
                 print('RSS api KiB',seconds,mode,'s',round(time.monotonic()-start,3),'before',base,'after',mem(server.pid))
             time.sleep(5)
             print('RSS api +5s KiB',seconds,mode,mem(server.pid))
