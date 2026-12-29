@@ -1,0 +1,58 @@
+name: Native OnCPU milliseconds
+on:
+  push:
+    branches: [profiler-ms-xid-ci]
+permissions:
+  contents: read
+jobs:
+  recording:
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [unit, profiling, filters]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.14'
+          cache: true
+      - name: Generate Huatuo test prerequisites
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang libbpf-dev libelf-dev capnproto
+          go install github.com/vektra/mockery/v2@v2.53.6
+          go install capnproto.org/go/capnp/v3/capnpc-go@v3.1.0-alpha.2
+          make gen-build
+          git diff --exit-code -- apis/
+      - name: Check both profile filter and label contracts in Elasticsearch
+        if: matrix.check == 'filters'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo sysctl -w vm.max_map_count=262144
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          for test in test_apiserver_profile_labels.sh test_apiserver_profile_filters.sh; do
+            sudo bash integration/run.sh "$test" 2>&1 | tee "$RUNNER_TEMP/$test.log"
+            grep -F "PASS: $test (1/1)" "$RUNNER_TEMP/$test.log"
+          done
+      - name: Exercise native profiling, large raw pages and independent window selection
+        if: matrix.check == 'profiling'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo sysctl -w vm.max_map_count=262144 kernel.perf_event_paranoid=1
+          go build -o _output/bin/huatuo-apiserver ./cmd/huatuo-apiserver
+          go build -o _output/bin/huatuo-bamai ./cmd/huatuo-bamai
+          go build -o _output/bin/profiler ./cmd/profiler
+          make _output/tests/profiling-probe
+          mkdir -p _output/bpf
+          cp bpf/*.o _output/bpf/
+          sudo bash integration/run.sh test_apiserver_profiling.sh 2>&1 | tee "$RUNNER_TEMP/profiling.log"
+          grep -F 'PASS: test_apiserver_profiling.sh (1/1)' "$RUNNER_TEMP/profiling.log"
+      - name: Run affected unit tests
+        if: matrix.check == 'unit'
+        run: go test -count=1 ./cmd/profiler/... ./internal/profiling/... ./pkg/profiling/... ./pkg/types
