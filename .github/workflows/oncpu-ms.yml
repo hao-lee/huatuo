@@ -1,7 +1,7 @@
 name: Native OnCPU milliseconds
 on:
   push:
-    branches: [profiler-ms-process-rss-ci]
+    branches: [profiler-ms-process-cpu-ci]
 permissions:
   contents: read
 jobs:

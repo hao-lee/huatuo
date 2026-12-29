@@ -156,6 +156,29 @@ def mem(pid):
     lines=Path(f'/proc/{pid}/status').read_text().splitlines()
     return {k[:-1]:int(v) for k,v,*_ in (line.split() for line in lines if line.startswith(('VmRSS:', 'VmHWM:')))}
 
+def cpu(pid):
+    fields=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
+    return [int(x)/os.sysconf('SC_CLK_TCK') for x in fields[11:15]]
+
+def snapshot(agent,server):
+    a=cpu(agent.pid)
+    return time.monotonic(),a[:2]+a[2:]+cpu(server.pid)[:2]
+
+def report(phase,previous,agent,server):
+    end,current=snapshot(agent,server)
+    print("PROC",seconds,phase,"elapsed",round(end-previous[0],4),"agent child server user+sys",[round(x-y,4) for x,y in zip(current,previous[1])])
+
+bpf={}
+def inspect_profiler(pid,peak):
+    peak['profiler_seconds']=max(peak.get('profiler_seconds',0),sum(cpu(pid)[:2]))
+    for fd in Path(f'/proc/{pid}/fdinfo').iterdir():
+        try:
+            info=dict(row.split(':',1) for row in fd.read_text().splitlines() if ':' in row)
+            if 'prog_id' in info and 'run_time_ns' in info:
+                bpf[int(info['prog_id'])]=(int(info['run_cnt']),int(info['run_time_ns']))
+        except (OSError,KeyError,ValueError):
+            pass
+
 def monitor(agent,server,done,peak):
     while not done.wait(.1):
         try:
@@ -166,6 +189,7 @@ def monitor(agent,server,done,peak):
                 try:
                     if os.readlink(exe)==str(BINS/'profiler'):
                         p+=mem(exe.parent.name)['VmRSS']
+                        inspect_profiler(exe.parent.name,peak)
                 except (KeyError,OSError):
                     pass
             for k,v in dict(agent=a,api=b,profiler=p,node=a+p).items():
@@ -185,15 +209,21 @@ def capture(work):
         workers=[stack.enter_context(process('taskset','-c',str(cpu),'nice','-n','10','yes')) for cpu in cpus]
         time.sleep(3)
         print("RSS baseline KiB",seconds,"agent",mem(agent.pid),"api",mem(server.pid))
+        start=snapshot(agent,server)
+        time.sleep(15)
+        report("idle",start,agent,server)
         done=threading.Event()
         peak={}
         thread=threading.Thread(target=monitor,args=(agent.pid,server.pid,done,peak),daemon=True)
         thread.start()
         before=ticks()
+        start=snapshot(agent,server)
         item=job("oncpu")
+        report("capture",start,agent,server)
         after=ticks()
         done.set()
         thread.join()
+        print("PROC",seconds,"profiler last",peak.get("profiler_seconds"),"bpf runs ns",bpf)
         print("RSS capture peak KiB",seconds,peak,"after agent",mem(agent.pid),"api",mem(server.pid))
         assert all(w.poll() is None for w in workers)
     busy={c:round(1-(after[c][1]-before[c][1])/(after[c][0]-before[c][0]),4) for c in cpus}
@@ -279,6 +309,7 @@ def replay(work,docs,timed):
             wait_ready(API,'owner')
             time.sleep(2)
             base=mem(server.pid)
+            prev=cpu(server.pid)
             start=time.monotonic()
             try:
                 result=api('/flamegraph/querier.v1.QuerierService/'+method,'POST',body,token='summary')
@@ -288,11 +319,20 @@ def replay(work,docs,timed):
                 print('RSS error',str(err)[:450])
                 assert n>1000000 and mode=='full' and '1000000' in str(err)
             finally:
+                print("PROC",seconds,"query",mode,"elapsed",round(time.monotonic()-start,4),"api user+sys",[round(x-y,4) for x,y in zip(cpu(server.pid),prev)][:2])
                 print('RSS api KiB',seconds,mode,'s',round(time.monotonic()-start,3),'before',base,'after',mem(server.pid))
             time.sleep(5)
             print('RSS api +5s KiB',seconds,mode,mem(server.pid))
 
 with tempfile.TemporaryDirectory() as tmp:
     work=Path(tmp)
-    docs=capture(work)
+    stats=Path('/proc/sys/kernel/bpf_stats_enabled')
+    old=stats.read_text() if stats.exists() else None
+    try:
+        if old is not None:
+            stats.write_text('1')
+        docs=capture(work)
+    finally:
+        if old is not None:
+            stats.write_text(old)
     replay(work,docs,True)
