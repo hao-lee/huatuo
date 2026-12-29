@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -166,8 +167,20 @@ func matchSampleLabels(profile *googlev1.Profile, sample *googlev1.Sample, match
 	return true, nil
 }
 
-func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context, selection *profilingstore.Filter, visit func(*profilingstore.Document) error) error {
-	filter := *selection
+// selectCPUSamples uses a half-open hit-time range for a single CPU task.
+// Omitted protobuf bounds (0, 0) retain the upload-time query.
+func selectCPUSamples(filter *profilingstore.Filter) {
+	if filter.ProfileType != profiling.ProfileTypeCpuSample || (filter.TaskID == "" && filter.ID == "") {
+		return
+	}
+	if filter.StartTime.UnixMilli() == 0 && filter.EndTime.UnixMilli() == 0 {
+		return
+	}
+	filter.SampleRange = &observation.TimeRange{Start: filter.StartTime, End: filter.EndTime}
+	filter.StartTime, filter.EndTime = time.Time{}, time.Time{}
+}
+
+func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context, filter *profilingstore.Filter, visit func(*profilingstore.Document) error) error {
 	var metadata []string
 	var err error
 	if filter.ProfileType != "" {
@@ -183,17 +196,9 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 	}
 
 	filter.Limit = maxProfileQueryRecords + 1
-	taskID := cmp.Or(filter.TaskID, filter.ID)
-	// Omitted protobuf bounds become Unix epoch timestamps. Keep the original
-	// upload-time query when the caller did not select a sample range.
-	hasRange := filter.StartTime.UnixMilli() != 0 || filter.EndTime.UnixMilli() != 0
-	if filter.ProfileType == profiling.ProfileTypeCpuSample && taskID != "" && filter.Window == nil && hasRange {
-		filter.SampleRange = &observation.TimeRange{Start: filter.StartTime, End: filter.EndTime}
-		filter.StartTime, filter.EndTime = time.Time{}, time.Time{}
-	}
 	records, samples, labelCount := 0, 0, 0
 	var latest *profilingstore.Document
-	err = s.profileStorage.Search(ctx, &filter, func(batch []*profilingstore.Document) error {
+	err = s.profileStorage.Search(ctx, filter, func(batch []*profilingstore.Document) error {
 		if len(batch) > maxProfileQueryRecords-records {
 			return fmt.Errorf("%w: matching profiles exceed %d records; narrow the time range or filters", ErrInvalidQuery, maxProfileQueryRecords)
 		}
@@ -306,7 +311,7 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 	}
 
 	if records == 0 && filter.SampleRange != nil {
-		published, err := s.profileStorage.IsCommitted(ctx, taskID)
+		published, err := s.profileStorage.IsCommitted(ctx, cmp.Or(filter.TaskID, filter.ID))
 		if err != nil {
 			return err
 		}
@@ -471,7 +476,16 @@ func (s *ProfileQueryService) collectSampleLabels(ctx context.Context, selector 
 		documentNames[definitions[i].Name] = true
 	}
 	documentNames["id"] = true
-	err = s.visitSelectedProfileDocuments(ctx, &selector.DocumentFilter, func(document *profilingstore.Document) error {
+	filter := selector.DocumentFilter
+	selectCPUSamples(&filter)
+	if span := filter.SampleRange; span != nil {
+		// LabelNames and LabelValues include the final millisecond.
+		if span.End.UnixMilli() == math.MaxInt64 {
+			return nil, fmt.Errorf("%w: label end time out of range", ErrInvalidQuery)
+		}
+		span.End = span.End.Add(time.Millisecond)
+	}
+	err = s.visitSelectedProfileDocuments(ctx, &filter, func(document *profilingstore.Document) error {
 		profileType := document.ProfileData.ProfileType
 		for _, matcher := range selector.SampleMatchers {
 			if !profiling.SupportsStoredSampleLabel(profileType, matcher.Name) {

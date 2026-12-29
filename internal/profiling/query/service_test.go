@@ -3083,6 +3083,19 @@ func TestOnCPUSelectionByHitTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A single millisecond is inclusive for label discovery but empty for a flame graph.
+	values, err := service.LabelValues(t.Context(), &typesv1.LabelValuesRequest{
+		Name:     "pid",
+		Matchers: []string{`{__profile_type__="` + typ + `",scope="host",id="job-1"}`},
+		Start:    5005,
+		End:      5005,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(values.Names, []string{"123"}) {
+		t.Fatalf("labels at 5005 ms = %v, want [123]", values.Names)
+	}
 	for _, tc := range []struct {
 		start, end int64
 		selector   string
