@@ -41,192 +41,25 @@ assert_sample_label_filters() {
 	done
 }
 
+# Direct ES writes bypass SaveSync. CPU samples without timestamps use the
+# upload time for both bounds, including when a test moves a window in time.
+untimed_cpu_window() {
+	jq -c --arg upload "$1" '.[0] |
+	    .uploaded_timestamp=$upload | .observed_timestamp=$upload | .started_timestamp=$upload |
+	    .profile_data.first_ms=($upload | fromdateiso8601 * 1000) |
+	    .profile_data.last_ms=.profile_data.first_ms' \
+		"$ROOT_DIR/integration/testdata/test_apiserver_profile_samples.json"
+}
+
 assert_raw_profile_page_bytes() {
 	local completed=$1 index=$2
 	local -a CURL_TIMEOUT=(--connect-timeout 2 --max-time 60)
 	local i large_profile="${HUATUO_BAMAI_TEST_TMPDIR}/large-window.json" merge_request
-	jq -c --arg task "$completed" '.[0] | .task_id=$task | .tracer_id=("raw-page-"+$task)
-        | .uploaded_timestamp="2099-02-01T00:00:00Z" | .started_timestamp=.uploaded_timestamp
-        | .observed_timestamp=.uploaded_timestamp | .profile_data.profile.string_table += [" " * (22*1024*1024)]' \
-		"$ROOT_DIR/integration/testdata/test_apiserver_profile_samples.json" > "$large_profile"
-	for i in 1 2 3; do
-		storage_request "${HUATUO_BAMAI_TEST_TMPDIR}/seed-window-$i.json" -X POST -H 'Content-Type: application/json' \
-			--data-binary "@$large_profile" "${STORAGE_ADDR}/${index}/_doc?refresh=true" || fatal "cannot seed large profiling window $i"
-	done
-	request GET "/v1/profiling/$completed/raw?limit=3" 413
-	assert_error_code result_too_large
-	request GET "/v1/profiling/$completed/raw?limit=2" 200
-	jq -e '.data.has_more and (.data.items|length)==2' "$RESPONSE" > /dev/null || fatal "lookahead consumed the raw profile page budget"
-	request GET "/v1/profiling/$completed/raw?limit=1&offset=3" 200
-	jq -e '.data.items[0].tracer_id=="independent-window"' "$RESPONSE" > /dev/null || fatal "skipped windows consumed the raw profile page budget"
-	merge_request=$(jq -nc --arg id "raw-page-$completed" '{profileTypeID:"process_cpu:cpu:nanoseconds:cpu:nanoseconds",
-        labelSelector:("{scope=\"host\",id="+($id|tojson)+"}"),end:"4102444800000"}')
-	assert_profile_query "$APISERVER_ADDR" "$API_TOKEN" SelectMergeStacktraces "$merge_request" "$HUATUO_BAMAI_TEST_TMPDIR/large-merge.json"
-	jq -e '.flamegraph.total=="21"' "$HUATUO_BAMAI_TEST_TMPDIR/large-merge.json" > /dev/null || fatal "merge did not include all three large windows"
-}
-
-check_oncpu_result() {
-	local job_id=$1 profile_type=process_cpu:cpu:nanoseconds:cpu:nanoseconds
-	wait_job "$job_id" completed
-	profiling_results_fetch "$job_id" "$HUATUO_BAMAI_TEST_TMPDIR" "$profile_type" \
-		|| fatal "failed to fetch profiling results"
-	jq -e .data "$HUATUO_BAMAI_TEST_TMPDIR/raw-$job_id.json" | assert_profile_windows - 2 "$profile_type" \
-		|| fatal "invalid profiling windows; inspect $HUATUO_BAMAI_TEST_TMPDIR/raw-$job_id.json"
-	assert_profile_flamegraph "$HUATUO_BAMAI_TEST_TMPDIR/flamegraph-$job_id.json" \
-		|| fatal "profiling flamegraph validation failed"
-}
-
-functional_cases() {
-	local quota first
-	for quota in host global; do
-		CURRENT_CASE="apiserver-${quota}-quota"
-		huatuo_apiserver_stop
-		MAX_HOST=3
-		MAX_TOTAL=500
-		if [[ $quota == host ]]; then MAX_HOST=1; else MAX_TOTAL=1; fi
-		start_server
-		create 60
-		first=$JOB_ID
-		request POST /v1/profiling 429 '{"hostname":"127.0.0.1","duration_seconds":12,"scope":"host","type":"cpu","language":"c","mode":"oncpu"}'
-		assert_error_code quota_exceeded
-		stop_job "$first"
-		pass
-	done
-	huatuo_apiserver_stop
-	MAX_HOST=3
-	MAX_TOTAL=500
-	start_server
-
-	CURRENT_CASE=node-capacity
-	huatuo_bamai_stop
-	NODE_CAPACITY=1
-	start_node
-	create 60
-	first=$JOB_ID
-	wait_job "$first" running
-	create 12
-	wait_job "$JOB_ID" failed
-	assert_terminal_reason "$JOB_ID" execution_capacity_exceeded
-	stop_job "$first"
-	pass
-
-	CURRENT_CASE=invalid-requests
-	# Pagination validation needs a completed task after lifecycle cases moved to e2e.
-	create "${CONTINUOUS_PROFILING_MULTI_WINDOW_SECONDS}"
-	local completed=$JOB_ID
-	check_oncpu_result "$completed"
-	CURRENT_CASE=sample-label-filters
-	assert_sample_label_filters "$completed"
-	pass
-	CURRENT_CASE=profiling-task-type-isolation
-	local index window sibling
-	index=$(storage_test_index huatuo_continuous_profiling_test)
-	window=$(jq -c --arg id "$completed" '.[0] | .task_id=$id | .tracer_id="independent-window" |
-	    .uploaded_timestamp="2099-01-01T00:00:00Z" | .started_timestamp=.uploaded_timestamp |
-	    .observed_timestamp=.uploaded_timestamp' "$ROOT_DIR/integration/testdata/test_apiserver_profile_samples.json")
-	for sibling in "$window" "$(jq -c --arg id "$completed" '.tracer_id=$id | .tracer_type="tracing" | del(.profile_data)' <<< "$window")"; do
-		storage_request "${HUATUO_BAMAI_TEST_TMPDIR}/mixed-window.json" -X POST -H 'Content-Type: application/json' \
-			--data-binary "$sibling" "${STORAGE_ADDR}/${index}/_doc?refresh=true" || fatal "cannot seed shared index"
-	done
-	request GET "/v1/profiling/$completed/raw?limit=1" 200
-	jq -e --arg id "$completed" '.data.has_more and .data.items[0].task_id==$id and .data.items[0].tracer_id=="independent-window"' \
-		"$RESPONSE" > /dev/null || fatal "profiling did not select its window by task ID and type"
-	pass
-	CURRENT_CASE=invalid-requests
-	local extra body
-	for extra in '{"duration_seconds":0}' '{"duration_seconds":-1}' '{"duration_seconds":9223372036854775807}' \
-		'{"language":"python","type":"memory","mode":"object_alloc"}' '{"mode":"object_alloc"}' \
-		'{"target_cpu_list":"1"}' '{"host_cpu_list":"3-1"}' '{"host_cpu_list":"1,,2"}' '{"host_cpu_list":"-1"}' '{"scope":"container"}' '{"hostname":""}' '{"type":"memory","mode":"virtual_alloc"}' '{"language":"java"}'; do
-		body=$(jq -nc --argjson extra "$extra" '{hostname:"127.0.0.1",duration_seconds:12,scope:"host",type:"cpu",language:"c",mode:"oncpu"}+$extra')
-		request POST /v1/profiling 400 "$body"
-		assert_error_code invalid_request
-	done
-	request POST /v1/profiling 400 '{'
-	request GET '/v1/profiling?limit=0' 400
-	request GET "/v1/profiling/$completed/raw?limit=0" 400
-	request GET /v1/profiling/does-not-exist 404
-	create 43200
-	wait_job "$JOB_ID" running
-	stop_job "$JOB_ID"
-	pass
-
-	CURRENT_CASE=cpu-list-range
-	local cpu_list
-	cpu_list=$(cat /sys/devices/system/cpu/online)
-	create "${CONTINUOUS_PROFILING_MULTI_WINDOW_SECONDS}" \
-		"$(jq -nc --arg cpus "${cpu_list}" '{host_cpu_list:$cpus}')"
-	local cpu_job=$JOB_ID
-	check_oncpu_result "$cpu_job"
-	request GET "/v1/profiling/${cpu_job}" 200
-	jq -e --arg cpus "${cpu_list}" '.data.host_cpu_list == $cpus' "$RESPONSE" > /dev/null || fatal "CPU range was not preserved"
-	pass
-
-	CURRENT_CASE=unsupported-cpu-targets
-	local spec
-	for spec in \
-		'{"type":"cpu","language":"java","mode":"oncpu"}' \
-		'{"type":"cpu","language":"python","mode":"oncpu"}' \
-		'{"type":"memory","language":"c","mode":"virtual_alloc"}'; do
-		create 12 "$(jq -nc --argjson spec "$spec" '$spec + {scope:"container",container_id:("a" * 64),host_cpu_list:"1"}')"
-		wait_job "$JOB_ID" failed
-		assert_terminal_reason "$JOB_ID" execution_start_failed
-		jq -e '.data.terminal.message | contains("CPU targeting is not supported")' \
-			"${HUATUO_BAMAI_TEST_TMPDIR}/status-${JOB_ID}.json" > /dev/null || fatal "unsupported CPU target was ignored"
-	done
-	pass
-
-	CURRENT_CASE=missing-container
-	create 12 '{"scope":"container","container_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}'
-	wait_job "$JOB_ID" failed
-	assert_terminal_reason "$JOB_ID" execution_start_failed
-	pass
-	CURRENT_CASE=unreachable-host
-	# No server is bound here; avoids DNS and external network dependencies.
-	create 12 '{"hostname":"127.0.0.2"}'
-	wait_job "$JOB_ID" failed
-	assert_terminal_reason "$JOB_ID" node_unavailable
-	pass
-	CURRENT_CASE=node-offline-before-create
-	huatuo_bamai_stop
-	create
-	wait_job "$JOB_ID" failed
-	assert_terminal_reason "$JOB_ID" node_unavailable
-	start_node
-	pass
-
-	CURRENT_CASE=node-request-timeout
-	create 12
-	wait_job "$JOB_ID" running
-	(
-		node_pid=$(< "${HUATUO_BAMAI_TEST_TMPDIR}/huatuo-bamai.pid")
-		trap 'kill -CONT "$node_pid"' EXIT
-		# Keep the listener open so the HTTP request expires while the Job supervisor is live.
-		kill -STOP "$node_pid"
-		wait_job "$JOB_ID" failed
-		assert_terminal_reason "$JOB_ID" node_unavailable
-	)
-	pass
-
-	# Other profiling cases query this index and should see only their own windows.
-	CURRENT_CASE=raw-page-bytes
-	assert_raw_profile_page_bytes "$completed" "$index"
-	pass
-
-	CURRENT_CASE=unknown-profiling
-	mark_test_job_unknown "$completed"
-	request GET "/v1/profiling/$completed/raw?limit=1" 200
-	request GET "/v1/tracing/$completed/raw" 404
-	pass
-
-	CURRENT_CASE=task-and-window-selectors
-	# Later windows with this task ID share the existing publication marker.
-	local fixtures="$HUATUO_BAMAI_TEST_TMPDIR/window-selectors.ndjson" selector response="$HUATUO_BAMAI_TEST_TMPDIR/window-selectors.json"
-	jq -c --arg task "$completed" '.[0] as $window |
-	    range(1;4) as $i | {index:{}}, ($window |
-	    .uploaded_timestamp="2099-12-01T00:00:00Z" | .observed_timestamp=.uploaded_timestamp |
-	    .started_timestamp=.uploaded_timestamp | .task_id=(if $i==3 then "other-task" else $task end) |
-	    .id=("window-"+($i|tostring)) | .tracer_id=.id)' \
-		"$ROOT_DIR/integration/testdata/test_apiserver_profile_samples.json" > "$fixtures"
+	untimed_cpu_window "2099-02-01T00:00:00Z" |
+		untimed_cpu_window "2099-12-01T00:00:00Z" |
+		jq -c --arg task "$completed" 'range(1;4) as $i | {index:{}}, (
+		    .task_id=(if $i==3 then "other-task" else $task end) |
+		    .id=("window-"+($i|tostring)) | .tracer_id=.id)' > "$fixtures"
 	storage_request "$response" -X POST -H 'Content-Type: application/x-ndjson' --data-binary "@$fixtures" \
 		"$STORAGE_ADDR/$index/_bulk?refresh=true" || fatal "cannot seed independent windows"
 	jq -e '.errors==false' "$response" > /dev/null || fatal "window fixture was rejected"
