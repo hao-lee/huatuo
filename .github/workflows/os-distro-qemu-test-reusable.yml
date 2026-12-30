@@ -33,7 +33,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_OS: ${{ inputs.os }}
         run: |
-          matrix=$(.github/workflows/scripts/vm-test/matrix.sh "$EVENT_NAME" "$INPUT_OS")
+          matrix=$(.github/workflows/scripts/vm-test/matrix.sh workflow_dispatch "$INPUT_OS")
           printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
 
   # start VMs and test in them

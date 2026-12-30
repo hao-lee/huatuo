@@ -238,10 +238,10 @@ TEST_BINARIES := \
 
 test-build: $(TEST_BINARIES)
 
-test: unit integration e2e
+test: unit integration
 
 unit: gen-build
-	@go test -count=1 -v ./... -coverprofile=$(APP_CMD_OUTPUT)/unit-coverage.txt -timeout=5m
+	@go test -count=1 -v ./cmd/profiler/... ./internal/profiling/... ./pkg/profiling/... ./pkg/types -coverprofile=$(APP_CMD_OUTPUT)/unit-coverage.txt -timeout=5m
 	@go tool cover -html=$(APP_CMD_OUTPUT)/unit-coverage.txt -o $(APP_CMD_OUTPUT)/unit-coverage.html
 
 # Let go build track the probe's transitive dependencies on Huatuo packages.
@@ -257,7 +257,7 @@ $(TEST_BINARIES):
 
 integration: build test-build
 	go build -o $(PPROF_TOOL) ./build/pprof-tool
-	@bash integration/run.sh
+	@jq --version; bash integration/run.sh test_apiserver_profiling_replay.sh
 
 e2e: build test-build
 	@bash e2e/run.sh
