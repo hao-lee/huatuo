@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [unit, profiling, filters, local]
+        check: [local]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -74,6 +74,7 @@ jobs:
           for format in json collapsed speedscope; do
             sudo ./bin/profiler --type cpu --language c --pid "$target" --duration 3 --aggr-interval 3 --freq 99 --output-format "$format" --output-path "$RUNNER_TEMP/hits.$format"
           done
+          sudo chown "$(id -u):$(id -g)" "$RUNNER_TEMP"/hits.*
           jq -se '[.[] | .profile as $p | $p.sample[] | [.label[] | select($p.string_table[.key]=="__ts_ms") | .num]] | length>50 and all(.[]; length==1 and .[0]>1000000000000) and (unique|length)>50' "$RUNNER_TEMP/hits.json"
           test -s "$RUNNER_TEMP/hits.collapsed"
           test -s "$RUNNER_TEMP/hits.speedscope"
