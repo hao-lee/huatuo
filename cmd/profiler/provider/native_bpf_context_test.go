@@ -501,7 +501,7 @@ func TestNativeFinalizationDrainsBothRings(t *testing.T) {
 							return &base
 						}
 
-						return &abi.ProfilerOnCPUEvent{Base: base}
+						return &abi.ProfilerOnCPUEvent{Base: base, KernelObservedNS: 1000000000}
 					}
 					a := &frozenRingReaderStub{batches: []bpf.PerfEventBatch{{Events: []any{event(2)}}}}
 					b := &frozenRingReaderStub{batches: []bpf.PerfEventBatch{{Events: []any{event(3)}}}}
@@ -533,6 +533,12 @@ func TestNativeFinalizationDrainsBothRings(t *testing.T) {
 						}
 
 						for i := range batch.Samples {
+							hasTimestamp := slices.ContainsFunc(batch.Samples[i].Labels, func(label types.ProfileLabel) bool {
+								return label.Name == types.ProfileLabelTimestampMS && label.NumberValue > 0
+							})
+							if hasTimestamp == memory {
+								t.Fatalf("memory=%t, unexpected sample labels: %v", memory, batch.Samples[i].Labels)
+							}
 							total += batch.Samples[i].Value
 						}
 
@@ -1070,7 +1076,7 @@ func TestExtractNativeEvent(t *testing.T) {
 	}
 	onCPU := &abi.ProfilerOnCPUEvent{CPU: 0}
 	got, cpu, err = extractNativeEvent(onCPU)
-	if err != nil || got != &onCPU.Base || cpu == nil || *cpu != 0 {
+	if err != nil || got != &onCPU.Base || cpu != onCPU || cpu.CPU != 0 {
 		t.Fatalf("on-CPU source=%p cpu=%v err=%v", got, cpu, err)
 	}
 	for _, record := range []any{nil, 42, (*abi.ProfilerEventBase)(nil), (*abi.ProfilerOnCPUEvent)(nil)} {

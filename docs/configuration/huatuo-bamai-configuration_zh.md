@@ -288,6 +288,28 @@ Java 使用 `ToolDir` 下的 `bin/asprof` 和 `lib/libasyncProfiler.so`，Python
 | `Username` | Basic Auth 用户名，默认为空。 |
 | `Password` | Basic Auth 密码，默认为空。生产环境建议使用强密码并启用 HTTPS。 |
 
+**可选的 Profiling 索引映射**
+
+新建 Elasticsearch 主索引时，可将以下映射合入建索引请求。已有索引模板时，将相应字段合入模板的 `mappings`。
+
+```json
+{
+	"mappings": {
+		"properties": {
+			"profile_data": {
+				"properties": {
+					"first_ms": { "type": "long" },
+					"last_ms": { "type": "long" },
+					"profile": { "type": "object", "enabled": false }
+				}
+			}
+		}
+	}
+}
+```
+
+CPU 查询使用 `first_ms` 和 `last_ms` 筛选可能包含选区样本的窗口。apiserver 从 `_source` 读取完整的 pprof，再筛选样本。设置 `enabled: false` 可省去为各类 profile 内部字段建立索引的开销。这些字段仍可读回，但无法直接在 Elasticsearch 中搜索。
+
 #### 6.2 本地文件
 
 ```toml

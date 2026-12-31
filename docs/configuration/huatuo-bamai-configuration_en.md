@@ -287,6 +287,28 @@ See [CLI Tracing API](../reference/tracing-api_en.md) for requests and results.
 | `Username` | Basic Auth username. Empty by default. |
 | `Password` | Basic Auth password. Empty by default. Use a strong password and enable HTTPS in production. |
 
+**Optional profiling index mapping**
+
+When creating the main Elasticsearch index, you can include the following mapping in the create index request. If you use an index template, merge the fields into its `mappings`.
+
+```json
+{
+	"mappings": {
+		"properties": {
+			"profile_data": {
+				"properties": {
+					"first_ms": { "type": "long" },
+					"last_ms": { "type": "long" },
+					"profile": { "type": "object", "enabled": false }
+				}
+			}
+		}
+	}
+}
+```
+
+CPU queries use `first_ms` and `last_ms` to find windows that may contain samples in the selected time range. The apiserver reads the full pprof payload from `_source` and filters the samples. Setting `enabled: false` skips indexing the payload for all profile types. Its contents remain retrievable but cannot be searched directly in Elasticsearch.
+
 #### 6.2 Local files
 
 ```toml
