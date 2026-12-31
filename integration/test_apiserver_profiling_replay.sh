@@ -8,28 +8,47 @@ set -euo pipefail
 source "${ROOT_DIR}/integration/lib_apiserver.sh"
 source "${ROOT_DIR}/integration/lib_apiserver_query.sh"
 require_commands python3
+readonly HIT_PROFILE_TYPE=process_cpu:cpu:nanoseconds:cpu:nanoseconds
 
 # Older jq versions emit nanosecond timestamps in scientific notation,
 # which the probe cannot decode into int64 fields.
 replay_window() {
 	cat << EOF
 {"tracer_id":"$1","started_unix_nano":1700000000000000000,
- "profile_type":"${3:-process_cpu:cpu:nanoseconds:cpu:nanoseconds}",
+ "profile_type":"${3:-$HIT_PROFILE_TYPE}",
  "aggregated":{"time_nanos":1700000001000000000,"frames":[{"name":"duplicate_window_fixture"}],
  "stacks":[[0]],"samples":[{"user_stack":1,"value":$2}]}}
 EOF
 }
 
+assert_hit_weight() {
+	local actual
+	actual=$(jq -er '.flamegraph.total' "$1") || return 1
+	assert_eq "$actual" "$2" "selected hit weight"
+}
+
+query_and_verify_flamegraph() {
+	local selector=$1 start=$2 end=$3 expected_weight=$4 expected_status=${5:-200} scope=${6:-host}
+	local body result="$HUATUO_BAMAI_TEST_TMPDIR/hit-flamegraph.json"
+	body=$(jq -nc --arg type "$HIT_PROFILE_TYPE" --arg s "{scope=\"$scope\",$selector}" \
+		--arg start "17000000000$start" --arg end "17000000000$end" \
+		'{profileTypeID:$type,labelSelector:$s,start:$start,end:$end}')
+	assert_profile_query "$APISERVER_ADDR" "$API_TOKEN" SelectMergeStacktraces "$body" "$result" "$expected_status"
+	if [[ $expected_status == 200 ]]; then
+		assert_hit_weight "$result" "$expected_weight" || fatal "wrong weight for $body"
+	fi
+}
+
 # Submit out-of-order hits through the Agent so SaveSync derives both bounds.
-check_hit_selection() {
+replay_and_verify_hit_selection() {
 	local task=d0000000000000005140 first=d0000000000000005150 second=d0000000000000005160
-	local type=process_cpu:cpu:nanoseconds:cpu:nanoseconds id ms selector body name
+	local id ms selector body name
 	local result="$HUATUO_BAMAI_TEST_TMPDIR/hit-selection.json"
 	for id in "$first" "$second"; do
 		ms=1700000000020
 		if [[ $id == "$second" ]]; then ms=1700000000030; fi
 		"$PROBE" submit-window "$task" << EOF
-{"tracer_id":"$id","started_unix_nano":1700000000000000000,"profile_type":"$type",
+{"tracer_id":"$id","started_unix_nano":1700000000000000000,"profile_type":"$HIT_PROFILE_TYPE",
  "aggregated":{"time_nanos":1700000001000000000,"frames":[{"name":"hit"}],"stacks":[[0]],
  "label_sets":[[{"name":"__ts_ms","kind":2,"number_value":$ms},{"name":"pid","kind":1,"string_value":"123"}],
   [{"name":"__ts_ms","kind":2,"number_value":1700000000010},{"name":"pid","kind":1,"string_value":"456"}]],
@@ -41,7 +60,7 @@ EOF
 	for selector in "$by_task" "$by_window" "$by_task,$by_window"; do
 		for ms in 1700000000020 1700000000015 1700000000040; do
 			for name in hostname pid; do
-				body=$(jq -nc --arg name "$name" --arg m "{scope=\"host\",__profile_type__=\"$type\",$selector}" --arg t "$ms" \
+				body=$(jq -nc --arg name "$name" --arg m "{scope=\"host\",__profile_type__=\"$HIT_PROFILE_TYPE\",$selector}" --arg t "$ms" \
 					'{name:$name,matchers:[$m],start:$t,end:$t}')
 				assert_profile_query "$APISERVER_ADDR" "$API_TOKEN" LabelValues "$body" "$result"
 				if [[ $ms == 1700000000020 ]]; then
@@ -53,31 +72,22 @@ EOF
 		done
 	done
 
-	check_weight() {
-		local body scope=${6:-host}
-		body=$(jq -nc --arg type "$type" --arg s "{scope=\"$scope\",$1}" --arg start "17000000000$2" --arg end "17000000000$3" \
-			'{profileTypeID:$type,labelSelector:$s,start:$start,end:$end}')
-		assert_profile_query "$APISERVER_ADDR" "$API_TOKEN" SelectMergeStacktraces "$body" "$result" "${5:-200}"
-		if [[ ${5:-200} == 200 ]]; then
-			assert_eq "$(jq -r .flamegraph.total "$result")" "$4" "selected hit weight" || fatal "wrong weight for $body"
-		fi
-	}
-	check_weight "$by_task" 10 20 22
-	check_weight "$by_task" 20 30 7
+	query_and_verify_flamegraph "$by_task" 10 20 22
+	query_and_verify_flamegraph "$by_task" 20 30 7
 	for selector in "$by_task" "$by_window" "$by_task,$by_window"; do
-		check_weight "$selector" 15 16 0
-		check_weight "$selector" 40 41 0
+		query_and_verify_flamegraph "$selector" 15 16 0
+		query_and_verify_flamegraph "$selector" 40 41 0
 	done
-	check_weight 'tracer_task_id="d0000000000000005170"' 40 41 0 404
-	check_weight 'tracer_id="d0000000000000005170"' 40 41 0 404
-	check_weight "$by_task,tracer_id=\"d0000000000000005170\"" 40 41 0 404
-	check_weight "$by_task,hostname=\"wrong-host\"" 40 41 0 404
-	check_weight "$by_task,region=\"wrong-region\"" 10 20 0 404
-	check_weight "$by_task" 40 41 0 404 container
+	query_and_verify_flamegraph 'tracer_task_id="d0000000000000005170"' 40 41 0 404
+	query_and_verify_flamegraph 'tracer_id="d0000000000000005170"' 40 41 0 404
+	query_and_verify_flamegraph "$by_task,tracer_id=\"d0000000000000005170\"" 40 41 0 404
+	query_and_verify_flamegraph "$by_task,hostname=\"wrong-host\"" 40 41 0 404
+	query_and_verify_flamegraph "$by_task,region=\"wrong-region\"" 10 20 0 404
+	query_and_verify_flamegraph "$by_task" 40 41 0 404 container
 	replay_window d0000000000000005180 7 process_offcpu:offcpu:nanoseconds:offcpu:nanoseconds | "$PROBE" submit-window d0000000000000005190
-	check_weight 'tracer_task_id="d0000000000000005190"' 40 41 0 404
+	query_and_verify_flamegraph 'tracer_task_id="d0000000000000005190"' 40 41 0 404
 	"$PROBE" commit-empty d0000000000000005200
-	check_weight 'tracer_task_id="d0000000000000005200"' 40 41 0
+	query_and_verify_flamegraph 'tracer_task_id="d0000000000000005200"' 40 41 0
 }
 
 main() {
@@ -86,7 +96,7 @@ main() {
 	start_test_storage
 	start_node
 	start_server
-	check_hit_selection
+	replay_and_verify_hit_selection
 	create "$PROFILE_INTERVAL"
 	task=$JOB_ID
 	wait_job "$task" completed
