@@ -31,8 +31,8 @@ query_and_verify_flamegraph() {
 	local selector=$1 start=$2 end=$3 expected_weight=$4 expected_status=${5:-200} scope=${6:-host}
 	local body result="$HUATUO_BAMAI_TEST_TMPDIR/hit-flamegraph.json"
 	body=$(jq -nc --arg type "$HIT_PROFILE_TYPE" --arg s "{scope=\"$scope\",$selector}" \
-		--arg start "17000000000$start" --arg end "17000000000$end" \
-		'{profileTypeID:$type,labelSelector:$s,start:$start,end:$end}')
+		--arg start "17000000000$start" --arg end_ms "17000000000$end" \
+		'{profileTypeID:$type,labelSelector:$s,start:$start,end:$end_ms}')
 	assert_profile_query "$APISERVER_ADDR" "$API_TOKEN" SelectMergeStacktraces "$body" "$result" "$expected_status"
 	if [[ $expected_status == 200 ]]; then
 		assert_hit_weight "$result" "$expected_weight" || fatal "wrong weight for $body"

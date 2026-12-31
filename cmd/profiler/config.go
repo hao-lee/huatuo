@@ -87,7 +87,7 @@ func loadConfig(cliCtx *cli.Context, out toolcli.OutputOptions) (*commandConfig,
 	implementation, _ := profiling.ImplementationFor(language, typ)
 	if out.Format == output.Stream && implementation == profiling.ImplementationNative &&
 		typ == profiling.TypeCPU && mode == profiling.ModeOnCPU {
-		// Timestamped samples rarely coalesce. Bound each remote pprof to one second of input.
+		// Timestamped samples rarely coalesce. Flush native OnCPU streams more often to reduce batch size.
 		interval = min(interval, time.Second)
 	}
 	cfg := &commandConfig{

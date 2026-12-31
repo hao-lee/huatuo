@@ -413,7 +413,7 @@ main;handleRequest;writeResponse 172
 
 Native OnCPU records hit times by default. Both `stream` and local `json` output retain Unix milliseconds in the numeric label `__ts_ms`. Samples of the same stack in different milliseconds are stored separately, increasing data volume. Aggregate views group samples by stack and other labels, ignoring the timestamp.
 
-The aggregation interval is capped at one second for `stream`. Local outputs use the configured interval. When creating the main Elasticsearch index, see the [example mapping in the node configuration guide](/docs/configuration/huatuo-bamai-configuration_en.md#61-elasticsearchopensearch).
+To reduce batch size, only native OnCPU `stream` output caps the aggregation interval at one second. Local outputs use the configured interval. This cap leaves the sampling frequency unchanged and does not guarantee a maximum batch size in bytes. When creating the main Elasticsearch index, see the [example mapping in the node configuration guide](/docs/configuration/huatuo-bamai-configuration_en.md#61-elasticsearchopensearch).
 
 Stacks are aggregated by user stack, kernel stack, and the complete label set. CPU and wait times use nanoseconds; memory uses bytes. `comm` is only the process command name. Java and Python entry points are stored in `java_entry` and `python_entry` labels.
 

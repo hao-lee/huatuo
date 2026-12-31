@@ -410,7 +410,7 @@ main;handleRequest;writeResponse 172
 
 原生 OnCPU 默认记录命中时间。`stream` 和本地 `json` 输出通过数字标签 `__ts_ms` 保留 Unix 毫秒时间戳。同一调用栈在不同毫秒的样本会分开存储，数据量也会增加。聚合视图忽略这个标签，仍按调用栈和其他标签分组。
 
-`stream` 的聚合周期最长为 1 秒，本地输出沿用指定的聚合周期。新建 Elasticsearch 主索引时可参考[节点配置中的映射示例](/docs/configuration/huatuo-bamai-configuration_zh.md#61-elasticsearchopensearch)。
+为减小单批数据量，仅原生 OnCPU 的 `stream` 输出将聚合周期限制为最长 1 秒。本地输出沿用指定的聚合周期。该限制不改变采样频率，也不保证每批数据的字节数有固定上限。新建 Elasticsearch 主索引时可参考[节点配置中的映射示例](/docs/configuration/huatuo-bamai-configuration_zh.md#61-elasticsearchopensearch)。
 
 调用栈按用户栈、内核栈和完整标签组聚合。CPU 时间和等待时间使用纳秒，内存使用字节。`comm` 仅表示进程命令名，Java、Python 入口分别保存在 `java_entry`、`python_entry` 标签中。
 

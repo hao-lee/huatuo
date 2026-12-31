@@ -223,7 +223,7 @@ Profiling 通过 `POST /v1/operations` 启动。请求需提供 `request_id`、`
 
 | 字段 | 说明 |
 | --- | --- |
-| `AggregationIntervalSeconds` | 采样结果聚合间隔，单位秒，默认 `10`，必须为正整数。实际间隔不超过请求时长；Python 使用整个请求时长作为聚合窗口。 |
+| `AggregationIntervalSeconds` | 采样结果聚合间隔，单位秒，默认 `10`，必须为正整数。实际间隔不超过请求时长。原生 OnCPU 的 `stream` 输出还会将间隔限制在 1 秒以内。Python 使用整个请求时长作为聚合窗口。 |
 | `MaxConcurrentProcesses` | 单次 profiler 执行允许的最大并发采样子进程数，默认 `10`，必须为非负整数；`0` 表示不限。任务总并发数仍受 `Operations.MaxConcurrent` 限制。 |
 | `CommandOutputLimitBytes` | Node 保留的 profiler 标准输出上限，单位字节，默认 `65536`，必须为正整数。超出时保留末尾内容，用于错误诊断；该值不限制剖析结果大小。 |
 | `ToolDir` | 外部采样工具根目录，内置默认值为 `""`；`/opt/huatuo/tools` 是未生效的注释示例。该值传给 profiler 的 `--tool-path`。 |
