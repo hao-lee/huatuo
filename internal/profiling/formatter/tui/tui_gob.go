@@ -27,6 +27,7 @@ import (
 	flamegraphtui "github.com/ccfos/huatuo/internal/profiling/flamegraph/tui"
 	profilefmt "github.com/ccfos/huatuo/internal/profiling/formatter"
 	profilewindow "github.com/ccfos/huatuo/internal/profiling/window"
+	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 )
 
@@ -37,9 +38,34 @@ const (
 
 type tuiProfile struct {
 	Version        int
-	ProfileType    string
+	ProfileName    string
+	SampleType     types.SampleType
 	Aggregated     types.AggregatedProfile
 	DroppedSamples map[string]uint64
+}
+
+// Both gob versions store a single weight and only the public dictionaries.
+type tuiFile struct {
+	Version        int
+	ProfileType    string
+	Aggregated     gobAggregate
+	DroppedSamples map[string]uint64
+}
+
+type gobAggregate struct {
+	TimeNanos     int64
+	DurationNanos int64
+	Frames        []types.ProfileFrame
+	Stacks        [][]uint32
+	LabelSets     [][]types.ProfileLabel
+	Samples       []gobSample
+}
+
+type gobSample struct {
+	UserStack   uint32
+	KernelStack uint32
+	LabelSet    uint32
+	Value       int64
 }
 
 func writeTUIGob(ctx context.Context, writer io.Writer, profile *tuiProfile) error {
@@ -47,7 +73,29 @@ func writeTUIGob(ctx context.Context, writer io.Writer, profile *tuiProfile) err
 	if _, err := io.WriteString(w, tuiGobMagic); err != nil {
 		return fmt.Errorf("write report header: %w", err)
 	}
-	if err := gob.NewEncoder(w).Encode(profile); err != nil {
+	// Keep the on-disk format readable by existing TUI viewers.
+	a := &profile.Aggregated
+	saved := tuiFile{
+		Version:        profile.Version,
+		ProfileType:    profiling.ProfileTypeID(profile.ProfileName, profile.SampleType),
+		DroppedSamples: profile.DroppedSamples,
+		Aggregated: gobAggregate{
+			TimeNanos:     a.TimeNanos,
+			DurationNanos: a.DurationNanos,
+			Frames:        a.Frames,
+			Stacks:        a.Stacks,
+			LabelSets:     a.LabelSets,
+		},
+	}
+	for _, s := range a.Samples {
+		saved.Aggregated.Samples = append(saved.Aggregated.Samples, gobSample{
+			UserStack:   s.UserStack,
+			KernelStack: s.KernelStack,
+			LabelSet:    s.LabelSet,
+			Value:       s.Value[0],
+		})
+	}
+	if err := gob.NewEncoder(w).Encode(&saved); err != nil {
 		return fmt.Errorf("encode gob report: %w", err)
 	}
 	return nil
@@ -88,14 +136,10 @@ func RunTerminalViewer(ctx context.Context, path string) error {
 		return fmt.Errorf("read report %q: %w", path, err)
 	}
 
-	metadata, err := profilewindow.Metadata(decoded.ProfileType)
-	if err != nil {
-		return fmt.Errorf("read report %q: %w", path, err)
-	}
 	if err := profilewindow.ValidateAggregated(ctx, &decoded.Aggregated); err != nil {
 		return fmt.Errorf("read report %q: %w", path, err)
 	}
-	model, err := buildViewerModel(ctx, &decoded, metadata[2])
+	model, err := buildViewerModel(ctx, &decoded)
 	if err != nil {
 		return fmt.Errorf("prepare report %q: %w", path, err)
 	}
@@ -152,9 +196,9 @@ func decodeTUIGob(ctx context.Context, source io.Reader) (tuiProfile, error) {
 		return tuiProfile{}, fmt.Errorf("unsupported report format, expected a HuaTuo gob report")
 	}
 
-	var profile tuiProfile
+	var saved tuiFile
 	// The gob decoder shares this buffered reader, so trailing bytes remain visible.
-	if err := gob.NewDecoder(reader).Decode(&profile); err != nil {
+	if err := gob.NewDecoder(reader).Decode(&saved); err != nil {
 		return tuiProfile{}, fmt.Errorf("decode gob report: %w", err)
 	}
 	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
@@ -164,6 +208,31 @@ func decodeTUIGob(ctx context.Context, source io.Reader) (tuiProfile, error) {
 		return tuiProfile{}, fmt.Errorf("check end of gob report: %w", err)
 	}
 
+	name, metric, _, err := profiling.ParseProfileTypeID(saved.ProfileType)
+	if err != nil {
+		return tuiProfile{}, err
+	}
+	profile := tuiProfile{
+		Version:        saved.Version,
+		ProfileName:    name,
+		SampleType:     metric,
+		DroppedSamples: saved.DroppedSamples,
+		Aggregated: types.AggregatedProfile{
+			TimeNanos:     saved.Aggregated.TimeNanos,
+			DurationNanos: saved.Aggregated.DurationNanos,
+			Frames:        saved.Aggregated.Frames,
+			Stacks:        saved.Aggregated.Stacks,
+			LabelSets:     saved.Aggregated.LabelSets,
+		},
+	}
+	for _, s := range saved.Aggregated.Samples {
+		profile.Aggregated.Samples = append(profile.Aggregated.Samples, types.AggregatedSample{
+			UserStack:   s.UserStack,
+			KernelStack: s.KernelStack,
+			LabelSet:    s.LabelSet,
+			Value:       []int64{s.Value},
+		})
+	}
 	if profile.Version != 1 && profile.Version != tuiGobVersion {
 		return tuiProfile{}, fmt.Errorf("unsupported report version %d, expected %d", profile.Version, tuiGobVersion)
 	}

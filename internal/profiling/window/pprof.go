@@ -16,21 +16,54 @@ package window
 
 import (
 	"context"
+	"fmt"
 
 	profilev1 "github.com/grafana/pyroscope/api/gen/proto/go/google/v1"
 
+	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 )
 
-// BuildProfile trusts internally constructed windows; external callers must
-// Validate first. Values are already in their final units, with no period.
-func BuildProfile(ctx context.Context, w *types.AggregationWindow) (*profilev1.Profile, error) {
-	if err := ctx.Err(); err != nil {
+// SampleTypes preserves the value positions even if a dictionary reference is invalid.
+func SampleTypes(p *profilev1.Profile) []types.SampleType {
+	sampleTypes := make([]types.SampleType, len(p.SampleType))
+	for i, st := range p.SampleType {
+		if st == nil || st.Type < 0 || st.Type >= int64(len(p.StringTable)) ||
+			st.Unit < 0 || st.Unit >= int64(len(p.StringTable)) {
+			continue
+		}
+		sampleTypes[i] = types.SampleType{
+			Type: p.StringTable[st.Type],
+			Unit: p.StringTable[st.Unit],
+		}
+	}
+	return sampleTypes
+}
+
+// Encode wraps the pprof and its delivery metadata for JSON output.
+func Encode(ctx context.Context, w *types.AggregationWindow) (*types.ProfilingWindow, error) {
+	if err := ValidateSampleTypes(w.ProfileName, w.SampleTypes); err != nil {
 		return nil, err
 	}
 
-	parts, err := Metadata(w.ProfileType)
+	p, err := BuildProfile(ctx, w)
 	if err != nil {
+		return nil, err
+	}
+
+	return &types.ProfilingWindow{
+		TracerID:              w.TracerID,
+		TracerStartedUnixNano: w.TracerStartedUnixNano,
+		ContainerID:           w.ContainerID,
+		ProfileType:           profiling.ProfileTypeID(w.ProfileName, types.DefaultSampleType(w.SampleTypes)),
+		Profile:               p,
+		DroppedSamples:        w.DroppedSamples,
+	}, nil
+}
+
+// BuildProfile encodes a validated window.
+func BuildProfile(ctx context.Context, w *types.AggregationWindow) (*profilev1.Profile, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -52,10 +85,16 @@ func BuildProfile(ctx context.Context, w *types.AggregationWindow) (*profilev1.P
 
 		return id
 	}
-	p.SampleType = []*profilev1.ValueType{{
-		Type: intern(parts[1]),
-		Unit: intern(parts[2]),
-	}}
+	for _, sampleType := range w.SampleTypes {
+		typ := &profilev1.ValueType{
+			Type: intern(sampleType.Type),
+			Unit: intern(sampleType.Unit),
+		}
+		p.SampleType = append(p.SampleType, typ)
+		if len(w.SampleTypes) > 1 && sampleType == types.DefaultSampleType(w.SampleTypes) {
+			p.DefaultSampleType = typ.Type
+		}
+	}
 	// The same dictionary frame can occur in both user and kernel stacks.
 	type locationKey struct {
 		frameID  uint32
@@ -71,7 +110,15 @@ func BuildProfile(ctx context.Context, w *types.AggregationWindow) (*profilev1.P
 		}
 
 		s := &a.Samples[i]
-		sample := &profilev1.Sample{Value: []int64{s.Value}}
+		if len(s.Value) != len(w.SampleTypes) {
+			return nil, fmt.Errorf(
+				"sample %d has %d values, want %d",
+				i,
+				len(s.Value),
+				len(w.SampleTypes),
+			)
+		}
+		sample := &profilev1.Sample{Value: s.Value}
 		for stackIndex, stackID := range [2]uint32{s.KernelStack, s.UserStack} {
 			if stackID == 0 {
 				continue

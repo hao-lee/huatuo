@@ -43,7 +43,7 @@ func benchmarkWindowAggregator(b *testing.B, size, depth int) *Pipeline {
 		if err := a.aggregator.Add(&aggregation.Sample{
 			UserFrames: frames,
 			Labels:     []types.ProfileLabel{types.ProfileStringLabel("comm", "worker"), types.ProfilePIDLabel(123)},
-			Value:      70000000,
+			Value:      []int64{70000000},
 		}); err != nil {
 			b.Fatal(err)
 		}
@@ -91,7 +91,8 @@ func BenchmarkProfilingFormatter(b *testing.B) {
 			a := benchmarkWindowAggregator(b, 1000, 32)
 			w := types.AggregationWindow{
 				ContainerID: a.containerID,
-				ProfileType: a.profileType,
+				ProfileName: a.profileName,
+				SampleTypes: a.sampleTypes,
 				Aggregated:  a.aggregator.Drain(),
 			}
 			b.ReportAllocs()
@@ -124,7 +125,8 @@ func BenchmarkProfilingRemoteEncode(b *testing.B) {
 	a := benchmarkWindowAggregator(b, 1000, 32)
 	w := types.AggregationWindow{
 		ContainerID: a.containerID,
-		ProfileType: a.profileType,
+		ProfileName: a.profileName,
+		SampleTypes: a.sampleTypes,
 		Aggregated:  a.aggregator.Drain(),
 	}
 	b.ReportAllocs()
@@ -160,7 +162,7 @@ func BenchmarkProfilingCycle(b *testing.B) {
 					samples[i] = aggregation.Sample{
 						UserFrames: frames,
 						Labels:     []types.ProfileLabel{types.ProfileStringLabel("comm", "worker"), types.ProfilePIDLabel(123)},
-						Value:      70000000,
+						Value:      []int64{70000000},
 					}
 				}
 
@@ -175,7 +177,8 @@ func BenchmarkProfilingCycle(b *testing.B) {
 
 					w := types.AggregationWindow{
 						ContainerID: a.containerID,
-						ProfileType: a.profileType,
+						ProfileName: a.profileName,
+						SampleTypes: a.sampleTypes,
 						Aggregated:  a.aggregator.Drain(),
 					}
 					f, err := factory.NewFormatter(profilefmt.Config{
@@ -239,7 +242,7 @@ func BenchmarkPipelineBatchCycle(b *testing.B) {
 			name:  "text1MiB",
 			count: 1,
 			depth: 1,
-			text:  MaxBatchTextBytes,
+			text:  types.MaxProfileBatchTextBytes,
 		},
 		{
 			name:   "identities1024",
@@ -252,7 +255,7 @@ func BenchmarkPipelineBatchCycle(b *testing.B) {
 		b.Run(workload.name, func(b *testing.B) {
 			template := aggregation.Sample{
 				UserFrames: benchmarkStackFrames("user", workload.depth),
-				Value:      1,
+				Value:      []int64{1},
 			}
 			if workload.text > 0 {
 				template.UserFrames[0].Name = strings.Repeat("x", workload.text)
@@ -266,9 +269,12 @@ func BenchmarkPipelineBatchCycle(b *testing.B) {
 			for b.Loop() {
 				sink := &benchmarkSink{}
 				p := NewPipeline(&PipelineConfig{
-					AggregationConfig: AggregationConfig{ProfileType: "process_cpu:cpu:nanoseconds:cpu:nanoseconds"},
-					AggregationMode:   AggregationModeOneShot,
-					Formatter:         sink,
+					AggregationConfig: AggregationConfig{
+						ProfileName: "process_cpu",
+						SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
+					},
+					AggregationMode: AggregationModeOneShot,
+					Formatter:       sink,
 				})
 				done := make(chan error, 1)
 				go func() { done <- p.Run(b.Context()) }()
@@ -277,7 +283,7 @@ func BenchmarkPipelineBatchCycle(b *testing.B) {
 					sample := aggregation.Sample{
 						UserFrames: slices.Clone(template.UserFrames),
 						Labels:     slices.Clone(template.Labels),
-						Value:      1,
+						Value:      []int64{1},
 					}
 					if workload.unique {
 						sample.Labels[0].StringValue = fmt.Sprint(i)
@@ -317,7 +323,7 @@ func (*benchmarkSink) Name() output.Format { return output.JSON }
 
 func (s *benchmarkSink) Add(_ context.Context, w *types.AggregationWindow) error {
 	for i := range w.Aggregated.Samples {
-		s.total += w.Aggregated.Samples[i].Value
+		s.total += w.Aggregated.Samples[i].Value[0]
 	}
 
 	return nil
@@ -338,7 +344,7 @@ func BenchmarkProfilingMultiWindow(b *testing.B) {
 				samples[i] = aggregation.Sample{
 					UserFrames: benchmarkStackFrames("lock", 32),
 					Labels:     []types.ProfileLabel{types.ProfileLockAddressLabel(uint64(i))},
-					Value:      1,
+					Value:      []int64{1},
 				}
 			}
 
@@ -355,7 +361,10 @@ func BenchmarkProfilingMultiWindow(b *testing.B) {
 				}
 
 				p := NewPipeline(&PipelineConfig{
-					AggregationConfig: AggregationConfig{ProfileType: "process_cpu:cpu:nanoseconds:cpu:nanoseconds"},
+					AggregationConfig: AggregationConfig{
+						ProfileName: "process_cpu",
+						SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
+					},
 					Formatter: &benchmarkDelayedFormatter{
 						Formatter: f,
 						delay:     delay,
@@ -416,8 +425,8 @@ func BenchmarkPipelineQueuedBurst(b *testing.B) {
 					batch := &SampleBatch{Samples: make([]aggregation.Sample, MaxBatchSamples)}
 					for i := range batch.Samples {
 						batch.Samples[i] = aggregation.Sample{
-							UserFrames: []types.ProfileFrame{{Name: strings.Repeat("x", MaxBatchTextBytes/MaxBatchSamples)}},
-							Value:      1,
+							UserFrames: []types.ProfileFrame{{Name: strings.Repeat("x", types.MaxProfileBatchTextBytes/MaxBatchSamples)}},
+							Value:      []int64{1},
 						}
 					}
 
@@ -429,7 +438,7 @@ func BenchmarkPipelineQueuedBurst(b *testing.B) {
 				runtime.KeepAlive(p)
 			}
 
-			b.ReportMetric(float64(capacity*MaxBatchTextBytes), "queued-text-B/op")
+			b.ReportMetric(float64(capacity*types.MaxProfileBatchTextBytes), "queued-text-B/op")
 		})
 	}
 }
@@ -437,7 +446,8 @@ func BenchmarkPipelineQueuedBurst(b *testing.B) {
 func aggregationPipeline() *Pipeline {
 	return NewPipeline(&PipelineConfig{AggregationConfig: AggregationConfig{
 		ContainerID: "original-container",
-		ProfileType: "process_cpu:cpu:nanoseconds:cpu:nanoseconds",
+		ProfileName: "process_cpu",
+		SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
 	}})
 }
 

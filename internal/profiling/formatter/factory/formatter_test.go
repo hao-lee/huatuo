@@ -98,13 +98,14 @@ func TestNewFormatterFormats(t *testing.T) {
 			}
 
 			window := &types.AggregationWindow{
-				ProfileType: "profiler:cpu:nanoseconds:cpu:nanoseconds",
+				ProfileName: "process_cpu",
+				SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
 				Aggregated: types.AggregatedProfile{
 					Frames: []types.ProfileFrame{{Name: "root"}},
 					Stacks: [][]uint32{{0}},
 					Samples: []types.AggregatedSample{{
 						UserStack: 1,
-						Value:     1,
+						Value:     []int64{1},
 					}},
 				},
 			}
@@ -129,8 +130,8 @@ func TestNewFormatterFormats(t *testing.T) {
 	}
 }
 
-func TestRenderKeepsSymbolsOutOfJavaScript(t *testing.T) {
-	symbol := `');alert(1);//<script>alert(2)</script>`
+func renderSVG(t *testing.T, window *types.AggregationWindow) string {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "profile.svg")
 	f, err := factory.NewFormatter(profilefmt.Config{Format: output.SVG, Destination: path})
 	if err != nil {
@@ -141,11 +142,6 @@ func TestRenderKeepsSymbolsOutOfJavaScript(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	window := &types.AggregationWindow{Aggregated: types.AggregatedProfile{
-		Frames:  []types.ProfileFrame{{Name: "root"}, {Name: symbol}},
-		Stacks:  [][]uint32{{0, 1}},
-		Samples: []types.AggregatedSample{{UserStack: 1, Value: 1}},
-	}}
 	if err := f.Add(t.Context(), window); err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +152,24 @@ func TestRenderKeepsSymbolsOutOfJavaScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	content := string(data)
+	return string(data)
+}
+
+func TestRenderKeepsSymbolsOutOfJavaScript(t *testing.T) {
+	symbol := `');alert(1);//<script>alert(2)</script>`
+	window := &types.AggregationWindow{
+		ProfileName: "process_cpu",
+		SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
+		Aggregated: types.AggregatedProfile{
+			Frames: []types.ProfileFrame{{Name: "root"}, {Name: symbol}},
+			Stacks: [][]uint32{{0, 1}},
+			Samples: []types.AggregatedSample{{
+				UserStack: 1,
+				Value:     []int64{1},
+			}},
+		},
+	}
+	content := renderSVG(t, window)
 	if strings.Contains(content, `onmouseover="s('`) ||
 		strings.Contains(content, "<script>alert(2)</script>") {
 		t.Fatalf("SVG embeds an untrusted symbol as executable markup: %s", content)
@@ -165,6 +178,86 @@ func TestRenderKeepsSymbolsOutOfJavaScript(t *testing.T) {
 	if !strings.Contains(content, `data-title="`) ||
 		!strings.Contains(content, "&lt;script&gt;alert(2)&lt;/script&gt;") {
 		t.Fatalf("SVG does not preserve the escaped symbol as data: %s", content)
+	}
+}
+
+func TestSourceFrameWeights(t *testing.T) {
+	window := &types.AggregationWindow{
+		ProfileName: "process_cpu",
+		SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
+		Aggregated: types.AggregatedProfile{
+			Frames: []types.ProfileFrame{
+				{
+					Name: "foo",
+					File: "a b.c",
+					Line: 8,
+				},
+				{
+					Name: "foo a",
+					File: "b.c",
+					Line: 8,
+				},
+				{Name: "foo"},
+				{
+					Name: "foo",
+					File: "a b.c",
+					Line: 9,
+				},
+				{
+					Name: "schedule/+1 [kernel]",
+					File: "core.c",
+					Line: 100,
+				},
+				{
+					Name: "schedule/+2 [kernel]",
+					File: "core.c",
+					Line: 100,
+				},
+			},
+			Stacks: [][]uint32{{0}, {1}, {2}, {3}, {4}, {5}},
+			Samples: []types.AggregatedSample{
+				{
+					UserStack: 1,
+					Value:     []int64{2},
+				},
+				{
+					UserStack: 2,
+					Value:     []int64{3},
+				},
+				{
+					UserStack: 3,
+					Value:     []int64{5},
+				},
+				{
+					UserStack: 4,
+					Value:     []int64{7},
+				},
+				{
+					UserStack: 1,
+					Value:     []int64{11},
+				},
+				{
+					KernelStack: 5,
+					Value:       []int64{2},
+				},
+				{
+					KernelStack: 6,
+					Value:       []int64{2},
+				},
+			},
+		},
+	}
+	content := renderSVG(t, window)
+	for _, title := range []string{
+		"foo &#34;a b.c&#34;:8 (13 samples, ",
+		"foo a b.c:8 (3 samples, ",
+		"foo (5 samples, ",
+		"foo &#34;a b.c&#34;:9 (7 samples, ",
+		"schedule_[k] core.c:100 (4 samples, ",
+	} {
+		if strings.Count(content, "<title>"+title) != 1 {
+			t.Errorf("expected one SVG frame starting with %q", title)
+		}
 	}
 }
 
@@ -247,11 +340,12 @@ func TestChromeTraceTimelineAcrossWindows(t *testing.T) {
 
 	window := func(value int64) *types.AggregationWindow {
 		return &types.AggregationWindow{
-			ProfileType: "profiler:cpu:nanoseconds:cpu:nanoseconds",
+			ProfileName: "process_cpu",
+			SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
 			Aggregated: types.AggregatedProfile{
 				Frames:  []types.ProfileFrame{{Name: "root"}},
 				Stacks:  [][]uint32{{0}},
-				Samples: []types.AggregatedSample{{UserStack: 1, Value: value}},
+				Samples: []types.AggregatedSample{{UserStack: 1, Value: []int64{value}}},
 			},
 		}
 	}
@@ -324,11 +418,12 @@ func TestChromeTraceRejectsNegativeWindow(t *testing.T) {
 	})
 
 	window := &types.AggregationWindow{
-		ProfileType: "profiler:cpu:nanoseconds:cpu:nanoseconds",
+		ProfileName: "process_cpu",
+		SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
 		Aggregated: types.AggregatedProfile{
 			Frames:  []types.ProfileFrame{{Name: "root"}},
 			Stacks:  [][]uint32{{0}},
-			Samples: []types.AggregatedSample{{UserStack: 1, Value: -1000}},
+			Samples: []types.AggregatedSample{{UserStack: 1, Value: []int64{-1000}}},
 		},
 	}
 	if err := f.Add(t.Context(), window); err == nil {
@@ -383,13 +478,14 @@ func TestNewFormatterRemoteStore(t *testing.T) {
 
 func TestFormattersPreserveUnsymbolizedStack(t *testing.T) {
 	window := &types.AggregationWindow{
-		ProfileType: "profiler:cpu:nanoseconds:cpu:nanoseconds",
+		ProfileName: "process_cpu",
+		SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
 		Aggregated: types.AggregatedProfile{
 			Frames: []types.ProfileFrame{{Name: "0x1234"}},
 			Stacks: [][]uint32{{0}},
 			Samples: []types.AggregatedSample{{
 				UserStack: 1,
-				Value:     7,
+				Value:     []int64{7},
 			}},
 		},
 	}
@@ -452,32 +548,36 @@ func TestRenderSelfSamples(t *testing.T) {
 		}
 	})
 
-	window := &types.AggregationWindow{Aggregated: types.AggregatedProfile{
-		Frames: []types.ProfileFrame{{Name: "a"}, {Name: "child"}, {Name: "leaf"}, {Name: "sibling"}, {Name: "b"}},
-		Stacks: [][]uint32{{0}, {0, 1}, {0, 1, 2}, {0, 3}, {4}},
-		Samples: []types.AggregatedSample{
-			{
-				UserStack: 1,
-				Value:     40,
-			},
-			{
-				UserStack: 2,
-				Value:     20,
-			},
-			{
-				UserStack: 3,
-				Value:     10,
-			},
-			{
-				UserStack: 4,
-				Value:     10,
-			},
-			{
-				UserStack: 5,
-				Value:     20,
+	window := &types.AggregationWindow{
+		ProfileName: "process_cpu",
+		SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
+		Aggregated: types.AggregatedProfile{
+			Frames: []types.ProfileFrame{{Name: "a"}, {Name: "child"}, {Name: "leaf"}, {Name: "sibling"}, {Name: "b"}},
+			Stacks: [][]uint32{{0}, {0, 1}, {0, 1, 2}, {0, 3}, {4}},
+			Samples: []types.AggregatedSample{
+				{
+					UserStack: 1,
+					Value:     []int64{40},
+				},
+				{
+					UserStack: 2,
+					Value:     []int64{20},
+				},
+				{
+					UserStack: 3,
+					Value:     []int64{10},
+				},
+				{
+					UserStack: 4,
+					Value:     []int64{10},
+				},
+				{
+					UserStack: 5,
+					Value:     []int64{20},
+				},
 			},
 		},
-	}}
+	}
 
 	if err := f.Add(t.Context(), window); err != nil {
 		t.Fatal(err)

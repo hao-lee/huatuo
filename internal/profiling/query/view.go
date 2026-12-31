@@ -202,11 +202,30 @@ func BuildTraceViewURL(base *url.URL, trace *tracingstore.Document) (string, err
 	switch trace.TracerName {
 	case types.TracerNameDLoad:
 		if fields.Status == "ready" && trace.ContainerID != "" {
-			return BuildDocumentViewURL(base, &trace.Document, ViewPanelContinuousProfiling, profiling.ProfileTypeDloadSample)
+			return BuildDocumentViewURL(
+				base,
+				&trace.Document,
+				ViewPanelContinuousProfiling,
+				profiling.ProfileTypeID(profiling.ProfileNameDload, profiling.DloadTasks),
+			)
+		}
+	case types.TracerNameIOTracing:
+		if fields.Status == "ready" && trace.ContainerID == "" {
+			return BuildDocumentViewURL(
+				base,
+				&trace.Document,
+				ViewPanelContinuousProfiling,
+				profiling.ProfileTypeID(profiling.ProfileNameIO, types.IOBytes),
+			)
 		}
 	case types.TracerNameIRQTracing:
 		if fields.Status == "ready" && trace.ContainerID == "" {
-			return BuildDocumentViewURL(base, &trace.Document, ViewPanelContinuousProfiling, profiling.ProfileTypeIRQTracingSample)
+			return BuildDocumentViewURL(
+				base,
+				&trace.Document,
+				ViewPanelContinuousProfiling,
+				profiling.ProfileTypeID(profiling.ProfileNameIRQ, profiling.IRQCount),
+			)
 		}
 	case types.TracerNameCPUIdle, types.TracerNameCPUSys:
 		switch fields.Tool {
@@ -214,7 +233,12 @@ func BuildTraceViewURL(base *url.URL, trace *tracingstore.Document) (string, err
 			if (trace.TracerName == types.TracerNameCPUIdle) != (trace.ContainerID != "") {
 				return "", nil
 			}
-			return BuildDocumentViewURL(base, &trace.Document, ViewPanelContinuousProfiling, profiling.ProfileTypeCpuSample)
+			return BuildDocumentViewURL(
+				base,
+				&trace.Document,
+				ViewPanelContinuousProfiling,
+				profiling.ProfileTypeID(profiling.ProfileNameCPU, profiling.CPUTime),
+			)
 		case types.ProfileToolPerf:
 			frames := bytes.TrimSpace(fields.Frames)
 			if len(frames) > 2 && frames[0] == '[' && len(bytes.TrimSpace(frames[1:len(frames)-1])) > 0 {
@@ -246,7 +270,7 @@ func ListAutotracingViewURLs(ctx context.Context, traces *tracingstore.Store, fi
 	switch filter.TracerName {
 	case types.TracerNameCPUIdle, types.TracerNameCPUSys:
 		profileFilter = driver.Filter{Field: "tracer_data.profile_tool", Op: driver.OpEq, Value: types.ProfileToolProfiler}
-	case types.TracerNameDLoad, types.TracerNameIRQTracing:
+	case types.TracerNameDLoad, types.TracerNameIRQTracing, types.TracerNameIOTracing:
 		profileFilter = driver.Filter{Field: "tracer_data.profile_status", Op: driver.OpEq, Value: "ready"}
 	default:
 		return nil, fmt.Errorf("%w: unsupported autotracing flame graph tracer_name %q", ErrInvalidQuery, filter.TracerName)

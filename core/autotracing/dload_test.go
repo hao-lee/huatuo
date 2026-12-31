@@ -34,7 +34,6 @@ import (
 	"github.com/ccfos/huatuo/internal/cgroups/subsystem"
 	"github.com/ccfos/huatuo/internal/document"
 	"github.com/ccfos/huatuo/internal/pod"
-	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	profilewindow "github.com/ccfos/huatuo/internal/profiling/window"
 	"github.com/ccfos/huatuo/internal/timeutil"
 	"github.com/ccfos/huatuo/internal/toolstream"
@@ -276,7 +275,8 @@ func TestDloadProfilePreservesRawStackIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if w.ContainerID != "target-id" || w.ProfileType != profiling.ProfileTypeDloadSample ||
+	if w.ContainerID != "target-id" || w.ProfileName != "dload" || len(w.SampleTypes) != 1 ||
+		w.SampleTypes[0] != (types.SampleType{Type: "tasks", Unit: "count"}) ||
 		w.Aggregated.TimeNanos != started.UnixNano() || w.Aggregated.DurationNanos != 0 {
 		t.Fatalf("window metadata = %+v", w)
 	}
@@ -289,7 +289,7 @@ func TestDloadProfilePreservesRawStackIdentity(t *testing.T) {
 		frames = append(frames, w.Aggregated.Frames[id].Name)
 	}
 	want := []string{"[<ff0022>] worker+0x44/0xae", "  [<ff0011>] io_schedule+0x12/0x40 [disk_mod]\t"}
-	if !reflect.DeepEqual(frames, want) || first.Value != 2 || first.LabelSet == 0 {
+	if !reflect.DeepEqual(frames, want) || first.Value[0] != 2 || first.LabelSet == 0 {
 		t.Fatalf("frames = %q, sample = %+v", frames, first)
 	}
 	totals := map[string]int64{}
@@ -297,7 +297,7 @@ func TestDloadProfilePreservesRawStackIdentity(t *testing.T) {
 		sample := &w.Aggregated.Samples[i]
 		prefix := w.Aggregated.Stacks[sample.UserStack-1]
 		root := w.Aggregated.Frames[prefix[0]].Name
-		totals[root] += sample.Value
+		totals[root] += sample.Value[0]
 		scope := "container"
 		if root == "host" {
 			scope = "host"
@@ -393,8 +393,8 @@ func TestDloadProfileEmptyAndLimits(t *testing.T) {
 		}
 	}
 	for _, raw := range []string{
-		strings.Repeat("x", pipeline.MaxBatchTextBytes+1),
-		strings.Repeat("x\n", pipeline.MaxSampleFrames+1),
+		strings.Repeat("x", types.MaxProfileBatchTextBytes+1),
+		strings.Repeat("x\n", types.MaxProfileSampleFrames+1),
 	} {
 		if _, err := dloadKernelFrames(raw); err == nil {
 			t.Fatal("oversized input accepted without an error")
@@ -591,7 +591,7 @@ func TestDloadTextAndEventPublication(t *testing.T) {
 				// An empty profile must succeed without connecting to a receiver.
 				socket = filepath.Join(t.TempDir(), "missing.sock")
 			case dloadProfileDisabled:
-				target[0].raw = strings.Repeat("x", pipeline.MaxBatchTextBytes+1)
+				target[0].raw = strings.Repeat("x", types.MaxProfileBatchTextBytes+1)
 			default:
 				received = make(chan *toolstream.Request[types.AggregationWindow], 2)
 				if state == dloadProfileFailed {
@@ -622,8 +622,28 @@ func TestDloadTextAndEventPublication(t *testing.T) {
 			}
 			data := saved.TracerData.(*DloadTracingData)
 			wantText := "\nstacktrace of D task in cgroup:\nComm: kube-controller-manager\tPid: 7\n" + target[0].raw + "\n"
-			if data.Stack != wantText || data.NrUninterruptible != 1 || data.ProfileStatus != state || data.ProfileType != profiling.ProfileTypeDloadSample {
+			if dloadMatcherText(target) != wantText || len(data.TaskStacks) != 1 || data.NrUninterruptible != 1 || data.ProfileStatus != state ||
+				data.ProfileType != "dload:tasks:count:tasks:count" {
 				t.Fatalf("saved data = %+v", data)
+			}
+			task := &data.TaskStacks[0]
+			if task.TID != 7 || task.Scope != observation.ScopeTypeContainer || task.Comm != target[0].eventName {
+				t.Fatalf("wrong task: %+v", task)
+			}
+			switch state {
+			case dloadProfileDisabled:
+				if task.RawStack != target[0].raw || len(task.Stack) != 0 {
+					t.Fatal("lost oversized diagnostic")
+				}
+			case dloadProfileEmpty:
+				if len(task.Stack) != 0 {
+					t.Fatal("unexpected frames")
+				}
+			default:
+				want := [][]types.ProfileFrame{{{Name: "[<0>] leaf+0x1/0x2"}}, {{Name: "[<0>] root+0x3/0x4"}}}
+				if !reflect.DeepEqual(task.Stack, want) {
+					t.Fatalf("event stack = %v", task.Stack)
+				}
 			}
 			if received != nil {
 				if len(received) != 2 {
@@ -659,6 +679,10 @@ func TestDloadTextAndEventPublication(t *testing.T) {
 			if err != nil || strings.Contains(string(encoded), "secret") {
 				t.Fatalf("unsafe event error: %s, %v", encoded, err)
 			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(encoded, &fields); err != nil || fields["stack"] != nil || fields["task_stacks"] == nil {
+				t.Fatalf("expected task_stacks without the legacy text stack: %v", err)
+			}
 			if !strings.Contains(string(encoded), `"nr_running":0`) {
 				t.Fatalf("missing measured zero in load statistics: %s", encoded)
 			}
@@ -666,13 +690,17 @@ func TestDloadTextAndEventPublication(t *testing.T) {
 			if err := json.Unmarshal(encoded, &decoded); err != nil {
 				t.Fatal(err)
 			}
-			if decoded.DloadLoadStats == nil || decoded.NrUninterruptible != 1 {
+			if !reflect.DeepEqual(decoded.TaskStacks, data.TaskStacks) || decoded.DloadLoadStats == nil || decoded.NrUninterruptible != 1 {
 				t.Fatalf("decoded load statistics = %+v, want one uninterruptible task", decoded.DloadLoadStats)
 			}
 		})
 	}
-	if got := formatDloadTaskStacks(observation.ScopeTypeHost, []dloadTaskStack{{tid: 8, eventName: "host", raw: "raw\n"}}); got != "\nstacktrace of D task in host:\nComm: host\tPid: 8\nraw\n\n" {
-		t.Fatalf("host text changed: %q", got)
+	var data DloadTracingData
+	tasks := []dloadTaskStack{{tid: 8, eventName: "worker", raw: "raw\n"}}
+	data.appendTasks(observation.ScopeTypeContainer, tasks)
+	data.appendTasks(observation.ScopeTypeHost, tasks)
+	if len(data.TaskStacks) != 2 || data.TaskStacks[0].Scope != observation.ScopeTypeContainer || data.TaskStacks[1].Scope != observation.ScopeTypeHost || data.TaskStacks[1].TID != 8 {
+		t.Fatalf("lost task scope: %+v", data.TaskStacks)
 	}
 }
 
@@ -699,7 +727,7 @@ func TestDloadSavesCapturedMetadataAfterPublishing(t *testing.T) {
 	data := event.TracerData.(*DloadTracingData)
 	if event.ContainerID != container.ID || event.ContainerHostname != container.Hostname ||
 		event.ContainerNamespace != "test" || data.ProfileStatus != dloadProfileFailed ||
-		!strings.Contains(data.Stack, "kernel_frame") {
+		len(data.TaskStacks) != 1 || !reflect.DeepEqual(data.TaskStacks[0].Stack, [][]types.ProfileFrame{{{Name: "kernel_frame"}}}) {
 		t.Fatalf("saved event lost the captured data: %+v, %+v", event, data)
 	}
 	want := "dload profile connect: check bamai Toolstream and Elasticsearch profiling storage"
@@ -894,6 +922,10 @@ func BenchmarkDloadProfile(b *testing.B) {
 							if phase == "json" {
 								encoded, err = json.Marshal(w)
 							} else {
+								// Each capture starts with new procfs text.
+								for i := range tasks {
+									tasks[i].frames = nil
+								}
 								w, err = buildDloadProfile(b.Context(), "target", "redis-cache", started, tasks, tasks)
 							}
 							if err != nil {

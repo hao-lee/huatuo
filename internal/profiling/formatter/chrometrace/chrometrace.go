@@ -22,7 +22,6 @@ import (
 	"io"
 
 	profilefmt "github.com/ccfos/huatuo/internal/profiling/formatter"
-	profilewindow "github.com/ccfos/huatuo/internal/profiling/window"
 	"github.com/ccfos/huatuo/internal/storage/localfile"
 	"github.com/ccfos/huatuo/internal/toolcli/output"
 	"github.com/ccfos/huatuo/pkg/types"
@@ -31,6 +30,7 @@ import (
 // formatter places aggregate stacks consecutively on an estimated timeline.
 // TODO: preserve observation timestamps before aggregation to recover chronology.
 type formatter struct {
+	metric      profilefmt.MetricSelection
 	events      []event
 	endUS       int64
 	destination *localfile.Destination
@@ -53,12 +53,19 @@ var _ profilefmt.Formatter = (*formatter)(nil)
 // NewFormatter initializes chrometrace output.
 func NewFormatter(cfg profilefmt.Config) (profilefmt.Formatter, error) {
 	cfg.Format = output.ChromeTrace
+	metric, err := cfg.SingleMetric()
+	if err != nil {
+		return nil, err
+	}
 	destination, err := profilefmt.NewLocalDestination(cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	return &formatter{destination: destination}, nil
+	return &formatter{
+		metric:      metric,
+		destination: destination,
+	}, nil
 }
 
 func (*formatter) Name() output.Format { return output.ChromeTrace }
@@ -72,12 +79,11 @@ func (f *formatter) Add(ctx context.Context, window *types.AggregationWindow) er
 		return nil
 	}
 
-	parts, err := profilewindow.Metadata(window.ProfileType)
+	window, err := f.metric.Select(window)
 	if err != nil {
 		return err
 	}
-
-	unit := parts[2]
+	unit := window.SampleTypes[0].Unit
 
 	multiplier, divisor := int64(1), int64(1)
 	switch unit {

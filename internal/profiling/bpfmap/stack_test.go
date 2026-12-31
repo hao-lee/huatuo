@@ -18,9 +18,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 
 	"github.com/ccfos/huatuo/internal/bpf"
 )
@@ -41,8 +43,8 @@ func (s *stackMapStub) ReadMap(mapID uint32, key []byte) ([]byte, error) {
 
 func TestReadStackTrace(t *testing.T) {
 	t.Parallel()
-	raw := make([]byte, StackTraceLen*8)
-	var want [StackTraceLen]uint64
+	raw := make([]byte, unix.PERF_MAX_STACK_DEPTH*8)
+	var want [unix.PERF_MAX_STACK_DEPTH]uint64
 	for i := range want {
 		want[i] = uint64(i+1)<<32 | uint64(i)
 		binary.LittleEndian.PutUint64(raw[i*8:], want[i])
@@ -113,7 +115,7 @@ func TestReadStackTrace(t *testing.T) {
 				t.Fatalf("lookup = (%d, %d), want (7, %d)", obj.mapID, obj.stackID, tt.id)
 			}
 			if tt.wantErr != nil {
-				if got != ([StackTraceLen]uint64{}) {
+				if got != ([unix.PERF_MAX_STACK_DEPTH]uint64{}) {
 					t.Fatal("failed read returned partial stack")
 				}
 				return
@@ -130,8 +132,33 @@ func TestReadStackTrace(t *testing.T) {
 	}
 }
 
+func TestStackFrames(t *testing.T) {
+	t.Parallel()
+	check := func(addresses []uint64, names, want []string) {
+		t.Helper()
+		got := []string{}
+		for _, frame := range StackFrames(addresses, names) {
+			got = append(got, frame.Name)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("StackFrames(%x, %q) = %q, want %q", addresses, names, got, want)
+		}
+	}
+
+	stack := []uint64{0x10, 0x20, 0, 0x40}
+	check(stack, []string{"root", "unknown elf-load-fail"}, []string{"root", "0x10"})
+	check(stack, nil, []string{"0x20", "0x10"})
+	check(stack[:2], nil, []string{"0x20", "0x10"})
+	check(stack[2:], nil, nil)
+	check(
+		[]uint64{1, 2, 3, 4},
+		[]string{"", "unknown", "[unknown]/lib.so", "leaf"},
+		[]string{"0x4", "0x3", "0x2", "leaf"},
+	)
+}
+
 func BenchmarkReadStackTrace(b *testing.B) {
-	raw := make([]byte, StackTraceLen*8)
+	raw := make([]byte, unix.PERF_MAX_STACK_DEPTH*8)
 	raw[0] = 1
 	obj := &stackMapStub{raw: raw}
 	b.ReportAllocs()

@@ -422,7 +422,9 @@ main;handleRequest;writeResponse 172
 
 远端类型为 `memory:physical_usage:bytes:space:bytes`。每个输出周期保存当前快照，持续时间为零。查询必须指定单个 Task ID，并只取时间范围内的最新快照；不得将多个快照相加，也不应回退到旧的非零结果。Grafana 使用 Task ID 输入框限定任务。
 
-本地 SVG 和折叠栈输出最终累计结果；JSON 保留各周期的有符号增量。样本全部抵消时仍生成有效空结果，从未收到样本则不创建本地展示文件。
+如果同一页在分配和释放时解析出的行号或内联帧不同，聚合器会把两次增量记到不同的栈上。远端快照、本地 SVG 和折叠栈将各栈的负累计值归零，释放量就可能无法抵消原分配量，导致 `physical_usage` 高估存活字节数。JSON 保留各周期的有符号增量。
+
+本地 SVG 和折叠栈输出最终累计结果。样本全部抵消时仍生成有效空结果，从未收到样本则不创建本地展示文件。
 
 正常停止时会读取剩余缓冲数据，但真实采样链路的尾部完整性仍待验证。跨周期栈匹配、实际物理页释放及部分释放识别仍待验证和完善，当前结果不能视为精确物理驻留量。高基数采集的内存占用也会随不同样本数量增长。
 
@@ -442,7 +444,7 @@ API 主动停止会中止任务，不发布结果完成标记，结果规则见 
 2. 将 `huatuo-bamai` 与连接其 toolstream socket 的 CLI（包括 `profiler` 和 `irqtracing`）升级到同一发行版本，再启动新版 `huatuo-bamai`。
 3. 使用新的 `--tracer-task-id` 运行一次 `stream` 采集，确认命令成功退出后恢复常规采集。
 
-`profiler` 和 `irqtracing` 在此连接上传输 v5 聚合窗口载荷。每个窗口携带独立的 `tracer_id`，并分别记录执行开始时间和 pprof 窗口时间。工具可通过 `--tracer-started-timestamp <RFC3339Nano>` 继承调用方的执行开始时间。
+`profiler` 和 `irqtracing` 在此连接上传输 v6 单指标或多指标聚合窗口载荷。每个窗口携带独立的 `tracer_id`，并分别记录执行开始时间和 pprof 窗口时间。工具可通过 `--tracer-started-timestamp <RFC3339Nano>` 继承调用方的执行开始时间。
 
 ### 丢样
 

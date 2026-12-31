@@ -15,9 +15,9 @@ readonly HIT_PROFILE_TYPE=process_cpu:cpu:nanoseconds:cpu:nanoseconds
 replay_window() {
 	cat << EOF
 {"tracer_id":"$1","started_unix_nano":1700000000000000000,
- "profile_type":"${3:-$HIT_PROFILE_TYPE}",
+ "profile_name":"process_${3:-cpu}","sample_types":[{"type":"${3:-cpu}","unit":"nanoseconds"}],
  "aggregated":{"time_nanos":1700000001000000000,"frames":[{"name":"duplicate_window_fixture"}],
- "stacks":[[0]],"samples":[{"user_stack":1,"value":$2}]}}
+ "stacks":[[0]],"samples":[{"user_stack":1,"value":[$2]}]}}
 EOF
 }
 
@@ -48,11 +48,12 @@ replay_and_verify_hit_selection() {
 		ms=1700000000020
 		if [[ $id == "$second" ]]; then ms=1700000000030; fi
 		"$PROBE" submit-window "$task" << EOF
-{"tracer_id":"$id","started_unix_nano":1700000000000000000,"profile_type":"$HIT_PROFILE_TYPE",
+{"tracer_id":"$id","started_unix_nano":1700000000000000000,"profile_name":"process_cpu",
+ "sample_types":[{"type":"cpu","unit":"nanoseconds"}],
  "aggregated":{"time_nanos":1700000001000000000,"frames":[{"name":"hit"}],"stacks":[[0]],
  "label_sets":[[{"name":"__ts_ms","kind":2,"number_value":$ms},{"name":"pid","kind":1,"string_value":"123"}],
   [{"name":"__ts_ms","kind":2,"number_value":1700000000010},{"name":"pid","kind":1,"string_value":"456"}]],
- "samples":[{"user_stack":1,"label_set":1,"value":7},{"user_stack":1,"label_set":2,"value":11}]}}
+ "samples":[{"user_stack":1,"label_set":1,"value":[7]},{"user_stack":1,"label_set":2,"value":[11]}]}}
 EOF
 	done
 
@@ -84,7 +85,7 @@ EOF
 	query_and_verify_flamegraph "$by_task,hostname=\"wrong-host\"" 40 41 0 404
 	query_and_verify_flamegraph "$by_task,region=\"wrong-region\"" 10 20 0 404
 	query_and_verify_flamegraph "$by_task" 40 41 0 404 container
-	replay_window d0000000000000005180 7 process_offcpu:offcpu:nanoseconds:offcpu:nanoseconds | "$PROBE" submit-window d0000000000000005190
+	replay_window d0000000000000005180 7 offcpu | "$PROBE" submit-window d0000000000000005190
 	query_and_verify_flamegraph 'tracer_task_id="d0000000000000005190"' 40 41 0 404
 	"$PROBE" commit-empty d0000000000000005200
 	query_and_verify_flamegraph 'tracer_task_id="d0000000000000005200"' 40 41 0

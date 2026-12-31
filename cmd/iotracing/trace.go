@@ -21,106 +21,148 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/signal"
 	"path/filepath"
-	"syscall"
+	"slices"
 	"time"
 
-	"github.com/ccfos/huatuo/internal/timeutil"
-
 	"github.com/ccfos/huatuo/internal/bpf"
+	"github.com/ccfos/huatuo/internal/iotracing/ioprofile"
 	"github.com/ccfos/huatuo/internal/log"
 	"github.com/ccfos/huatuo/internal/process"
+	"github.com/ccfos/huatuo/internal/procfs"
+	"github.com/ccfos/huatuo/internal/profiling/pipeline"
 	"github.com/ccfos/huatuo/internal/symbol"
+	"github.com/ccfos/huatuo/internal/timeutil"
 	"github.com/ccfos/huatuo/internal/utils/bytesutil"
 	"github.com/ccfos/huatuo/pkg/types"
 )
 
-// runTrace loads the BPF object, attaches probes for cfg.durationSecond
-// seconds, then dumps and aggregates io_source_map. The duration timeout
-// and signal handler are scoped to this call so the BPF object is always
-// detached and closed before returning.
-func runTrace(ctx context.Context, bpfPath string, cfg ioConfig, filters map[string]any) (*types.IOTracingSnapshot, error) {
-	b, err := bpf.LoadWithOptions(bpf.LoadOptions{
-		ObjectSource: bpf.FromPath(filepath.Base(bpfPath), bpfPath),
-		Constants:    filters,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("load bpf: %w", err)
+type traceSession struct {
+	cfg     ioConfig
+	options ioProfileOptions
+	bpfPath string
+	filters map[string]any
+
+	object        bpf.BPF
+	reader        bpf.PerfEventReader
+	stackResolver *ioprofile.StackResolver
+	stopReading   context.CancelFunc
+	started       time.Time
+	stalls        []types.IOScheduleEvent
+
+	diagnostics *types.IOTracingSnapshot
+	writeLocal  func(*types.IOTracingSnapshot) error
+	writeErr    error
+	sampleErr   error
+	stopErr     error
+}
+
+func (s *traceSession) Start(ctx context.Context) error {
+	// Diagnostics and profiling share one object and one set of attachments.
+	opts := bpf.LoadOptions{
+		ObjectSource: bpf.FromPath(filepath.Base(s.bpfPath), s.bpfPath),
+		Constants:    s.filters,
 	}
-	defer b.Close()
-
-	captureCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	signalCtx, signalCancel := signal.NotifyContext(
-		captureCtx,
-		syscall.SIGHUP,
-		syscall.SIGQUIT,
-		syscall.SIGINT,
-		syscall.SIGTERM,
-	)
-	defer signalCancel()
-
-	// Earlier hooks can account IO while the remaining hooks are attaching.
-	started := time.Now()
-	reader, err := attachAndEventPipe(signalCtx, b)
-	if err != nil {
-		return nil, err
+	isProfiling := !s.options.isProfileDisabled
+	if isProfiling {
+		// The mounted host procfs gives the TGID used by BPF.
+		self, err := procfs.Self()
+		if err != nil {
+			return fmt.Errorf("read iotracing TGID from procfs: %w", err)
+		}
+		opts.Constants["io_profile_self_pid"] = uint32(self.PID)
+		opts.Constants["io_profile_interval_ns"] = uint64(s.options.stackInterval)
+		opts.Constants["io_profile_every"] = s.options.stackEvery
+		// The shared object reserves one entry per profile map for diagnostics alone.
+		opts.Maps = map[string]bpf.MapOptions{
+			"stack_map_a":        {ExtraMaxEntries: 16384 - 1},
+			"io_inflight":        {ExtraMaxEntries: 32768 - 1},
+			"io_representatives": {ExtraMaxEntries: 32768 - 1},
+			"io_counts":          {ExtraMaxEntries: 4096 - 1},
+		}
 	}
-	defer reader.Close()
+	var err error
+	s.object, err = bpf.LoadWithOptions(opts)
+	if err != nil {
+		return fmt.Errorf("load iotracing BPF: %w", err)
+	}
 
-	// Probe setup must not consume the requested capture window.
-	timer := time.AfterFunc(time.Duration(cfg.durationSecond)*time.Second, cancel)
-	defer timer.Stop()
+	stallCtx, stopReading := context.WithCancel(ctx)
+	s.stopReading = stopReading
+	if isProfiling {
+		s.stackResolver, err = ioprofile.StartStackResolver(ctx, s.object)
+		if err != nil {
+			return errors.Join(err, s.Stop())
+		}
+	}
 
-	// Loading can outlast a short workload; signal only after the reader and probes are ready.
+	s.started = time.Now()
+	s.reader, err = attachAndEventPipe(stallCtx, s.object, isProfiling)
+	if err != nil {
+		return errors.Join(err, s.Stop())
+	}
+	return nil
+}
+
+func (s *traceSession) ReadDataLoop(ctx context.Context, _ func(*pipeline.SampleBatch) error) error {
+	// Stop only the stall reader here. Stack notifications drain after detachment.
+	defer context.AfterFunc(ctx, s.stopReading)()
 	fmt.Fprintln(os.Stderr, "iotracing: capture ready")
-
-	return collectReport(b, reader, cfg, started)
+	resolver := symbol.NewResolver(s.cfg.kernelLineMode)
+	var err error
+	s.stalls, err = collectStalls(s.reader, s.cfg.maxStack, resolver)
+	return errors.Join(err, resolver.Close())
 }
 
-// Detach before dumping so partial output includes a stable final IO snapshot.
-func collectReport(b bpf.BPF, reader bpf.PerfEventReader, cfg ioConfig, started time.Time) (*types.IOTracingSnapshot, error) {
-	stalls, collectErr := collectStalls(reader, cfg.maxStack)
-
-	if err := b.Detach(); err != nil {
-		return nil, fmt.Errorf("detach bpf: %w", err)
+func (s *traceSession) Finalize(ctx context.Context, enqueue func(*pipeline.SampleBatch) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.object.Detach(); err != nil {
+		return fmt.Errorf("detach bpf: %w", err)
 	}
 
-	// The configured deadline is not the sample duration after an early exit.
 	observed := timeutil.Now()
-	elapsed := observed.Sub(started)
-	processes, err := dumpAndAggregate(b, cfg, elapsed)
+	processes, err := dumpAndAggregate(s.object, s.cfg, observed.Sub(s.started))
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	snapshot := &types.IOTracingSnapshot{ObservedTimestamp: observed, Processes: processes, StallStacks: stalls}
-	if collectErr != nil {
-		snapshot.FailureReason = types.IOTracingFailureReader
+	s.diagnostics = &types.IOTracingSnapshot{
+		ObservedTimestamp: observed,
+		Processes:         processes,
+		StallStacks:       s.stalls,
 	}
-	return snapshot, collectErr
+	if s.writeLocal != nil {
+		// A failed SVG export must not prevent delivery of the diagnostics.
+		s.writeErr = s.writeLocal(s.diagnostics)
+	}
+	if s.options.isProfileDisabled {
+		return nil
+	}
+
+	s.sampleErr = s.enqueueProfile(ctx, enqueue)
+	return s.sampleErr
 }
 
-// collectStalls drains the iodelay perf reader until ctx cancellation
-// and returns the most recent maxStack samples in chronological order.
-// A ring buffer is used so that long traces don't lose the events that
-// are usually most relevant for diagnosis — the ones closest to the end
-// of the window.
-func collectStalls(reader bpf.PerfEventReader, maxStack uint64) ([]types.IOScheduleEvent, error) {
-	var (
-		event   bpfScheduleDelay
-		ring    []types.IOScheduleEvent
-		readErr error
-		head    uint64
-		count   uint64
-	)
-
-	if maxStack > 0 {
-		ring = make([]types.IOScheduleEvent, maxStack)
+func (s *traceSession) Stop() error {
+	s.stopReading()
+	s.stackResolver.Close()
+	var err error
+	if s.reader != nil {
+		err = s.reader.Close()
 	}
+	s.stopErr = errors.Join(err, s.object.Close())
+	return s.stopErr
+}
 
+// Keep the most recent stalls in chronological order, including on read errors.
+// A zero limit still drains the reader until cancellation.
+func collectStalls(reader bpf.PerfEventReader, maxStack uint64, resolver *symbol.Resolver) ([]types.IOScheduleEvent, error) {
+	var event bpfScheduleDelay
+	var readErr error
+	ring := make([]types.IOScheduleEvent, 0, maxStack)
+	head := 0
 	for {
 		if err := reader.ReadInto(&event); err != nil {
 			if errors.Is(err, bpf.ErrPerfEventSamplesLost) {
@@ -139,8 +181,12 @@ func collectStalls(reader bpf.PerfEventReader, maxStack uint64) ([]types.IOSched
 			continue
 		}
 
+		stack := resolver.Symbolize(0, event.Stack[:], int64(event.StackSize)).FormatFramesByPC()
 		hostname, _ := process.Hostname(int(event.TGID))
 
+		if len(ring) < cap(ring) {
+			ring = ring[:len(ring)+1]
+		}
 		ring[head] = types.IOScheduleEvent{
 			Comm:              bytesutil.ToStr(event.Comm[:]),
 			ContainerHostname: hostname,
@@ -148,26 +194,17 @@ func collectStalls(reader bpf.PerfEventReader, maxStack uint64) ([]types.IOSched
 			TID:               event.TID,
 			CPU:               event.CPU,
 			ScheduleLatencyUS: event.DurationNS / 1000,
-			Stack:             symbol.KsymStackStrs(event.Stack[:], symbol.KsymStackMinDepth),
+			Stack:             stack,
 		}
 
-		head = (head + 1) % maxStack
-		if count < maxStack {
-			count++
-		}
+		head = (head + 1) % cap(ring)
 	}
 
-	if count < maxStack {
-		return ring[:count], readErr
+	if len(ring) < cap(ring) || head == 0 {
+		return ring, readErr
 	}
-
-	// Buffer wrapped: head points to the oldest entry. Stitch
-	// [head:] + [:head] so output stays oldest-to-newest.
-	out := make([]types.IOScheduleEvent, 0, maxStack)
-	out = append(out, ring[head:]...)
-	out = append(out, ring[:head]...)
-
-	return out, readErr
+	// Once the ring wraps, head points at the oldest stall.
+	return slices.Concat(ring[head:], ring[:head]), readErr
 }
 
 // dumpAndAggregate reads io_source_map after detach and reduces it into

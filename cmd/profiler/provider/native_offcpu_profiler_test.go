@@ -29,14 +29,13 @@ import (
 
 	"github.com/ccfos/huatuo/internal/bpf"
 	"github.com/ccfos/huatuo/internal/bpf/abi"
-	"github.com/ccfos/huatuo/internal/profiling/bpfmap"
 	"github.com/ccfos/huatuo/internal/profiling/pipeline"
-	"github.com/ccfos/huatuo/internal/symbol"
 	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 
 	"github.com/cilium/ebpf"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 func TestOffCPUEventABI(t *testing.T) {
@@ -329,7 +328,7 @@ func TestEnqueueOffCPUBatch(t *testing.T) {
 			}
 		}
 
-		values[key] += sample.Value
+		values[key] += sample.Value[0]
 	}
 
 	require.Equal(t, int64(30), values[sampleKey{
@@ -387,7 +386,7 @@ func TestEnqueueOffCPULabels(t *testing.T) {
 						types.ProfileStringLabel("offcpu_reason", reason),
 						types.ProfilePIDLabel(100),
 					}, samples[0].Labels)
-					require.Equal(t, int64(7), samples[0].Value)
+					require.Equal(t, int64(7), samples[0].Value[0])
 				})
 			}
 		})
@@ -512,9 +511,10 @@ func TestOffCPUProfileTypeUsesNanosecondsWithoutSampleRate(t *testing.T) {
 		Mode: profiling.ModeOffCPU,
 		Freq: 99,
 	}
-	profileType, err := sampleType(cfg)
+	aggr, err := aggregationConfig(cfg)
 	require.NoError(t, err)
-	require.Equal(t, "process_offcpu:offcpu:nanoseconds:offcpu:nanoseconds", profileType)
+	id := profiling.ProfileTypeID(aggr.ProfileName, aggr.SampleTypes[0])
+	require.Equal(t, "process_offcpu:offcpu:nanoseconds:offcpu:nanoseconds", id)
 }
 
 // offCPUStackBPF supplies stack bytes at the BPF I/O boundary.
@@ -536,7 +536,7 @@ func (b *offCPUStackBPF) ReadMap(_ uint32, key []byte) ([]byte, error) {
 }
 
 func newOffCPUStackBPF() *offCPUStackBPF {
-	trace := make([]byte, bpfmap.StackTraceLen*8)
+	trace := make([]byte, unix.PERF_MAX_STACK_DEPTH*8)
 	binary.LittleEndian.PutUint64(trace, 0x1000)
 
 	return &offCPUStackBPF{
@@ -589,7 +589,7 @@ func TestOffCPUBatchStackCache(t *testing.T) {
 			r := &ringBufferContext{
 				bpf:         obj,
 				stackMapAID: 1,
-				usym:        symbol.NewUsymResolver(),
+				resolver:    newTestStackResolver(t),
 			}
 			pid := uint32(os.Getpid())
 			otherPID := pid

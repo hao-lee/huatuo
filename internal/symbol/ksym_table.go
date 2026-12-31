@@ -46,15 +46,6 @@ var (
 	ksymUnknown     = &symbol{Name: "[unknown]"}
 )
 
-const (
-	// KsymStackMinDepth is the minimum supported kernel stack depth.
-	KsymStackMinDepth = 16
-	// KsymStackMaxDepth is the maximum supported kernel stack depth.
-	KsymStackMaxDepth = 127
-	// KsymPerfStackDepth is the default perf kernel stack depth.
-	KsymPerfStackDepth = 20
-)
-
 // KsymbolRange contains an address and the available kernel symbol range end.
 type KsymbolRange struct {
 	Start uint64
@@ -72,26 +63,6 @@ const (
 	// KsymbolLookupRange additionally resolves kernel symbol range ends.
 	KsymbolLookupRange
 )
-
-// KsymStackBytes resolves kernel stack addresses into byte frames (innermost first).
-func KsymStackBytes(kstack []uint64, kstackSize int) [][]byte {
-	return dumpKernelBackTrace(kstack, kstackSize, outTypeBytes, false).bytes
-}
-
-// KsymStackStrs resolves kernel stack addresses into string frames (innermost first).
-func KsymStackStrs(kstack []uint64, kstackSize int) []string {
-	return dumpKernelBackTrace(kstack, kstackSize, outTypeString, false).strings
-}
-
-// KsymStackBytesReversed resolves kernel stack addresses into byte frames (outermost first).
-func KsymStackBytesReversed(kstack []uint64, kstackSize int) [][]byte {
-	return dumpKernelBackTrace(kstack, kstackSize, outTypeBytes, true).bytes
-}
-
-// KsymStackStrsReversed resolves kernel stack addresses into string frames (outermost first).
-func KsymStackStrsReversed(kstack []uint64, kstackSize int) []string {
-	return dumpKernelBackTrace(kstack, kstackSize, outTypeString, true).strings
-}
 
 // KsymbolSearchAddr returns addresses for the requested symbols.
 // The default mode retains ordinary lookups. Data and range lookups read the
@@ -186,33 +157,6 @@ func KsymbolSearchAddr(names []string, mode KsymbolLookupMode) (map[string]Ksymb
 	return result, nil
 }
 
-// dumpKernelBackTrace resolves kernel addresses into stackFrames up to maxDepth frames.
-// reversed=true returns outermost frame first (original BPF order reversed);
-// reversed=false returns innermost frame first (top-of-stack first).
-func dumpKernelBackTrace(stack []uint64, maxDepth int, out outType, reversed bool) stackFrames {
-	if len(stack) > maxDepth {
-		stack = stack[:maxDepth]
-	}
-	// Keep stack output best-effort: a failed load resolves to unknown.
-	table, _ := ensureKsymsLoaded(true)
-	frames := resolveStack(stack, func(addr uint64) string {
-		sym := table.floorSym(addr)
-		if sym == nil {
-			return failFrame("ksym-not-found", "")
-		}
-		return fmt.Sprintf("%s/+%d %s", sym.Name, addr-sym.Addr, sym.Module)
-	}, out)
-
-	if reversed {
-		if out == outTypeBytes {
-			slices.Reverse(frames.bytes)
-		} else {
-			slices.Reverse(frames.strings)
-		}
-	}
-	return frames
-}
-
 // Publish only a complete immutable table. Failed loads remain retryable;
 // successful readers need no lock and never observe a partially sorted table.
 func ensureKsymsLoaded(isBestEffort bool) (symbols, error) {
@@ -250,4 +194,47 @@ func ensureKsymsLoaded(isBestEffort bool) (symbols, error) {
 	table[1:].sort()
 	ksymTable.Store(&table)
 	return table, nil
+}
+
+// scanKallsyms preserves file order until the caller sorts the table.
+func scanKallsyms(path string, capacity int) (symbols, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open %q: %w", path, err)
+	}
+	defer f.Close()
+
+	syms := make(symbols, 0, capacity)
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		if sym, ok := parseKernelSymbol(scanner.Text()); ok {
+			syms = append(syms, sym)
+		}
+	}
+	return syms, scanner.Err()
+}
+
+// parseKernelSymbol accepts T, t and R records from /proc/kallsyms.
+func parseKernelSymbol(record string) (*symbol, bool) {
+	words := strings.Fields(record)
+	if len(words) != 3 && len(words) != 4 {
+		return &symbol{}, false
+	}
+	if words[1] != "T" && words[1] != "t" && words[1] != "R" {
+		return &symbol{}, false
+	}
+
+	addr, err := strconv.ParseUint(words[0], 16, 64)
+	if err != nil {
+		return &symbol{}, false
+	}
+	module := "[kernel]"
+	if len(words) == 4 {
+		module = words[3]
+	}
+	return &symbol{
+		Addr:   addr,
+		Name:   words[2],
+		Module: module,
+	}, true
 }

@@ -86,8 +86,11 @@ func TestHandleIOTracingEventCompletesAfterSave(t *testing.T) {
 		saveErr            error
 		synchronous        bool
 		missingObservation bool
+		profileState       string
+		profileError       string
 	}{
-		{name: "success"},
+		{name: "success", profileState: "ready"},
+		{name: "profile publication failed", profileError: "publish IO profile: commit failed"},
 		{name: "missing observation notifies waiter", missingObservation: true},
 		{name: "missing observation notifies synchronous waiter", synchronous: true, missingObservation: true},
 		{name: "synchronous automatic snapshot", synchronous: true},
@@ -172,13 +175,17 @@ func TestHandleIOTracingEventCompletesAfterSave(t *testing.T) {
 			report := &types.IOTracingSnapshot{
 				ObservedTimestamp: timeutil.Now(),
 				Processes:         []types.ProcessFileIOStats{{PID: 42, Comm: "writer", TotalDiskWriteBps: 4096}},
+				ProfileStatus:     test.profileState,
+				IOProfileError:    test.profileError,
 				StallStacks: []types.IOScheduleEvent{{
 					PID: 42, TID: 43, CPU: 2, Comm: "writer", ScheduleLatencyUS: 2500,
-					ContainerHostname: "container", Stack: []string{"io_schedule"},
+					ContainerHostname: "container",
+					Stack: [][]types.ProfileFrame{{{
+						Name: "io_schedule",
+						File: "kernel/sched/core.c",
+						Line: 100,
+					}}},
 				}},
-			}
-			if test.exitErr != nil {
-				report.FailureReason = types.IOTracingFailureReader
 			}
 			waitDone := make(chan error, 1)
 			go func() {
@@ -226,6 +233,7 @@ func TestHandleIOTracingEventCompletesAfterSave(t *testing.T) {
 			}
 			var document struct {
 				TracerTaskID      string             `json:"tracer_task_id"`
+				TracerID          string             `json:"tracer_id"`
 				TracerName        string             `json:"tracer_name"`
 				TracerRunType     string             `json:"tracer_type"`
 				StartedTimestamp  timeutil.Timestamp `json:"started_timestamp"`
@@ -238,16 +246,17 @@ func TestHandleIOTracingEventCompletesAfterSave(t *testing.T) {
 			if record.ID != taskID || document.TracerTaskID != taskID {
 				t.Fatalf("tool task association was lost: %q", document.TracerTaskID)
 			}
-			if document.TracerName != iotracingToolName ||
+			if document.TracerID != taskID || document.TracerName != iotracingToolName ||
 				document.TracerRunType != types.TracerRunTypeAutotracing ||
 				!document.ObservedTimestamp.Equal(report.ObservedTimestamp.Time) || !document.StartedTimestamp.Equal(started.Time) {
 				t.Fatalf("saved document metadata = %+v", document)
 			}
 			wantData := types.IOPayload{
-				Condition:     pending.conditionSnapshot,
-				FailureReason: report.FailureReason,
-				Processes:     report.Processes,
-				StallStacks:   report.StallStacks,
+				Condition:      pending.conditionSnapshot,
+				Processes:      report.Processes,
+				StallStacks:    report.StallStacks,
+				ProfileStatus:  test.profileState,
+				IOProfileError: test.profileError,
 			}
 			if !reflect.DeepEqual(document.TracerData, wantData) {
 				t.Fatalf("saved snapshot = %+v, want %+v", document.TracerData, wantData)
@@ -442,17 +451,22 @@ func TestNewIOTracer(t *testing.T) {
 
 func TestNewIOTracerBindsConfig(t *testing.T) {
 	config := validIOTracingConfig()
+	config.IOTracing.KernelLineMode = 2
 
 	tracer, err := newIOTracer(config)
 	if err != nil {
 		t.Fatalf("newIOTracer() error = %v", err)
 	}
 
+	config.IOTracing.KernelLineMode = 0
 	config.IOTracing.RbpsThreshold = 999
 	config.IOTracing.RunTracingToolTimeout = 999
 	config.IOTracing.MaxProcDump = 999
 	config.IOTracing.MaxFilesPerProcDump = 999
 
+	if tracer.kernelLineMode != 2 {
+		t.Errorf("line mode = %d, want 2", tracer.kernelLineMode)
+	}
 	if tracer.thresholds.RBPSThreshold != 1 {
 		t.Errorf("read bps threshold = %d, want 1", tracer.thresholds.RBPSThreshold)
 	}

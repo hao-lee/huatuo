@@ -30,7 +30,8 @@ import (
 
 func testWindow(unit string, weight int64) *types.AggregationWindow {
 	return &types.AggregationWindow{
-		ProfileType: "process_cpu:cpu:" + unit + ":cpu:" + unit,
+		ProfileName: "process_cpu",
+		SampleTypes: []types.SampleType{{Type: "cpu", Unit: unit}},
 		Aggregated: types.AggregatedProfile{
 			Frames: []types.ProfileFrame{{
 				Name: "root",
@@ -44,7 +45,7 @@ func testWindow(unit string, weight int64) *types.AggregationWindow {
 			Stacks: [][]uint32{{0, 1}},
 			Samples: []types.AggregatedSample{{
 				UserStack: 1,
-				Value:     weight,
+				Value:     []int64{weight},
 			}},
 		},
 	}
@@ -95,7 +96,7 @@ func TestFormatterWeightsAndOwnership(t *testing.T) {
 	}
 
 	window.Aggregated.Frames[0].Name = "mutated"
-	window.Aggregated.Samples[0].Value = 1
+	window.Aggregated.Samples[0].Value = []int64{1}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("output created before completion")
 	}
@@ -180,11 +181,11 @@ func TestFormatterRejectsInvalidProfiles(t *testing.T) {
 	}{
 		{
 			name:   "unsupported unit",
-			change: func(w *types.AggregationWindow) { w.ProfileType = "process_cpu:cpu:widgets:cpu:widgets" },
+			change: func(w *types.AggregationWindow) { w.SampleTypes[0].Unit = "widgets" },
 		},
 		{
 			name:   "missing sample type",
-			change: func(w *types.AggregationWindow) { w.ProfileType = "" },
+			change: func(w *types.AggregationWindow) { w.SampleTypes = nil },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -268,11 +269,12 @@ func TestFormatterEmptyAndDirectory(t *testing.T) {
 func TestAggregatedZeroWeightsCreateEmptyOutput(t *testing.T) {
 	f, path := testFormatter(t)
 	w := &types.AggregationWindow{
-		ProfileType: "process_cpu:cpu:nanoseconds:cpu:nanoseconds",
+		ProfileName: "process_cpu",
+		SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
 		Aggregated: types.AggregatedProfile{
 			Frames:  []types.ProfileFrame{{Name: "work"}},
 			Stacks:  [][]uint32{{0}},
-			Samples: []types.AggregatedSample{{UserStack: 1}},
+			Samples: []types.AggregatedSample{{UserStack: 1, Value: []int64{0}}},
 		},
 	}
 	if err := f.Add(t.Context(), w); err != nil {

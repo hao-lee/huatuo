@@ -33,13 +33,14 @@ import (
 
 func TestFormatterCollapsedOutput(t *testing.T) {
 	window := &types.AggregationWindow{
-		ProfileType: profiling.ProfileTypeIRQTracingSample,
+		ProfileName: "irqtracing",
+		SampleTypes: []types.SampleType{{Type: "irq", Unit: "count"}},
 		Aggregated: types.AggregatedProfile{
 			Frames: []types.ProfileFrame{{Name: "source"}, {Name: "raise;net\nrx"}, {Name: "raise:net rx"}},
 			Stacks: [][]uint32{{0, 1}, {0, 2}},
 			Samples: []types.AggregatedSample{
-				{UserStack: 1, Value: 3},
-				{UserStack: 2, Value: 2},
+				{UserStack: 1, Value: []int64{3}},
+				{UserStack: 2, Value: []int64{2}},
 			},
 		},
 	}
@@ -55,6 +56,48 @@ func TestFormatterCollapsedOutput(t *testing.T) {
 
 	if got := string(readDestination(t, destination)); got != "source;raise:net rx 5\n" {
 		t.Fatalf("output = %q", got)
+	}
+}
+
+func TestIODurationByFormat(t *testing.T) {
+	for _, tc := range []struct {
+		format output.Format
+		want   string
+	}{
+		{output.Collapsed, "work 90000\n"},
+		{output.Speedscope, "\"weights\":[90000]"},
+		{output.ChromeTrace, "\"ts\":20,\"dur\":70"},
+		{output.SVG, "work (30000 samples,"},
+	} {
+		t.Run(string(tc.format), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "profile")
+			f, err := factory.NewFormatter(profilefmt.Config{
+				Format:      tc.format,
+				Destination: path,
+				Display:     &profilefmt.DisplayOptions{SampleTypes: []types.SampleType{types.IODuration}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = f.Close() })
+
+			for _, values := range [][]int64{{2, 20000, 4096}, {1, 70000, 1024}} {
+				w := sampleWindow(0, "work")
+				w.ProfileName = profiling.ProfileNameIO
+				w.SampleTypes = types.IOProfileSampleTypes()
+				w.Aggregated.Samples[0].Value = values
+				if err := f.Add(t.Context(), w); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := f.Complete(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			if got := string(readDestination(t, path)); !strings.Contains(got, tc.want) {
+				t.Fatalf("missing %q in %s output", tc.want, tc.format)
+			}
+		})
 	}
 }
 
@@ -80,9 +123,101 @@ func TestFormatterFlameGraphOutput(t *testing.T) {
 	}
 }
 
+func TestSVGSingleMetric(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "primary.svg")
+	w := sampleWindow(3, "work")
+	f, err := factory.NewFormatter(profilefmt.Config{
+		Format:      output.SVG,
+		Destination: path,
+		Display:     &profilefmt.DisplayOptions{SampleTypes: w.SampleTypes},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	if err := f.Add(t.Context(), w); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Complete(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(readDestination(t, path)), "work (3 samples,") {
+		t.Fatal("SVG view lost the selected sample type")
+	}
+}
+
+func TestSVGViewErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cancelAt int
+	}{
+		{name: "cancel first view", cancelAt: 1},
+		{name: "write failure then cancellation", cancelAt: 2},
+		{name: "write failure then missing metric"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			dir := t.TempDir()
+			w := sampleWindow(3, "work")
+			w.Aggregated.LabelSets = [][]types.ProfileLabel{{types.ProfilePIDLabel(42)}}
+			w.Aggregated.Samples[0].LabelSet = 1
+			views := []types.SampleType{w.SampleTypes[0], w.SampleTypes[0]}
+			if tc.cancelAt == 0 {
+				views[1] = types.SampleType{Type: "cpu", Unit: "nanoseconds"}
+			}
+			calls := 0
+			f, err := factory.NewFormatter(profilefmt.Config{
+				Format:      output.SVG,
+				Destination: dir,
+				Display: &profilefmt.DisplayOptions{
+					SampleTypes: views,
+					SVGLabels: func(_ types.SampleType, labels []types.ProfileLabel) []types.ProfileLabel {
+						calls++
+						if calls == tc.cancelAt {
+							cancel()
+						}
+						return labels
+					},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = f.Close() })
+			if err := f.Add(ctx, w); err != nil {
+				t.Fatal(err)
+			}
+			if tc.cancelAt != 1 {
+				if err := os.Remove(dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = f.Complete(ctx)
+			if tc.cancelAt == 1 {
+				//nolint:errorlint // The formatter must return a lone cancellation unwrapped.
+				if err != context.Canceled || calls != 1 {
+					t.Fatalf("Complete() = %v, label callbacks = %d", err, calls)
+				}
+				return
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("missing first write failure: %v", err)
+			}
+			if tc.cancelAt == 2 && !errors.Is(err, context.Canceled) {
+				t.Fatalf("missing cancellation: %v", err)
+			}
+			if tc.cancelAt == 0 && !strings.Contains(err.Error(), "no sample type") {
+				t.Fatalf("missing metric selection error: %v", err)
+			}
+		})
+	}
+}
+
 func TestFormatterJSONOutput(t *testing.T) {
 	window := &types.AggregationWindow{
-		ProfileType:    profiling.ProfileTypeCpuSample,
+		ProfileName:    "process_cpu",
+		SampleTypes:    []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
 		DroppedSamples: map[string]uint64{types.DropReasonCollection: 3},
 	}
 	destination := filepath.Join(t.TempDir(), "profile")
@@ -126,7 +261,7 @@ func TestFormatterCombinesWindows(t *testing.T) {
 
 func TestFormatterJSONConversionFailurePreservesOutput(t *testing.T) {
 	const previous = "previous result\n"
-	invalid := &types.AggregationWindow{ProfileType: "invalid"}
+	invalid := &types.AggregationWindow{ProfileName: "invalid"}
 
 	for _, kind := range []string{"existing", "absent", "directory"} {
 		t.Run(kind, func(t *testing.T) {
@@ -185,7 +320,10 @@ func TestFormatterCancellationDoesNotCreateFile(t *testing.T) {
 					cancel()
 					var err error
 					if operation == "add" {
-						err = formatter.Add(ctx, &types.AggregationWindow{ProfileType: profiling.ProfileTypeCpuSample})
+						err = formatter.Add(ctx, &types.AggregationWindow{
+							ProfileName: "process_cpu",
+							SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
+						})
 					} else {
 						err = formatter.Complete(ctx)
 					}
@@ -267,7 +405,10 @@ func TestFormatterStandardOutputIsNotClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := formatter.Add(t.Context(), &types.AggregationWindow{ProfileType: profiling.ProfileTypeCpuSample}); err != nil {
+	if err := formatter.Add(t.Context(), &types.AggregationWindow{
+		ProfileName: "process_cpu",
+		SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -295,7 +436,7 @@ func TestFormatterOwnsAccumulatedValues(t *testing.T) {
 			}
 
 			window.Aggregated.Frames[0].Name = "mutated"
-			window.Aggregated.Samples[0].Value = 1
+			window.Aggregated.Samples[0].Value[0] = 1
 			if err := f.Complete(t.Context()); err != nil {
 				t.Fatal(err)
 			}
@@ -321,11 +462,12 @@ func sampleWindow(value int64, names ...string) *types.AggregationWindow {
 	}
 
 	return &types.AggregationWindow{
-		ProfileType: profiling.ProfileTypeIRQTracingSample,
+		ProfileName: "irqtracing",
+		SampleTypes: []types.SampleType{{Type: "irq", Unit: "count"}},
 		Aggregated: types.AggregatedProfile{
 			Frames:  frames,
 			Stacks:  [][]uint32{stack},
-			Samples: []types.AggregatedSample{{UserStack: 1, Value: value}},
+			Samples: []types.AggregatedSample{{UserStack: 1, Value: []int64{value}}},
 		},
 	}
 }
@@ -350,7 +492,7 @@ func TestSummaryFormattersAccumulateSignedFullIdentities(t *testing.T) {
 			}
 
 			w.Aggregated.Frames[0].File = "negative.go"
-			w.Aggregated.Samples[0].Value = -4096
+			w.Aggregated.Samples[0].Value = []int64{-4096}
 			if err := f.Add(t.Context(), w); err != nil {
 				t.Fatal(err)
 			}

@@ -16,9 +16,12 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
+	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 
 	profilev1 "github.com/grafana/pyroscope/api/gen/proto/go/google/v1"
@@ -36,13 +39,45 @@ type Metrics struct {
 	DroppedSamples map[string]uint64 `json:"dropped_samples,omitempty"`
 }
 
+// ProfileTypes lists the views indexed for one stored pprof. Single-metric
+// documents retain their original JSON string and Elasticsearch field.
+type ProfileTypes []string
+
+// HasCPUTime reports whether the profile exposes the OnCPU time metric.
+func (ids ProfileTypes) HasCPUTime() bool {
+	return slices.Contains(ids, profiling.ProfileTypeID(profiling.ProfileNameCPU, profiling.CPUTime))
+}
+
+func (ids ProfileTypes) fieldValue() any {
+	if len(ids) == 1 {
+		return ids[0]
+	}
+	return []string(ids)
+}
+
+func (ids ProfileTypes) MarshalJSON() ([]byte, error) {
+	return json.Marshal(ids.fieldValue())
+}
+
+func (ids *ProfileTypes) UnmarshalJSON(data []byte) error {
+	if len(data) > 0 && data[0] == '"' {
+		var id string
+		if err := json.Unmarshal(data, &id); err != nil {
+			return err
+		}
+		*ids = ProfileTypes{id}
+		return nil
+	}
+	return json.Unmarshal(data, (*[]string)(ids))
+}
+
 // ProfileData contains one Pyroscope-compatible profile and its diagnostics.
 type ProfileData struct {
-	FirstMS     int64              `json:"first_ms,omitempty"`
-	LastMS      int64              `json:"last_ms,omitempty"`
-	ProfileType string             `json:"profile_type"`
-	Profile     *profilev1.Profile `json:"profile"`
-	Metrics     *Metrics           `json:"metrics,omitempty"`
+	FirstMS      int64              `json:"first_ms,omitempty"`
+	LastMS       int64              `json:"last_ms,omitempty"`
+	ProfileTypes ProfileTypes       `json:"profile_type"`
+	Profile      *profilev1.Profile `json:"profile"`
+	Metrics      *Metrics           `json:"metrics,omitempty"`
 }
 
 func (d *Document) validate() error {
@@ -58,7 +93,7 @@ func (d *Document) validate() error {
 	if d.ProfileData == nil {
 		return errors.New("profiling document profile data is required")
 	}
-	if d.ProfileData.ProfileType == "" {
+	if len(d.ProfileData.ProfileTypes) == 0 || d.ProfileData.ProfileTypes[0] == "" {
 		return errors.New("profiling document profile type is required")
 	}
 	if d.ProfileData.Profile == nil {

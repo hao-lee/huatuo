@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/ccfos/huatuo/pkg/types"
@@ -30,7 +31,7 @@ func Validate(w *types.AggregationWindow) error {
 		return fmt.Errorf("profiling aggregation window is required")
 	}
 
-	if _, err := Metadata(w.ProfileType); err != nil {
+	if err := ValidateSampleTypes(w.ProfileName, w.SampleTypes); err != nil {
 		return err
 	}
 
@@ -92,13 +93,19 @@ func ValidateAggregated(ctx context.Context, a *types.AggregatedProfile) error {
 		}
 	}
 
+	for id, ref := range a.Cgroups {
+		if id == 0 || uint64(id) > uint64(len(a.LabelSets)) || ref.Subsystem == "" {
+			return fmt.Errorf("invalid profiling cgroup for label set %d", id)
+		}
+	}
+
 	for i, labels := range a.LabelSets {
 		if i%checkInterval == 0 {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
-		if len(labels) == 0 {
+		if len(labels) == 0 && a.Cgroups[uint32(i+1)].Subsystem == "" {
 			return fmt.Errorf("profiling label set %d is empty; use id zero", i+1)
 		}
 
@@ -114,6 +121,9 @@ func ValidateAggregated(ctx context.Context, a *types.AggregatedProfile) error {
 			}
 		}
 		s := &a.Samples[i]
+		if len(s.Value) == 0 {
+			return fmt.Errorf("profiling sample %d has no values", i)
+		}
 		missingUserStack := uint64(s.UserStack) > uint64(len(a.Stacks))
 		missingKernelStack := uint64(s.KernelStack) > uint64(len(a.Stacks))
 		missingLabels := uint64(s.LabelSet) > uint64(len(a.LabelSets))
@@ -125,19 +135,24 @@ func ValidateAggregated(ctx context.Context, a *types.AggregatedProfile) error {
 	return ctx.Err()
 }
 
-func Metadata(profileType string) ([]string, error) {
-	parts := strings.Split(profileType, ":")
-	if len(parts) != 5 {
-		return nil, fmt.Errorf("invalid profile type: %q", profileType)
+// ValidateSampleTypes checks the fields used to build each query ID.
+func ValidateSampleTypes(name string, sampleTypes []types.SampleType) error {
+	if name == "" || strings.Contains(name, ":") {
+		return fmt.Errorf("invalid profile name %q", name)
 	}
-
-	for _, part := range parts {
-		if part == "" {
-			return nil, fmt.Errorf("invalid profile type: %q", profileType)
+	if len(sampleTypes) == 0 {
+		return fmt.Errorf("profile %q requires sample types", name)
+	}
+	for i, metric := range sampleTypes {
+		if metric.Type == "" || metric.Unit == "" ||
+			strings.Contains(metric.Type, ":") || strings.Contains(metric.Unit, ":") {
+			return fmt.Errorf("invalid sample type %q with unit %q", metric.Type, metric.Unit)
+		}
+		if slices.Contains(sampleTypes[:i], metric) {
+			return fmt.Errorf("duplicate sample type %q with unit %q", metric.Type, metric.Unit)
 		}
 	}
-
-	return parts, nil
+	return nil
 }
 
 func AddValues(a, b int64) (int64, error) {
@@ -189,4 +204,23 @@ func Labels(a *types.AggregatedProfile, sample *types.AggregatedSample) []types.
 	}
 
 	return a.LabelSets[sample.LabelSet-1]
+}
+
+// SelectMetric keeps one metric and shares the source window's immutable dictionaries.
+func SelectMetric(
+	w *types.AggregationWindow, metric types.SampleType, compute types.SampleValue,
+) (*types.AggregationWindow, error) {
+	index := slices.Index(w.SampleTypes, metric)
+	if index < 0 {
+		return nil, fmt.Errorf("no sample type for %q with unit %q", metric.Type, metric.Unit)
+	}
+
+	view := *w
+	view.SampleTypes = []types.SampleType{w.SampleTypes[index]}
+	view.Aggregated.Samples = slices.Clone(w.Aggregated.Samples)
+	for i := range view.Aggregated.Samples {
+		row := &view.Aggregated.Samples[i]
+		row.Value = []int64{compute.Get(row.Value, index)}
+	}
+	return &view, nil
 }

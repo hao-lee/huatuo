@@ -16,6 +16,7 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -35,6 +36,9 @@ const (
 	pipelineQueueCapacity = 16
 )
 
+// ErrAggregation distinguishes a rejected sample from a failed output.
+var ErrAggregation = errors.New("aggregate sample")
+
 type queuedBatch struct {
 	batch      *SampleBatch
 	enqueuedAt time.Time
@@ -49,7 +53,8 @@ type Pipeline struct {
 	aggregationInterval   time.Duration
 	tracerTaskID          string
 	containerID           string
-	profileType           string
+	profileName           string
+	sampleTypes           []types.SampleType
 
 	queue chan queuedBatch
 
@@ -69,6 +74,7 @@ func NewPipeline(config *PipelineConfig) *Pipeline {
 	if tracerStartedUnixNano == 0 {
 		tracerStartedUnixNano = time.Now().UnixNano()
 	}
+
 	p := &Pipeline{
 		tracerStartedUnixNano: tracerStartedUnixNano,
 		formatter:             config.Formatter,
@@ -76,7 +82,8 @@ func NewPipeline(config *PipelineConfig) *Pipeline {
 		aggregationInterval:   interval,
 		tracerTaskID:          config.TracerTaskID,
 		containerID:           config.ContainerID,
-		profileType:           config.ProfileType,
+		profileName:           config.ProfileName,
+		sampleTypes:           config.SampleTypes,
 		queue:                 make(chan queuedBatch, pipelineQueueCapacity),
 		aggregator:            aggregation.New(),
 	}
@@ -171,20 +178,29 @@ func (p *Pipeline) consumeBatch(ctx context.Context, item queuedBatch) error {
 	// Keep hit times in pprof outputs. Group display formats by stack and
 	// ordinary labels so each millisecond doesn't become a separate profile.
 	format := p.formatter.Name()
-	groupCPU := p.profileType == profiling.ProfileTypeCpuSample && format != output.Stream && format != output.JSON
+	groupCPU := p.profileName == profiling.ProfileNameCPU && format != output.Stream && format != output.JSON
 	for i := range batch.Samples {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
 		sample := &batch.Samples[i]
+		if n := len(sample.Value); n != len(p.sampleTypes) {
+			return fmt.Errorf(
+				"%w %d has %d values, want %d",
+				ErrAggregation,
+				i,
+				n,
+				len(p.sampleTypes),
+			)
+		}
 		if groupCPU {
 			sample.Labels = slices.DeleteFunc(sample.Labels, func(label types.ProfileLabel) bool {
 				return label.Name == types.ProfileLabelTimestampMS
 			})
 		}
 		if err := p.aggregator.Add(sample); err != nil {
-			return fmt.Errorf("aggregate sample %d: %w", i, err)
+			return fmt.Errorf("%w %d: %w", ErrAggregation, i, err)
 		}
 	}
 
@@ -195,7 +211,9 @@ func (p *Pipeline) snapshot(ctx context.Context, end time.Time) error {
 	remote := p.formatter.Name() == output.Stream
 	// Remote storage currently needs live totals; future snapshot destinations
 	// can reuse this state while local summary formats continue receiving deltas.
-	retain := p.profileType == profiling.ProfileTypePhysicalUsage && remote
+	physicalUsage := p.profileName == profiling.ProfileNameMemory && len(p.sampleTypes) == 1 &&
+		p.sampleTypes[0].Type == string(profiling.ModePhysicalUsage)
+	retain := physicalUsage && remote
 	if !retain && p.aggregator.Empty() && len(p.droppedSamples) == 0 {
 		return nil
 	}
@@ -206,7 +224,7 @@ func (p *Pipeline) snapshot(ctx context.Context, end time.Time) error {
 	}
 
 	if len(p.droppedSamples) > 0 {
-		if p.profileType == profiling.ProfileTypePhysicalUsage {
+		if physicalUsage {
 			return fmt.Errorf("physical usage collection lost samples: %v", p.droppedSamples)
 		}
 
@@ -222,7 +240,8 @@ func (p *Pipeline) snapshot(ctx context.Context, end time.Time) error {
 	sealed := types.AggregationWindow{
 		TracerStartedUnixNano: p.tracerStartedUnixNano,
 		ContainerID:           p.containerID,
-		ProfileType:           p.profileType,
+		ProfileName:           p.profileName,
+		SampleTypes:           p.sampleTypes,
 		DroppedSamples:        p.droppedSamples,
 	}
 	if retain {

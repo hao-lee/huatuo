@@ -14,35 +14,67 @@
 
 package types
 
-import "github.com/ccfos/huatuo/internal/timeutil"
+import (
+	"errors"
+	"slices"
+
+	"github.com/ccfos/huatuo/internal/timeutil"
+)
 
 // TracerNameIOTracing identifies stored iotracing observations.
 const TracerNameIOTracing = "iotracing"
 
-// IOTracingFailureReader marks a capture stopped by a fatal perf reader error.
-// Observations collected before the error remain in the snapshot.
-const IOTracingFailureReader = "reader_error"
+const IOProfileUnknownUserStack = "[unknown user stack]"
+
+var (
+	IOOperations = SampleType{Type: "operations", Unit: "count"}
+	IODuration   = SampleType{Type: "duration", Unit: "nanoseconds"}
+	IOBytes      = SampleType{Type: "bytes", Unit: "bytes"}
+)
+
+// IOProfileSampleTypes keeps the default pprof metric last.
+func IOProfileSampleTypes() []SampleType {
+	return []SampleType{IOOperations, IODuration, IOBytes}
+}
+
+// IOMeanLatency locates the count once per graph and uses merged stack totals.
+func IOMeanLatency(sampleTypes []SampleType) (SampleValue, error) {
+	countIndex := slices.Index(sampleTypes, IOOperations)
+	if countIndex < 0 {
+		return nil, errors.New("IO mean latency requires the operations/count sample type")
+	}
+
+	return func(values []int64, durationIndex int) int64 {
+		if countIndex >= len(values) || values[countIndex] == 0 {
+			return 0
+		}
+
+		return values[durationIndex] / values[countIndex]
+	}, nil
+}
 
 // IOTracingSnapshot is the wire schema produced by one iotracing run and
 // sent to huatuo-bamai over toolstream. The condition snapshot is
 // attached by the daemon after receipt and is not part of this payload.
 type IOTracingSnapshot struct {
 	ObservedTimestamp timeutil.Timestamp   `json:"observed_timestamp"`
-	FailureReason     string               `json:"failure_reason,omitempty"`
 	Processes         []ProcessFileIOStats `json:"process_file_io_stats"`
 	StallStacks       []IOScheduleEvent    `json:"io_schedule_timeout_stacks"`
+	ProfileStatus     string               `json:"profile_status,omitempty"`
+	IOProfileError    string               `json:"io_profile_error,omitempty"`
 }
 
 // IOScheduleEvent records one task that spent longer than the configured
 // threshold in io_schedule, with the kernel stack captured at the stall.
 type IOScheduleEvent struct {
-	PID               uint32   `json:"pid"`
-	TID               uint32   `json:"tid"`
-	CPU               uint32   `json:"cpu"`
-	Comm              string   `json:"comm"`
-	ContainerHostname string   `json:"container_hostname"`
-	ScheduleLatencyUS uint64   `json:"schedule_latency_us"`
-	Stack             []string `json:"stack"`
+	PID               uint32 `json:"pid"`
+	TID               uint32 `json:"tid"`
+	CPU               uint32 `json:"cpu"`
+	Comm              string `json:"comm"`
+	ContainerHostname string `json:"container_hostname"`
+	ScheduleLatencyUS uint64 `json:"schedule_latency_us"`
+	// Stack groups frames by PC, innermost first. Each group ends with the physical function or address.
+	Stack [][]ProfileFrame `json:"stack,omitempty"`
 }
 
 // ProcessFileIOStats aggregates one process's IO over the trace window.
@@ -83,10 +115,13 @@ type FileIOStats struct {
 
 // IOPayload is the persisted IO observation, including its condition snapshot.
 type IOPayload struct {
-	Condition     *IOConditionSnapshot `json:"reason_snapshot"`
-	FailureReason string               `json:"failure_reason,omitempty"`
-	Processes     []ProcessFileIOStats `json:"process_file_io_stats"`
-	StallStacks   []IOScheduleEvent    `json:"io_schedule_timeout_stacks"`
+	Condition *IOConditionSnapshot `json:"reason_snapshot"`
+	// Historical events may contain a partial diagnostic after a reader failure.
+	FailureReason  string               `json:"failure_reason,omitempty"`
+	Processes      []ProcessFileIOStats `json:"process_file_io_stats"`
+	StallStacks    []IOScheduleEvent    `json:"io_schedule_timeout_stacks"`
+	ProfileStatus  string               `json:"profile_status,omitempty"`
+	IOProfileError string               `json:"io_profile_error,omitempty"`
 }
 
 // IODiskStatus contains the disk counters retained with an IO observation.

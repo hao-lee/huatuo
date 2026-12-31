@@ -18,21 +18,22 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 
 	"github.com/ccfos/huatuo/internal/bpf"
+	"github.com/ccfos/huatuo/pkg/types"
 )
-
-// StackTraceLen matches PERF_MAX_STACK_DEPTH used when allocating BPF stack maps.
-const StackTraceLen = 127
 
 // ReadStackTrace reads a stack by ID, including ID zero. Callers must filter
 // capture-failure sentinels before reading. Missing lookups wrap ErrStackNotFound;
 // malformed values wrap ErrInvalidStackData. Other lookup errors retain their
 // identity. No partial stack is returned.
-func ReadStackTrace(b bpf.BPF, mapID, stackID uint32) ([StackTraceLen]uint64, error) {
-	var stack [StackTraceLen]uint64
+func ReadStackTrace(b bpf.BPF, mapID, stackID uint32) ([unix.PERF_MAX_STACK_DEPTH]uint64, error) {
+	var stack [unix.PERF_MAX_STACK_DEPTH]uint64
 	var key [4]byte
 	binary.LittleEndian.PutUint32(key[:], stackID)
 	raw, err := b.ReadMap(mapID, key[:])
@@ -48,10 +49,10 @@ func ReadStackTrace(b bpf.BPF, mapID, stackID uint32) ([StackTraceLen]uint64, er
 		return stack, fmt.Errorf("read stack map %d ID %d: %w", mapID, stackID, ErrStackNotFound)
 	}
 
-	if len(raw) != StackTraceLen*8 {
+	if len(raw) != len(stack)*8 {
 		return stack, fmt.Errorf(
 			"%w: map %d ID %d: got %d bytes, want %d",
-			ErrInvalidStackData, mapID, stackID, len(raw), StackTraceLen*8,
+			ErrInvalidStackData, mapID, stackID, len(raw), len(stack)*8,
 		)
 	}
 
@@ -60,4 +61,30 @@ func ReadStackTrace(b bpf.BPF, mapID, stackID uint32) ([StackTraceLen]uint64, er
 	}
 
 	return stack, nil
+}
+
+// StackFrames pairs a leaf-first BPF stack with root-first symbol names.
+// Resolvers stop at the first zero. With no resolver, retain the same prefix
+// as hexadecimal addresses so unrelated unresolved stacks stay distinct.
+func StackFrames(addresses []uint64, names []string) []types.ProfileFrame {
+	depth := len(names)
+	if names == nil {
+		depth = slices.Index(addresses, 0)
+		if depth < 0 {
+			depth = len(addresses)
+		}
+	}
+
+	frames := make([]types.ProfileFrame, depth)
+	for i := range frames {
+		var name string
+		if names != nil {
+			name = names[i]
+		}
+		if name == "" || name == "unknown" || strings.HasPrefix(name, "unknown ") || strings.HasPrefix(name, "[unknown]/") {
+			name = fmt.Sprintf("0x%x", addresses[depth-1-i])
+		}
+		frames[i].Name = name
+	}
+	return frames
 }

@@ -22,7 +22,6 @@ import (
 
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 	profilefmt "github.com/ccfos/huatuo/internal/profiling/formatter"
-	profilewindow "github.com/ccfos/huatuo/internal/profiling/window"
 	"github.com/ccfos/huatuo/internal/storage/localfile"
 	"github.com/ccfos/huatuo/internal/toolcli/output"
 	"github.com/ccfos/huatuo/pkg/types"
@@ -35,15 +34,15 @@ type formatter struct {
 	pending      []pendingProfile
 	pendingIndex map[[2]string]int
 	destination  *localfile.Destination
-	sampleType   string
-	sampleUnit   string
+	metric       profilefmt.MetricSelection
+	sampleType   types.SampleType
 }
 
 // Keep container/profile grouping until presentation; window dictionary IDs
 // and display frame names cannot identify samples across windows.
 type pendingProfile struct {
 	containerID string
-	profileType string
+	profileName string
 	aggregator  *aggregation.Aggregator
 }
 
@@ -52,6 +51,10 @@ var _ profilefmt.Formatter = (*formatter)(nil)
 // NewFormatter initializes speedscope output.
 func NewFormatter(cfg profilefmt.Config) (profilefmt.Formatter, error) {
 	cfg.Format = output.Speedscope
+	metric, err := cfg.SingleMetric()
+	if err != nil {
+		return nil, err
+	}
 	destination, err := profilefmt.NewLocalDestination(cfg)
 	if err != nil {
 		return nil, err
@@ -59,6 +62,7 @@ func NewFormatter(cfg profilefmt.Config) (profilefmt.Formatter, error) {
 
 	return &formatter{
 		destination:  destination,
+		metric:       metric,
 		taskID:       cfg.TracerTaskID,
 		pendingIndex: make(map[[2]string]int),
 	}, nil
@@ -79,12 +83,12 @@ func (f *formatter) Complete(ctx context.Context) error {
 			continue
 		}
 
-		w := types.AggregationWindow{
+		windows = append(windows, types.AggregationWindow{
 			ContainerID: pending.containerID,
-			ProfileType: pending.profileType,
+			ProfileName: pending.profileName,
+			SampleTypes: []types.SampleType{f.sampleType},
 			Aggregated:  pending.aggregator.Drain(),
-		}
-		windows = append(windows, w)
+		})
 		profiles = append(profiles, &windows[len(windows)-1].Aggregated)
 	}
 
@@ -92,7 +96,7 @@ func (f *formatter) Complete(ctx context.Context) error {
 		return err
 	}
 	result := encoder{
-		unit:      f.sampleUnit,
+		unit:      f.sampleType.Unit,
 		frameList: []frame{},
 	}
 	for i := range windows {
@@ -121,32 +125,31 @@ func (f *formatter) Add(ctx context.Context, w *types.AggregationWindow) error {
 		return err
 	}
 
-	parts, err := profilewindow.Metadata(w.ProfileType)
+	w, err := f.metric.Select(w)
 	if err != nil {
 		return err
 	}
-
-	sampleType, sampleUnit := parts[1], parts[2]
-	switch sampleUnit {
+	sampleType := w.SampleTypes[0]
+	switch sampleType.Unit {
 	case "count", "counts", "nanoseconds", "microseconds", "milliseconds", "seconds", "bytes", "none":
 	default:
-		return fmt.Errorf("speedscope: unsupported sample unit %q", sampleUnit)
+		return fmt.Errorf("speedscope: unsupported sample unit %q", sampleType.Unit)
 	}
 
-	if f.sampleType != "" && (f.sampleType != sampleType || f.sampleUnit != sampleUnit) {
+	if f.sampleType.Type != "" && f.sampleType != sampleType {
 		return fmt.Errorf("speedscope: cannot mix sample type %q unit %q with type %q unit %q",
-			f.sampleType, f.sampleUnit, sampleType, sampleUnit)
+			f.sampleType.Type, f.sampleType.Unit, sampleType.Type, sampleType.Unit)
 	}
 
-	f.sampleType, f.sampleUnit = sampleType, sampleUnit
-	key := [2]string{w.ContainerID, w.ProfileType}
+	f.sampleType = sampleType
+	key := [2]string{w.ContainerID, w.ProfileName}
 	index, ok := f.pendingIndex[key]
 	if !ok {
 		index = len(f.pending)
 		f.pendingIndex[key] = index
 		f.pending = append(f.pending, pendingProfile{
 			containerID: w.ContainerID,
-			profileType: w.ProfileType,
+			profileName: w.ProfileName,
 			aggregator:  aggregation.New(),
 		})
 	}

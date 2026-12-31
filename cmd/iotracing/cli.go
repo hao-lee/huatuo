@@ -17,12 +17,17 @@ package main
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/urfave/cli/v2"
 
+	"github.com/ccfos/huatuo/internal/profiling/profile"
+	"github.com/ccfos/huatuo/internal/symbol"
 	"github.com/ccfos/huatuo/internal/toolcli"
+	"github.com/ccfos/huatuo/internal/toolcli/output"
 )
 
 // Flag names. Centralized so that registration and lookup cannot drift.
@@ -34,6 +39,14 @@ const (
 	cliFlagSchedThreshold = "schedule-threshold"
 	cliFlagDuration       = "duration"
 	cliFlagEnablePProf    = "enable-pprof"
+	cliFlagNoIOProfileSVG = "no-io-profile-svg"
+	cliFlagIOStackMode    = "io-stack-mode"
+	cliFlagIOStackPeriod  = "io-stack-period"
+)
+
+const (
+	ioStackModeCount = "io_count"
+	ioStackModeTime  = "io_time"
 )
 
 const (
@@ -44,6 +57,7 @@ const (
 func appFlags() []cli.Flag {
 	return append(
 		toolcli.OutputFlags(toolcli.EventOutput),
+		toolcli.FileNameLineWithKernelFlag(),
 		toolcli.TracerTypeFlag(),
 		toolcli.TracerStartedTimestampFlag(),
 		toolcli.BPFPathFlag(),
@@ -82,10 +96,26 @@ func appFlags() []cli.Flag {
 			Name:  cliFlagEnablePProf,
 			Usage: "serve this process's Go runtime profiles on 127.0.0.1:6000",
 		},
+		&cli.BoolFlag{
+			Name:  cliFlagNoIOProfileSVG,
+			Usage: "run standalone diagnostics without IO profiling or SVG output",
+		},
+		&cli.StringFlag{
+			Name:  cliFlagIOStackMode,
+			Value: ioStackModeCount,
+			Usage: "profile stack sampling mode: io_time or io_count",
+		},
+		&cli.StringFlag{
+			Name:  cliFlagIOStackPeriod,
+			Usage: "stack refresh period: IO count for io_count (default 100), seconds for io_time (default 0.001)",
+		},
 	)
 }
 
 func validateFlags(c *cli.Context) error {
+	if err := symbol.KernelLineMode(c.Int(toolcli.FileNameLineWithKernelFlagName)).Validate(); err != nil {
+		return fmt.Errorf("--%s: %w", toolcli.FileNameLineWithKernelFlagName, err)
+	}
 	if err := toolcli.ValidateRootArgs(c); err != nil {
 		return err
 	}
@@ -97,6 +127,7 @@ func validateFlags(c *cli.Context) error {
 // it out of ioConfig avoids accidental mutation by the data layer.
 func loadConfig(c *cli.Context) (ioConfig, map[string]any, error) {
 	cfg := ioConfig{
+		kernelLineMode:     symbol.KernelLineMode(c.Int(toolcli.FileNameLineWithKernelFlagName)),
 		maxStack:           c.Uint64(cliFlagMaxStack),
 		maxProcess:         c.Uint64(cliFlagMaxProcess),
 		maxFilesPerProcess: c.Uint64(cliFlagMaxFilesPerPid),
@@ -106,6 +137,10 @@ func loadConfig(c *cli.Context) (ioConfig, map[string]any, error) {
 
 	if cfg.durationSecond == 0 {
 		return ioConfig{}, nil, errors.New("--duration must be greater than zero")
+	}
+
+	if cfg.durationSecond > uint64(math.MaxInt64/int64(time.Second)) {
+		return ioConfig{}, nil, errors.New("--duration exceeds the supported duration")
 	}
 
 	if cfg.scheduleThreshold == 0 {
@@ -130,6 +165,60 @@ func loadConfig(c *cli.Context) (ioConfig, map[string]any, error) {
 	}
 
 	return cfg, filters, nil
+}
+
+func loadIOProfileOptions(c *cli.Context, out toolcli.OutputOptions) (ioProfileOptions, error) {
+	options := ioProfileOptions{
+		isProfileDisabled: c.Bool(cliFlagNoIOProfileSVG),
+		output: profile.RunConfig{
+			OutputFormat:      output.SVG,
+			OutputDestination: ".",
+		},
+	}
+	if out.Format == output.Stream {
+		// Both streams must use the same task ID, including on-demand runs.
+		id, err := toolcli.TaskIDForStream(c.String(toolcli.TracerTypeFlagName), c.String(toolcli.TracerTaskIDFlagName))
+		if err != nil {
+			return options, err
+		}
+
+		// Event streams have no task ID to associate with a profile.
+		options.isProfileDisabled = id == ""
+		if id != "" {
+			options.output = profile.RunConfig{
+				ID:                id,
+				OutputFormat:      output.Stream,
+				OutputDestination: out.Path,
+			}
+		}
+	}
+
+	period := c.String(cliFlagIOStackPeriod)
+	switch mode := c.String(cliFlagIOStackMode); mode {
+	case ioStackModeTime:
+		options.stackInterval = time.Millisecond
+		if c.IsSet(cliFlagIOStackPeriod) {
+			seconds, err := strconv.ParseFloat(period, 64)
+			nanos := seconds * float64(time.Second)
+			if err != nil || !(nanos >= 1 && nanos < float64(math.MaxInt64)) {
+				return options, errors.New("--io-stack-period requires a positive number of seconds " +
+					"with a representable nanosecond duration")
+			}
+			options.stackInterval = time.Duration(nanos)
+		}
+	case ioStackModeCount:
+		options.stackEvery = 100
+		if c.IsSet(cliFlagIOStackPeriod) {
+			count, err := strconv.ParseUint(period, 10, 64)
+			if err != nil || count == 0 {
+				return options, errors.New("--io-stack-period requires a positive integer IO count")
+			}
+			options.stackEvery = count
+		}
+	default:
+		return options, fmt.Errorf("unsupported IO stack sampling mode %q", mode)
+	}
+	return options, nil
 }
 
 // parseDeviceNumbers turns a "major:minor[,major:minor]" string into the

@@ -30,6 +30,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/ccfos/huatuo/internal/bpf"
 	bpfabi "github.com/ccfos/huatuo/internal/bpf/abi"
@@ -84,7 +85,7 @@ func mapItem(key *bpfabi.IrqtracingStackKey, counts ...uint64) bpf.MapItem {
 
 // stackBytes serializes a u64 frame slice into the raw stack_traces value.
 func stackBytes(frames ...uint64) []byte {
-	var arr [symbol.KsymStackMaxDepth]uint64
+	var arr [unix.PERF_MAX_STACK_DEPTH]uint64
 	copy(arr[:], frames)
 	buf := &bytes.Buffer{}
 	_ = binary.Write(buf, binary.LittleEndian, &arr)
@@ -112,7 +113,7 @@ func TestEnqueueStackMapFrameCount(t *testing.T) {
 			},
 			stackMapID: 99,
 		}
-		items, err := collectStackSamples(b)
+		items, err := collectStackSamples(t, b)
 		assert.NoError(t, err)
 		require.Len(t, items, 1)
 		assert.Equal(t, 5, len(items[0].UserFrames)+len(items[0].KernelFrames))
@@ -130,7 +131,7 @@ func TestEnqueueStackMapFrameCount(t *testing.T) {
 			stacks:     map[uint32][]byte{0: stackBytes(0xaaaa0001), 1: stackBytes(0xbbbb0001)},
 			stackMapID: 99,
 		}
-		items, err := collectStackSamples(b)
+		items, err := collectStackSamples(t, b)
 		assert.NoError(t, err)
 		require.Len(t, items, 1)
 		assert.Equal(t, 2, len(items[0].UserFrames)+len(items[0].KernelFrames))
@@ -147,7 +148,7 @@ func TestEnqueueStackMapFrameCount(t *testing.T) {
 			items:      map[string][]bpf.MapItem{"source_counts": {mapItem(key, 1)}},
 			stackMapID: 99,
 		}
-		_, err := collectStackSamples(b)
+		_, err := collectStackSamples(t, b)
 		assert.Error(t, err)
 	})
 
@@ -171,7 +172,7 @@ func TestEnqueueStackMapFrameCount(t *testing.T) {
 			},
 			stackMapID: 99,
 		}
-		items, err := collectStackSamples(b)
+		items, err := collectStackSamples(t, b)
 		assert.NoError(t, err)
 		require.Len(t, items, 1)
 		assert.Equal(t, 3, len(items[0].UserFrames)+len(items[0].KernelFrames))
@@ -201,7 +202,7 @@ func TestEnqueueStackMapFrameCount(t *testing.T) {
 			},
 			stackMapID: 99,
 		}
-		items, err := collectStackSamples(b)
+		items, err := collectStackSamples(t, b)
 		assert.NoError(t, err)
 		assert.Len(t, items, 2)
 		assert.Equal(t, 5, len(items[0].UserFrames)+len(items[0].KernelFrames))
@@ -210,32 +211,36 @@ func TestEnqueueStackMapFrameCount(t *testing.T) {
 
 	t.Run("keeps labels when stack capture fails", func(t *testing.T) {
 		key := &bpfabi.IrqtracingStackKey{
+			PID:      42,
 			UstackID: uint32(bpfabi.IrqtracingStackIDNone),
 			KstackID: uint32(bpfabi.IrqtracingStackIDNone),
 		}
+		copy(key.Comm[:], "worker")
 		b := &mockBPF{
 			items:      map[string][]bpf.MapItem{"source_counts": {mapItem(key, 1, 2)}},
 			stackMapID: 99,
 		}
 
-		items, err := collectStackSamples(b)
+		items, err := collectStackSamples(t, b)
 		assert.NoError(t, err)
 		require.Len(t, items, 2)
 		for i := range items {
 			assert.Empty(t, items[i].UserFrames)
 			assert.Empty(t, items[i].KernelFrames)
+			assert.Contains(t, items[i].Labels, types.ProfilePIDLabel(42))
+			assert.Contains(t, items[i].Labels, types.ProfileStringLabel(types.ProfileLabelComm, "worker"))
 			assert.Contains(t, items[i].Labels, types.ProfileCPULabel(uint32(i)))
 			assert.Contains(t, items[i].Labels, types.ProfileStringLabel("irq_context", "source"))
 		}
 
-		assert.Equal(t, int64(3), items[0].Value+items[1].Value)
+		assert.Equal(t, int64(3), items[0].Value[0]+items[1].Value[0])
 	})
 }
 
 // mapMockBPF serves ReadMap/MapIDByName for simple key -> value tests.
 var errMissingKey = errors.New("mock: key does not exist")
 
-// orderMockBPF records the call order of the narrow snapshot interface so
+// orderMockBPF records the call order of the snapshot reads so
 // tests can lock the detach-before-read contract.
 type orderMockBPF struct {
 	bpf.BPF
@@ -334,6 +339,27 @@ func TestReadDroppedSamples(t *testing.T) {
 				},
 			},
 			{
+				name: "per-CPU sum overflow",
+				m: &mapMockBPF{
+					ids:  map[string]uint32{"dropped_samples": 7},
+					vals: map[uint32]map[uint32][]byte{7: {0: u64Bytes(^uint64(0), 1), 1: u64Bytes(0)}},
+				},
+			},
+			{
+				name: "stream total overflow",
+				m: &mapMockBPF{
+					ids:  map[string]uint32{"dropped_samples": 7},
+					vals: map[uint32]map[uint32][]byte{7: {0: u64Bytes(^uint64(0)), 1: u64Bytes(1)}},
+				},
+			},
+			{
+				name: "empty counter",
+				m: &mapMockBPF{
+					ids:  map[string]uint32{"dropped_samples": 7},
+					vals: map[uint32]map[uint32][]byte{7: {0: u64Bytes(2), 1: nil}},
+				},
+			},
+			{
 				name: "short value",
 				m: &mapMockBPF{
 					ids:  map[string]uint32{"dropped_samples": 7},
@@ -395,6 +421,7 @@ func TestDetachAndReadDroppedSamplesDetachFailureStopsReads(t *testing.T) {
 }
 
 func TestEnqueueIRQStacks(t *testing.T) {
+	resolver := newTestIRQResolver(t)
 	t.Run("empty maps submit no samples", func(t *testing.T) {
 		b := &mockBPF{
 			items:      map[string][]bpf.MapItem{},
@@ -404,6 +431,7 @@ func TestEnqueueIRQStacks(t *testing.T) {
 		var samples []aggregation.Sample
 		err := enqueueIRQStacks(
 			b,
+			resolver,
 			func(batch *pipeline.SampleBatch) error { samples = append(samples, batch.Samples...); return nil },
 		)
 		assert.NoError(t, err)
@@ -442,6 +470,7 @@ func TestEnqueueIRQStacks(t *testing.T) {
 		var samples []aggregation.Sample
 		err := enqueueIRQStacks(
 			b,
+			resolver,
 			func(batch *pipeline.SampleBatch) error { samples = append(samples, batch.Samples...); return nil },
 		)
 		assert.NoError(t, err)
@@ -457,23 +486,56 @@ func TestEnqueueIRQStacks(t *testing.T) {
 		assert.Contains(t, samples[0].Labels, types.ProfileStringLabel("comm", "raiser"))
 		assert.Contains(t, samples[1].Labels, types.ProfileStringLabel("irq_context", "victim"))
 		assert.Contains(t, samples[1].Labels, types.ProfilePIDLabel(22))
-		values := []int64{samples[0].Value, samples[1].Value}
+		values := []int64{samples[0].Value[0], samples[1].Value[0]}
 		slices.Sort(values)
 		assert.Equal(t, []int64{1, 2}, values)
 	})
 }
 
-func collectStackSamples(b bpf.BPF) ([]aggregation.Sample, error) {
+func newTestIRQResolver(t *testing.T) *symbol.Resolver {
+	t.Helper()
+	resolver := symbol.NewResolver(symbol.KernelLinesDisabled)
+	t.Cleanup(func() { assert.NoError(t, resolver.Close()) })
+	return resolver
+}
+
+func collectStackSamples(t *testing.T, b bpf.BPF) ([]aggregation.Sample, error) {
+	t.Helper()
 	var samples []aggregation.Sample
 	err := enqueueStackMap(
 		b,
 		"source_counts",
 		"source",
-		symbol.NewUsymResolver(),
+		newTestIRQResolver(t),
 		func(batch *pipeline.SampleBatch) error { samples = append(samples, batch.Samples...); return nil },
 	)
 
 	return samples, err
+}
+
+func TestIRQUserStackWithoutPIDRetainsPCs(t *testing.T) {
+	key := &bpfabi.IrqtracingStackKey{
+		UstackID: 1,
+		KstackID: uint32(bpfabi.IrqtracingStackIDNone),
+	}
+	copy(key.Comm[:], "idle")
+	b := &mockBPF{
+		items:      map[string][]bpf.MapItem{"source_counts": {mapItem(key, 3)}},
+		stacks:     map[uint32][]byte{1: stackBytes(0x11, 0x11, 0x22)},
+		stackMapID: 99,
+	}
+	resolver := newTestIRQResolver(t)
+	var samples []aggregation.Sample
+	err := enqueueStackMap(b, "source_counts", "source", resolver, func(batch *pipeline.SampleBatch) error {
+		samples = append(samples, batch.Samples...)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Len(t, samples, 1)
+	assert.Equal(t, []types.ProfileFrame{{Name: "PC 0x22"}, {Name: "PC 0x11"}, {Name: "PC 0x11"}}, samples[0].UserFrames)
+	assert.Empty(t, samples[0].KernelFrames)
+	assert.Equal(t, []int64{3}, samples[0].Value)
+	assert.Contains(t, samples[0].Labels, types.ProfilePIDLabel(0))
 }
 
 func TestEnqueueStackMapRejectsInvalidStackData(t *testing.T) {
@@ -491,7 +553,7 @@ func TestEnqueueStackMapRejectsInvalidStackData(t *testing.T) {
 				stacks:     map[uint32][]byte{0: {1}},
 				stackMapID: 99,
 			}
-			_, err := collectStackSamples(obj)
+			_, err := collectStackSamples(t, obj)
 			if !errors.Is(err, bpfmap.ErrInvalidStackData) {
 				t.Fatalf("error = %v, want ErrInvalidStackData", err)
 			}

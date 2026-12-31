@@ -425,7 +425,9 @@ Stacks are aggregated by user stack, kernel stack, and the complete label set. C
 
 The remote type is `memory:physical_usage:bytes:space:bytes`. Each output period stores the current snapshot with zero duration. Queries must specify one Task ID and select only the latest snapshot in the time range. Do not sum snapshots or fall back to an older nonzero result. Grafana scopes the task through a Task ID field.
 
-Local SVG and collapsed stacks show the final accumulated result; JSON retains signed deltas per period. Fully canceled samples still produce a valid empty result. If no samples were ever received, no local display file is created.
+If the same page's allocation and free resolve to different line numbers or inline frames, the aggregator assigns their deltas to separate stacks. Remote snapshots, local SVG, and collapsed stacks clamp negative totals to zero per stack. The free may then fail to offset the allocation, causing `physical_usage` to overestimate live bytes. JSON retains signed deltas per period.
+
+Local SVG and collapsed stacks show the final accumulated result. Fully canceled samples still produce a valid empty result. If no samples were ever received, no local display file is created.
 
 Normal shutdown reads the remaining buffered data, but tail completeness in the real sampling path still requires validation. Cross-period stack matching and detection of actual and partial physical-page frees still require validation and improvement. Current results must not be treated as exact physical residency. Memory usage for high-cardinality collection also grows with the number of distinct samples.
 
@@ -445,7 +447,7 @@ The node's toolstream receiver accepts only transport protocol v6. It rejects ot
 2. Upgrade `huatuo-bamai` and the CLIs that use its toolstream socket, including `profiler` and `irqtracing`, to the same release. Then start the updated `huatuo-bamai`.
 3. Run a `stream` capture with a new `--tracer-task-id`. Resume regular captures once the command exits successfully.
 
-Over this connection, `profiler` and `irqtracing` send aggregation windows using payload version 5. Each window carries its own `tracer_id`, the execution start time, and the pprof window time. Both tools accept `--tracer-started-timestamp <RFC3339Nano>` to inherit the caller's execution start time.
+Over this connection, `profiler` and `irqtracing` send single- and multi-metric aggregation windows using payload version 6. Each window carries its own `tracer_id`, the execution start time, and the pprof window time. Both tools accept `--tracer-started-timestamp <RFC3339Nano>` to inherit the caller's execution start time.
 
 ### Sample Loss
 

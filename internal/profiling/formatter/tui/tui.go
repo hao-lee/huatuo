@@ -27,7 +27,6 @@ import (
 	"github.com/ccfos/huatuo/internal/profiling/aggregation"
 	flamegraphtui "github.com/ccfos/huatuo/internal/profiling/flamegraph/tui"
 	profilefmt "github.com/ccfos/huatuo/internal/profiling/formatter"
-	profilewindow "github.com/ccfos/huatuo/internal/profiling/window"
 	"github.com/ccfos/huatuo/internal/storage/localfile"
 	"github.com/ccfos/huatuo/internal/toolcli/output"
 	"github.com/ccfos/huatuo/pkg/profiling"
@@ -37,6 +36,7 @@ import (
 // tuiFormatter keeps signed samples until the final window has been processed.
 type tuiFormatter struct {
 	aggregator  *aggregation.Aggregator
+	metric      profilefmt.MetricSelection
 	taskID      string
 	destination *localfile.Destination // nil for terminal-only output
 	profile     tuiProfile
@@ -51,7 +51,12 @@ func NewFormatter(cfg profilefmt.Config) (profilefmt.Formatter, error) {
 		return nil, err
 	}
 
+	metric, err := cfg.SingleMetric()
+	if err != nil {
+		return nil, err
+	}
 	f := &tuiFormatter{
+		metric:     metric,
 		aggregator: aggregation.New(),
 		taskID:     cfg.TracerTaskID,
 	}
@@ -74,7 +79,12 @@ func (f *tuiFormatter) Add(ctx context.Context, w *types.AggregationWindow) erro
 		return err
 	}
 
-	f.profile.ProfileType = w.ProfileType
+	w, err := f.metric.Select(w)
+	if err != nil {
+		return err
+	}
+	f.profile.ProfileName = w.ProfileName
+	f.profile.SampleType = w.SampleTypes[0]
 	for reason, count := range w.DroppedSamples {
 		if f.profile.DroppedSamples == nil {
 			f.profile.DroppedSamples = make(map[string]uint64)
@@ -98,18 +108,9 @@ func (f *tuiFormatter) Complete(ctx context.Context) error {
 	if err := profilefmt.ClampNegativeSamples(ctx, f.taskID, &aggregated); err != nil {
 		return err
 	}
-	var unit string
-	if f.profile.ProfileType != "" {
-		metadata, err := profilewindow.Metadata(f.profile.ProfileType)
-		if err != nil {
-			return err
-		}
-		unit = metadata[2]
-	}
-
 	f.profile.Version = tuiGobVersion
 	f.profile.Aggregated = aggregated
-	model, err := buildViewerModel(ctx, &f.profile, unit)
+	model, err := buildViewerModel(ctx, &f.profile)
 	if err != nil {
 		return err
 	}
@@ -132,16 +133,79 @@ func (f *tuiFormatter) Complete(ctx context.Context) error {
 	return nil
 }
 
-func buildViewerModel(ctx context.Context, profile *tuiProfile, unit string) (*flamegraphtui.Model, error) {
-	aggregated := &profile.Aggregated
-	tree, err := buildProfileTree(ctx, aggregated, nil)
+// viewerFrames formats source locations once for all groupings without
+// changing the frames saved in the report.
+func viewerFrames(ctx context.Context, frames []types.ProfileFrame) ([]types.ProfileFrame, error) {
+	var display []types.ProfileFrame
+	for i := range frames {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		f := &frames[i]
+		if f.File == "" || f.Line <= 0 {
+			continue
+		}
+		if display == nil {
+			display = slices.Clone(frames)
+		}
+		display[i].Name = fmt.Sprintf("%s (%s:%d)", f.Name, f.File, f.Line)
+	}
+	if display == nil {
+		return frames, nil
+	}
+
+	// Reserve literal names first. Both the tree and the top table use the
+	// displayed name as their key, and a symbol can look like a location.
+	names := make(map[string]int, len(display))
+	for i := range frames {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if display[i].Name == frames[i].Name {
+			names[frames[i].Name] = i
+			// WalkSamples appends the marker after locations have been formatted.
+			if base, ok := strings.CutSuffix(frames[i].Name, "_[k]"); ok {
+				names[base] = i
+			}
+		}
+	}
+
+	for i := range display {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		name := display[i].Name
+		if name == frames[i].Name {
+			continue
+		}
+		for n := 2; ; n++ {
+			if j, found := names[name]; !found || frames[i] == frames[j] {
+				break
+			}
+			name = fmt.Sprintf("%s [%d]", display[i].Name, n)
+		}
+		names[name] = i
+		display[i].Name = name
+	}
+
+	return display, nil
+}
+
+func buildViewerModel(ctx context.Context, profile *tuiProfile) (*flamegraphtui.Model, error) {
+	aggregated := profile.Aggregated
+	frames, err := viewerFrames(ctx, aggregated.Frames)
+	if err != nil {
+		return nil, err
+	}
+	aggregated.Frames = frames
+	tree, err := buildProfileTree(ctx, &aggregated, nil)
 	if err != nil {
 		return nil, err
 	}
 
 	// The drained or decoded samples remain immutable while the viewer uses them.
 	labelNames := []string{"cpu", "comm", "pid"}
-	if profile.ProfileType == profiling.ProfileTypeIRQTracingSample {
+	if profile.ProfileName == profiling.ProfileNameIRQ {
 		labelNames = append(labelNames, "irq_context", "irq_type", "irq_vector")
 	}
 	var summary string
@@ -158,8 +222,8 @@ func buildViewerModel(ctx context.Context, profile *tuiProfile, unit string) (*f
 			summary = " | incomplete: " + strings.Join(counts, ", ")
 		}
 	}
-	return tree.BuildProfileModel(unit, summary, labelNames, func(ctx context.Context, groupLabelNames []string) (*flamegraphtui.StackTree, error) {
-		return buildProfileTree(ctx, aggregated, groupLabelNames)
+	return tree.BuildProfileModel(profile.SampleType.Unit, summary, labelNames, func(ctx context.Context, groupLabelNames []string) (*flamegraphtui.StackTree, error) {
+		return buildProfileTree(ctx, &aggregated, groupLabelNames)
 	})
 }
 
@@ -170,17 +234,21 @@ func buildProfileTree(
 ) (*flamegraphtui.StackTree, error) {
 	tree := flamegraphtui.NewStackTree(ctx)
 	var path []string
-	err := profilefmt.WalkSamples(ctx, aggregated, func(frames []string, labels []types.ProfileLabel, weight int64) error {
+	err := profilefmt.WalkSamples(ctx, aggregated, func(
+		frames []types.ProfileFrame,
+		_ int,
+		labels []types.ProfileLabel,
+		weight int64,
+	) error {
 		if weight == 0 {
 			return nil
 		}
 
-		stack := frames
-		if len(groupLabelNames) > 0 {
-			path = append(appendGroupLabels(path[:0], labels, groupLabelNames), frames...)
-			stack = path
+		path = appendGroupLabels(path[:0], labels, groupLabelNames)
+		for i := range frames {
+			path = append(path, frames[i].Name)
 		}
-		return tree.Add(stack, weight)
+		return tree.Add(path, weight)
 	})
 	if err != nil {
 		return nil, err

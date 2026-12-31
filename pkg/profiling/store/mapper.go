@@ -70,7 +70,7 @@ func (mapper) Fields(document *Document) (map[string]any, error) {
 		types.DocumentFieldTracerTaskID:      document.TracerTaskID,
 		types.DocumentFieldTracerID:          document.TracerID,
 		types.DocumentFieldTracerType:        document.TracerRunType,
-		fieldProfileType:                     document.ProfileData.ProfileType,
+		fieldProfileType:                     document.ProfileData.ProfileTypes.fieldValue(),
 	}
 	if document.ProfileData.FirstMS != 0 {
 		fields["profile_data.first_ms"] = document.ProfileData.FirstMS

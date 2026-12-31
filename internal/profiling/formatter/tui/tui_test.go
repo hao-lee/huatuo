@@ -17,6 +17,7 @@ package tui
 import (
 	"bytes"
 	"context"
+	"encoding/gob"
 	"fmt"
 	"io"
 	"os"
@@ -35,15 +36,21 @@ import (
 
 func TestTUICombinesSignedWindows(t *testing.T) {
 	f := &tuiFormatter{aggregator: aggregation.New()}
-	w := &types.AggregationWindow{Aggregated: types.AggregatedProfile{
-		Frames:  []types.ProfileFrame{{Name: "main"}},
-		Stacks:  [][]uint32{{0}},
-		Samples: []types.AggregatedSample{{UserStack: 1}},
-	}}
-	w.Aggregated.Samples[0].Value = 10
+	w := &types.AggregationWindow{
+		ProfileName: "heap",
+		SampleTypes: []types.SampleType{
+			{Type: "objects", Unit: "count"},
+			{Type: "space", Unit: "bytes"},
+		},
+		Aggregated: types.AggregatedProfile{
+			Frames:  []types.ProfileFrame{{Name: "main"}},
+			Stacks:  [][]uint32{{0}},
+			Samples: []types.AggregatedSample{{UserStack: 1, Value: []int64{1, 10}}},
+		},
+	}
 	require.NoError(t, f.Add(t.Context(), w))
 	require.False(t, f.aggregator.Empty(), "positive window must be collected")
-	w.Aggregated.Samples[0].Value = -10
+	w.Aggregated.Samples[0].Value = []int64{1, -10}
 	require.NoError(t, f.Add(t.Context(), w))
 	require.NoError(t, f.Complete(t.Context()))
 	require.Nil(t, f.model, "balanced windows must produce no viewer")
@@ -61,7 +68,8 @@ func TestTUIWithOnlyDroppedSamplesSucceeds(t *testing.T) {
 	require.NoError(t, err)
 	f := &tuiFormatter{aggregator: aggregation.New(), destination: destination}
 	require.NoError(t, f.Add(t.Context(), &types.AggregationWindow{
-		ProfileType:    profiling.ProfileTypeIRQTracingSample,
+		ProfileName:    "irqtracing",
+		SampleTypes:    []types.SampleType{{Type: "irq", Unit: "count"}},
 		DroppedSamples: map[string]uint64{types.DropReasonCollection: 1},
 	}))
 	require.NoError(t, f.Complete(t.Context()))
@@ -74,7 +82,7 @@ func TestTUICompletionPreservesFrames(t *testing.T) {
 	for _, name := range []string{"foo;bar", "foo:bar", "foo\nbar", "foo\rbar", "foo bar"} {
 		require.NoError(t, f.aggregator.Add(&aggregation.Sample{
 			UserFrames: []types.ProfileFrame{{Name: "main"}, {Name: name}},
-			Value:      10,
+			Value:      []int64{10},
 		}))
 	}
 	require.NoError(t, f.Complete(t.Context()))
@@ -97,10 +105,72 @@ func TestTUICompletionPreservesFrames(t *testing.T) {
 	require.Nil(t, f.aggregator)
 }
 
+func TestViewerSourceLocations(t *testing.T) {
+	profile := tuiProfile{
+		SampleType: types.SampleType{Type: "samples", Unit: "samples"},
+		Aggregated: types.AggregatedProfile{
+			Frames: []types.ProfileFrame{
+				{Name: "main"},
+				{
+					Name: "leaf",
+					File: "/src/spin.c",
+					Line: 3,
+				},
+				{
+					Name: "leaf",
+					File: "/src/spin.c",
+					Line: 5,
+				},
+			},
+			Stacks: [][]uint32{{0, 1}, {0, 2}},
+			Samples: []types.AggregatedSample{{
+				UserStack: 1,
+				Value:     []int64{2},
+			}, {
+				UserStack: 2,
+				Value:     []int64{3},
+			}},
+		},
+	}
+	model, err := buildViewerModel(t.Context(), &profile)
+	require.NoError(t, err)
+	require.Contains(t, model.View(), "children: 2")
+	require.Contains(t, model.View(), "leaf (/src/spin.c:3)")
+	require.Contains(t, model.View(), "leaf (/src/spin.c:5)")
+	require.Equal(t, "leaf", profile.Aggregated.Frames[1].Name)
+
+	frames, err := viewerFrames(t.Context(), []types.ProfileFrame{
+		{
+			Name: "work",
+			File: "/a/io.c",
+			Line: 7,
+		},
+		{
+			Name: "work",
+			File: "/b/io.c",
+			Line: 7,
+		},
+		{
+			Name: "work",
+			File: "io.c",
+		},
+		{Name: "work (/a/io.c:7)_[k]"},
+		{Name: "work (/a/io.c:7) [2]"},
+	})
+	require.NoError(t, err)
+	// Appending the kernel marker must not merge the first frame with a literal.
+	require.Equal(t, "work (/a/io.c:7) [3]", frames[0].Name)
+	require.Equal(t, "work (/b/io.c:7)", frames[1].Name)
+	require.Equal(t, "work", frames[2].Name)
+	require.Equal(t, "work (/a/io.c:7)_[k]", frames[3].Name)
+	require.Equal(t, "work (/a/io.c:7) [2]", frames[4].Name)
+}
+
 func TestTUIGobReplay(t *testing.T) {
 	profile := tuiProfile{
 		Version:     tuiGobVersion,
-		ProfileType: profiling.ProfileTypeCpuSample,
+		ProfileName: profiling.ProfileNameCPU,
+		SampleType:  types.SampleType{Type: "cpu", Unit: "nanoseconds"},
 		Aggregated: types.AggregatedProfile{
 			Frames: []types.ProfileFrame{{Name: "main"}, {Name: "work"}, {Name: "io"}},
 			Stacks: [][]uint32{{0, 1}, {0, 2}},
@@ -109,9 +179,9 @@ func TestTUIGobReplay(t *testing.T) {
 				{types.ProfileStringLabel("comm", "api"), types.ProfileCPULabel(7), types.ProfilePIDLabel(11)},
 			},
 			Samples: []types.AggregatedSample{
-				{UserStack: 1, LabelSet: 1, Value: 2},
-				{UserStack: 1, LabelSet: 2, Value: 3},
-				{UserStack: 2, Value: 1},
+				{UserStack: 1, LabelSet: 1, Value: []int64{2}},
+				{UserStack: 1, LabelSet: 2, Value: []int64{3}},
+				{UserStack: 2, Value: []int64{1}},
 			},
 		},
 	}
@@ -119,6 +189,19 @@ func TestTUIGobReplay(t *testing.T) {
 	path := filepath.Join(dir, "profile.gob")
 	var data bytes.Buffer
 	require.NoError(t, writeTUIGob(t.Context(), &data, &profile))
+	// An older viewer must still be able to decode each weight as a scalar.
+	var legacy struct {
+		ProfileType string
+		Aggregated  struct {
+			Samples []struct{ Value int64 }
+		}
+	}
+	require.NoError(t, gob.NewDecoder(bytes.NewReader(data.Bytes()[len(tuiGobMagic):])).Decode(&legacy))
+	require.Equal(t, "process_cpu:cpu:nanoseconds:cpu:nanoseconds", legacy.ProfileType)
+	require.Len(t, legacy.Aggregated.Samples, len(profile.Aggregated.Samples))
+	for i, sample := range legacy.Aggregated.Samples {
+		require.Equal(t, profile.Aggregated.Samples[i].Value[0], sample.Value)
+	}
 	require.NoError(t, os.WriteFile(path, data.Bytes(), 0o600))
 	saved, err := readTUIGob(t.Context(), path)
 	require.NoError(t, err)
@@ -126,7 +209,7 @@ func TestTUIGobReplay(t *testing.T) {
 	_, err = readTUIGob(t.Context(), dir)
 	require.ErrorContains(t, err, "report must be a regular file")
 
-	model, err := buildViewerModel(t.Context(), &saved, "nanoseconds")
+	model, err := buildViewerModel(t.Context(), &saved)
 	require.NoError(t, err)
 	require.NotNil(t, model)
 	var viewer tea.Model = model
@@ -200,7 +283,8 @@ func TestTUIGobRejectsUnknownDropReason(t *testing.T) {
 	var encoded bytes.Buffer
 	require.NoError(t, writeTUIGob(t.Context(), &encoded, &tuiProfile{
 		Version:        tuiGobVersion,
-		ProfileType:    profiling.ProfileTypeIRQTracingSample,
+		ProfileName:    profiling.ProfileNameIRQ,
+		SampleType:     types.SampleType{Type: "irq", Unit: "count"},
 		DroppedSamples: map[string]uint64{"other_loss": 7},
 	}))
 	_, err := decodeTUIGob(t.Context(), &encoded)
@@ -214,13 +298,14 @@ func TestTUIGobRetainsIRQLabelsAndDroppedSamples(t *testing.T) {
 	f := &tuiFormatter{aggregator: aggregation.New(), destination: destination}
 	for i, role := range []string{"source", "victim"} {
 		w := &types.AggregationWindow{
-			ProfileType:    profiling.ProfileTypeIRQTracingSample,
+			ProfileName:    "irqtracing",
+			SampleTypes:    []types.SampleType{{Type: "irq", Unit: "count"}},
 			DroppedSamples: map[string]uint64{types.DropReasonCollection: uint64(i + 1), types.DropReasonAggregationQueue: 1},
 			Aggregated: types.AggregatedProfile{
 				Frames:    []types.ProfileFrame{{Name: "work"}},
 				Stacks:    [][]uint32{{0}},
 				LabelSets: [][]types.ProfileLabel{{types.ProfileStringLabel("irq_context", role), types.ProfileStringLabel("irq_type", "softirq"), types.ProfileStringLabel("irq_vector", []string{"2", "3"}[i])}},
-				Samples:   []types.AggregatedSample{{UserStack: 1, LabelSet: 1, Value: int64(i + 1)}},
+				Samples:   []types.AggregatedSample{{UserStack: 1, LabelSet: 1, Value: []int64{int64(i + 1)}}},
 			},
 		}
 		require.NoError(t, f.Add(t.Context(), w))
@@ -230,7 +315,7 @@ func TestTUIGobRetainsIRQLabelsAndDroppedSamples(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, map[string]uint64{types.DropReasonCollection: 3, types.DropReasonAggregationQueue: 2}, saved.DroppedSamples)
 	require.Contains(t, f.model.View(), "incomplete: collection=3, aggregation_queue=2")
-	model, err := buildViewerModel(t.Context(), &saved, "samples")
+	model, err := buildViewerModel(t.Context(), &saved)
 	require.NoError(t, err)
 	var viewer tea.Model = model
 	viewer, _ = viewer.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("g")})
@@ -256,7 +341,7 @@ func TestTUIGobRetainsIRQLabelsAndDroppedSamples(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, legacy.Bytes(), 0o600))
 	saved, err = readTUIGob(t.Context(), path)
 	require.NoError(t, err)
-	model, err = buildViewerModel(t.Context(), &saved, "samples")
+	model, err = buildViewerModel(t.Context(), &saved)
 	require.NoError(t, err)
 	require.Contains(t, model.View(), "completeness unknown")
 }
@@ -283,11 +368,15 @@ func TestDecodeTUIGobObservesCancellation(t *testing.T) {
 
 func BenchmarkLargeTUIProfile(b *testing.B) {
 	const stackCount, depth = 16_384, 32
-	profile := tuiProfile{Version: tuiGobVersion, Aggregated: types.AggregatedProfile{
-		Frames:  make([]types.ProfileFrame, depth-1, depth-1+stackCount),
-		Stacks:  make([][]uint32, stackCount),
-		Samples: make([]types.AggregatedSample, stackCount),
-	}}
+	profile := tuiProfile{
+		Version:    tuiGobVersion,
+		SampleType: types.SampleType{Type: "cpu", Unit: "samples"},
+		Aggregated: types.AggregatedProfile{
+			Frames:  make([]types.ProfileFrame, depth-1, depth-1+stackCount),
+			Stacks:  make([][]uint32, stackCount),
+			Samples: make([]types.AggregatedSample, stackCount),
+		},
+	}
 	for i := range profile.Aggregated.Frames {
 		profile.Aggregated.Frames[i].Name = fmt.Sprintf("shared_%02d", i)
 	}
@@ -300,7 +389,7 @@ func BenchmarkLargeTUIProfile(b *testing.B) {
 		profile.Aggregated.Frames = append(profile.Aggregated.Frames, types.ProfileFrame{Name: fmt.Sprintf("leaf_%05d", i)})
 		profile.Aggregated.Stacks[i] = stack
 		profile.Aggregated.Samples[i] = types.AggregatedSample{
-			UserStack: uint32(i + 1), LabelSet: uint32(i%64 + 1), Value: int64(i + 1),
+			UserStack: uint32(i + 1), LabelSet: uint32(i%64 + 1), Value: []int64{int64(i + 1)},
 		}
 	}
 	for i := range 64 {
@@ -312,7 +401,7 @@ func BenchmarkLargeTUIProfile(b *testing.B) {
 	b.Run("first_view", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			model, err := buildViewerModel(b.Context(), &profile, "samples")
+			model, err := buildViewerModel(b.Context(), &profile)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -320,7 +409,7 @@ func BenchmarkLargeTUIProfile(b *testing.B) {
 		}
 	})
 	b.Run("top_table_sort", func(b *testing.B) {
-		model, err := buildViewerModel(b.Context(), &profile, "samples")
+		model, err := buildViewerModel(b.Context(), &profile)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -339,7 +428,7 @@ func BenchmarkLargeTUIProfile(b *testing.B) {
 		{"group_reorder", "cpu,comm", "comm,cpu"},
 	} {
 		b.Run(args.name, func(b *testing.B) {
-			model, err := buildViewerModel(b.Context(), &profile, "samples")
+			model, err := buildViewerModel(b.Context(), &profile)
 			if err != nil {
 				b.Fatal(err)
 			}

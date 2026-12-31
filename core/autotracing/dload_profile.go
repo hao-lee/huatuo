@@ -130,7 +130,7 @@ func buildDloadProfile(ctx context.Context, containerID, containerName string, s
 				return nil, err
 			}
 			task := &group.tasks[i]
-			frames, err := dloadKernelFrames(task.raw)
+			frames, err := task.kernelFrames()
 			if err != nil {
 				return nil, err
 			}
@@ -151,7 +151,7 @@ func buildDloadProfile(ctx context.Context, containerID, containerName string, s
 				UserFrames:   prefix,
 				KernelFrames: frames,
 				Labels:       labels,
-				Value:        1,
+				Value:        []int64{1},
 			}
 			if _, err := pipeline.SampleTextSize(&sample); err != nil {
 				return nil, fmt.Errorf("prepare dload profile sample: %w", err)
@@ -164,7 +164,8 @@ func buildDloadProfile(ctx context.Context, containerID, containerName string, s
 	w := &types.AggregationWindow{
 		TracerStartedUnixNano: started.UnixNano(),
 		ContainerID:           containerID,
-		ProfileType:           profiling.ProfileTypeDloadSample,
+		ProfileName:           profiling.ProfileNameDload,
+		SampleTypes:           []types.SampleType{profiling.DloadTasks},
 		Aggregated:            accumulator.Drain(),
 	}
 	// Dload captures an event snapshot, so the sampling duration remains zero.
@@ -176,7 +177,7 @@ func buildDloadProfile(ctx context.Context, containerID, containerName string, s
 }
 
 func dloadKernelFrames(raw string) ([]types.ProfileFrame, error) {
-	if len(raw) > pipeline.MaxBatchTextBytes {
+	if len(raw) > types.MaxProfileBatchTextBytes {
 		return nil, errors.New("dload stack exceeds profiling sample text limit")
 	}
 	var frames []types.ProfileFrame
@@ -184,7 +185,7 @@ func dloadKernelFrames(raw string) ([]types.ProfileFrame, error) {
 		if line == "" {
 			continue
 		}
-		if len(frames) == pipeline.MaxSampleFrames {
+		if len(frames) == types.MaxProfileSampleFrames {
 			return nil, errors.New("dload stack exceeds profiling frame limit")
 		}
 		// Preserve addresses, offsets, modules and whitespace as frame identity.

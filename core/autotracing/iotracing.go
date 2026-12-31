@@ -32,6 +32,7 @@ import (
 	"github.com/ccfos/huatuo/internal/log"
 	"github.com/ccfos/huatuo/internal/procfs"
 	"github.com/ccfos/huatuo/internal/procfs/blockdevice"
+	"github.com/ccfos/huatuo/internal/symbol"
 	"github.com/ccfos/huatuo/internal/timeutil"
 	"github.com/ccfos/huatuo/internal/toolcli"
 	"github.com/ccfos/huatuo/internal/toolcli/output"
@@ -65,15 +66,21 @@ func init() {
 
 func prepareIOSnapshot(meta tracing.OutputMeta, sample *types.IOTracingSnapshot) (tracing.PreparedOutput, error) {
 	payload := &types.IOPayload{
-		FailureReason: sample.FailureReason,
-		Processes:     sample.Processes,
-		StallStacks:   sample.StallStacks,
+		Processes:      sample.Processes,
+		StallStacks:    sample.StallStacks,
+		ProfileStatus:  sample.ProfileStatus,
+		IOProfileError: sample.IOProfileError,
 	}
 	event := &tracing.WriteRequest{
 		TracerName:        types.TracerNameIOTracing,
 		ObservedTimestamp: sample.ObservedTimestamp,
 		TracerData:        payload,
 	}
+	if sample.IOProfileError != "" {
+		log.WithField("tracer_task_id", meta.TracerTaskID).WithField("reason", sample.IOProfileError).
+			Error("iotracing IO profile is incomplete")
+	}
+
 	out := tracing.PreparedOutput{Event: event}
 	if meta.TracerType != types.TracerRunTypeAutotracing {
 		return out, nil
@@ -105,6 +112,7 @@ func newIOTracing() (*tracing.EventTracingAttr, error) {
 }
 
 type ioTracing struct {
+	kernelLineMode          symbol.KernelLineMode
 	thresholds              ioThresholds
 	samplingIntervalSeconds uint64
 	runDurationSeconds      uint64
@@ -491,6 +499,7 @@ func newIOTracer(config *Config) (*ioTracing, error) {
 	}
 
 	return &ioTracing{
+		kernelLineMode:          config.IOTracing.KernelLineMode,
 		thresholds:              thresholds,
 		samplingIntervalSeconds: iotracingSamplingIntervalSeconds,
 		runDurationSeconds:      config.IOTracing.RunTracingToolTimeout,
@@ -537,6 +546,9 @@ func (i *ioTracing) Start(ctx context.Context) error {
 		"--max-files-per-process", strconv.Itoa(i.maxFilesPerProcess),
 	}
 
+	if i.kernelLineMode.KernelLinesEnabled() {
+		args = append(args, "--"+toolcli.FileNameLineWithKernelFlagName, strconv.Itoa(int(i.kernelLineMode)))
+	}
 	result, runErr := executil.Run(ctx, executil.Spec{
 		Path: path.Join(internalconfig.CoreBinDir, iotracingToolName),
 		Args: args,
@@ -554,7 +566,7 @@ func (i *ioTracing) Start(ctx context.Context) error {
 			processErr = fmt.Errorf("run iotracing: %w", err)
 		}
 		// A failed launch has no snapshot. A child exit can still have sent
-		// partial output which arrives after the process is reaped.
+		// a snapshot which arrives after the process is reaped.
 		var exitErr *exec.ExitError
 		if runErr != nil && !errors.As(runErr, &exitErr) {
 			pendingIOConditions.Delete(taskID)

@@ -25,6 +25,7 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
+	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 )
 
@@ -53,15 +54,16 @@ func TestEncoderKeepsGroupsSeparate(t *testing.T) {
 	for _, input := range inputs {
 		w := testWindow("bytes", 2)
 		w.ContainerID = input.container
-		w.ProfileType = input.profile
+		w.ProfileName = "memory"
+		w.SampleTypes[0].Type = strings.Split(input.profile, ":")[1]
 		w.Aggregated.LabelSets = [][]types.ProfileLabel{{types.ProfilePIDLabel(42)}}
 		w.Aggregated.Samples[0].LabelSet = 1
 		// Distinct stacks share a label set; an unlabeled zero sample keeps its own group.
 		w.Aggregated.Samples = append(w.Aggregated.Samples, types.AggregatedSample{
 			KernelStack: 1,
 			LabelSet:    1,
-			Value:       3,
-		}, types.AggregatedSample{})
+			Value:       []int64{3},
+		}, types.AggregatedSample{Value: []int64{0}})
 		if err := e.appendProfiles(t.Context(), w); err != nil {
 			t.Fatal(err)
 		}
@@ -115,20 +117,20 @@ func TestEncoderFrameIdentity(t *testing.T) {
 	w.Aggregated.Samples = []types.AggregatedSample{
 		{
 			UserStack: 1,
-			Value:     1,
+			Value:     []int64{1},
 		},
 		{
 			KernelStack: 2,
-			Value:       2,
+			Value:       []int64{2},
 		},
 		{
 			UserStack: 2,
-			Value:     3,
+			Value:     []int64{3},
 		},
 		{
 			UserStack:   1,
 			KernelStack: 2,
-			Value:       4,
+			Value:       []int64{4},
 		},
 	}
 	if err := e.appendProfiles(t.Context(), w); err != nil {
@@ -221,7 +223,7 @@ func TestEncoderWeightAndSourceLimits(t *testing.T) {
 			if tc.addExtra {
 				w.Aggregated.Samples = append(w.Aggregated.Samples, types.AggregatedSample{
 					KernelStack: 1,
-					Value:       1,
+					Value:       []int64{1},
 				})
 			}
 			err := e.appendProfiles(t.Context(), w)
@@ -234,7 +236,8 @@ func TestEncoderWeightAndSourceLimits(t *testing.T) {
 			if err == nil {
 				t.Fatal("invalid sample accepted")
 			}
-			for _, part := range []string{tc.errText, `container "container"`, `profile "` + w.ProfileType + `"`, "label set 0"} {
+			id := profiling.ProfileTypeID(w.ProfileName, w.SampleTypes[0])
+			for _, part := range []string{tc.errText, `container "container"`, `profile "` + id + `"`, "label set 0"} {
 				if !strings.Contains(err.Error(), part) {
 					t.Fatalf("error %q lacks %q", err, part)
 				}

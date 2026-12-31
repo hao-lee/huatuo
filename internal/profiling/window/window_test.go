@@ -21,14 +21,14 @@ import (
 	"testing"
 
 	"github.com/ccfos/huatuo/internal/profiling/window"
-	"github.com/ccfos/huatuo/pkg/profiling"
 	"github.com/ccfos/huatuo/pkg/types"
 )
 
 func TestBuildProfilePreservesSamplesAndMetadata(t *testing.T) {
 	for _, multiplier := range []int64{10000000, 1} {
 		w := &types.AggregationWindow{
-			ProfileType: profiling.ProfileTypeCpuSample,
+			ProfileName: "process_cpu",
+			SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
 			Aggregated: types.AggregatedProfile{
 				TimeNanos:     123,
 				DurationNanos: 456,
@@ -36,23 +36,23 @@ func TestBuildProfilePreservesSamplesAndMetadata(t *testing.T) {
 				Stacks:        [][]uint32{{0, 1}, {1}, {0}, {2}},
 				Samples: []types.AggregatedSample{{
 					UserStack: 1,
-					Value:     7 * multiplier,
+					Value:     []int64{7 * multiplier},
 				}, {
 					UserStack: 2,
-					Value:     3 * multiplier,
+					Value:     []int64{3 * multiplier},
 				}, {
 					UserStack:   3,
 					KernelStack: 2,
-					Value:       2 * multiplier,
+					Value:       []int64{2 * multiplier},
 				}, {
 					UserStack: 4,
-					Value:     -4,
+					Value:     []int64{-4},
 				}, {
 					UserStack: 4,
-					Value:     4,
+					Value:     []int64{4},
 				}, {
 					UserStack: 1,
-					Value:     0,
+					Value:     []int64{0},
 				}},
 			},
 		}
@@ -66,8 +66,8 @@ func TestBuildProfilePreservesSamplesAndMetadata(t *testing.T) {
 		}
 
 		for i, sample := range got.Sample {
-			if sample.Value[0] != w.Aggregated.Samples[i].Value {
-				t.Fatalf("value %v", sample.Value)
+			if sample.Value[0] != w.Aggregated.Samples[i].Value[0] {
+				t.Fatalf("value %v", sample.Value[0])
 			}
 
 			var names []string
@@ -94,8 +94,10 @@ func TestValidateRejectsInvalidWindows(t *testing.T) {
 		modify func(*types.AggregationWindow)
 	}{
 		{
-			name:   "missing stack",
-			modify: func(w *types.AggregationWindow) { w.Aggregated.Samples = []types.AggregatedSample{{UserStack: 1}} },
+			name: "missing stack",
+			modify: func(w *types.AggregationWindow) {
+				w.Aggregated.Samples = []types.AggregatedSample{{UserStack: 1, Value: []int64{0}}}
+			},
 		},
 		{
 			name:   "duration",
@@ -103,12 +105,13 @@ func TestValidateRejectsInvalidWindows(t *testing.T) {
 		},
 		{
 			name:   "type",
-			modify: func(w *types.AggregationWindow) { w.ProfileType = "cpu" },
+			modify: func(w *types.AggregationWindow) { w.ProfileName = "bad:name" },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := &types.AggregationWindow{
-				ProfileType: profiling.ProfileTypeCpuSample,
+				ProfileName: "process_cpu",
+				SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
 				Aggregated:  types.AggregatedProfile{TimeNanos: 1},
 			}
 			tc.modify(w)
@@ -122,7 +125,10 @@ func TestValidateRejectsInvalidWindows(t *testing.T) {
 func TestBuildProfileCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err := window.BuildProfile(ctx, &types.AggregationWindow{ProfileType: profiling.ProfileTypeCpuSample})
+	_, err := window.BuildProfile(ctx, &types.AggregationWindow{
+		ProfileName: "process_cpu",
+		SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
+	})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("error %v", err)
 	}

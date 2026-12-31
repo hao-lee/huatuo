@@ -35,14 +35,17 @@ import (
 )
 
 func testBatch(value int64) *SampleBatch {
-	return &SampleBatch{Samples: []aggregation.Sample{{Value: value}}}
+	return &SampleBatch{Samples: []aggregation.Sample{{Value: []int64{value}}}}
 }
 
 func pipelineConfig(f profilefmt.Formatter) *PipelineConfig {
 	return &PipelineConfig{
-		AggregationConfig: AggregationConfig{ProfileType: "irqtracing:irq:count:irq:count"},
-		AggregationMode:   AggregationModeOneShot,
-		Formatter:         f,
+		AggregationConfig: AggregationConfig{
+			ProfileName: "irqtracing",
+			SampleTypes: []types.SampleType{{Type: "irq", Unit: "count"}},
+		},
+		AggregationMode: AggregationModeOneShot,
+		Formatter:       f,
 	}
 }
 
@@ -93,7 +96,8 @@ func TestOnCPUHitTimeGrouping(t *testing.T) {
 		t.Run(string(format), func(t *testing.T) {
 			f := &captureOutput{name: format}
 			cfg := pipelineConfig(f)
-			cfg.ProfileType = profiling.ProfileTypeCpuSample
+			cfg.ProfileName = profiling.ProfileNameCPU
+			cfg.SampleTypes = []types.SampleType{profiling.CPUTime}
 			p := NewPipeline(cfg)
 			for _, ms := range []int64{100, 110} {
 				batch := testBatch(1)
@@ -122,7 +126,7 @@ func TestOnCPUHitTimeGrouping(t *testing.T) {
 						t.Fatalf("unexpected labels: %v", a.LabelSets)
 					}
 				}
-			} else if len(a.Samples) != 1 || a.Samples[0].Value != 2 || len(a.LabelSets) != 1 ||
+			} else if len(a.Samples) != 1 || a.Samples[0].Value[0] != 2 || len(a.LabelSets) != 1 ||
 				!slices.Equal(a.LabelSets[0], []types.ProfileLabel{types.ProfileCPULabel(0)}) {
 				t.Fatalf("expected one combined stack on CPU 0: %+v", a)
 			}
@@ -145,7 +149,7 @@ func TestPipelineRunDrainsAcceptedRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if len(f.windows) != 1 || f.windows[0].Aggregated.Samples[0].Value != 2 {
+	if len(f.windows) != 1 || f.windows[0].Aggregated.Samples[0].Value[0] != 2 {
 		t.Fatalf("windows=%v", f.windows)
 	}
 }
@@ -200,7 +204,7 @@ func TestPipelineEnqueueFullQueue(t *testing.T) {
 			var total int64
 			for _, w := range f.windows {
 				for i := range w.Aggregated.Samples {
-					total += w.Aggregated.Samples[i].Value
+					total += w.Aggregated.Samples[i].Value[0]
 				}
 			}
 
@@ -226,7 +230,7 @@ func TestPipelineEnqueueFullQueueDeadline(t *testing.T) {
 		t.Fatalf("blocked Enqueue() = %v, want deadline exceeded", err)
 	}
 
-	if len(p.queue) != cap(p.queue) || batch.Samples[0].Value != 7 {
+	if len(p.queue) != cap(p.queue) || batch.Samples[0].Value[0] != 7 {
 		t.Fatal("canceled delivery changed the queue or rejected batch")
 	}
 }
@@ -478,7 +482,8 @@ func readOutput(t *testing.T, path string) []byte {
 func TestPipelineCapturesConfiguration(t *testing.T) {
 	cfg := &PipelineConfig{AggregationConfig: AggregationConfig{
 		ContainerID: "original-container",
-		ProfileType: "process_cpu:cpu:nanoseconds:cpu:nanoseconds",
+		ProfileName: "process_cpu",
+		SampleTypes: []types.SampleType{{Type: "cpu", Unit: "nanoseconds"}},
 	}}
 	p := NewPipeline(cfg)
 	cfg.ContainerID = "changed"
@@ -493,7 +498,8 @@ func TestSoftIRQWindowUsesCommonProfileAndQuality(t *testing.T) {
 	p := NewPipeline(&PipelineConfig{
 		AggregationConfig: AggregationConfig{
 			ContainerID: "irq-container",
-			ProfileType: "irqtracing:irq:count:irq:count",
+			ProfileName: "irqtracing",
+			SampleTypes: []types.SampleType{{Type: "irq", Unit: "count"}},
 		},
 		AggregationMode: AggregationModeOneShot,
 		Formatter:       f,
@@ -502,7 +508,7 @@ func TestSoftIRQWindowUsesCommonProfileAndQuality(t *testing.T) {
 		Samples: []aggregation.Sample{{
 			UserFrames: frames("raise"),
 			Labels:     []types.ProfileLabel{types.ProfileCPULabel(2), types.ProfileStringLabel("irq_context", "source")},
-			Value:      7,
+			Value:      []int64{7},
 		}},
 		DroppedSamples: map[string]uint64{types.DropReasonCollection: 3},
 	}); err != nil {
@@ -516,9 +522,17 @@ func TestSoftIRQWindowUsesCommonProfileAndQuality(t *testing.T) {
 	}
 
 	w := f.windows[0]
+	want := types.SampleType{
+		Type: "irq",
+		Unit: "count",
+	}
+	if len(w.SampleTypes) != 1 || w.SampleTypes[0] != want || len(w.Aggregated.Samples[0].Value) != 1 {
+		t.Fatalf("unexpected IRQ sample types %v and values %v", w.SampleTypes, w.Aggregated.Samples[0].Value)
+	}
+
 	incorrectContainer := w.ContainerID != "irq-container"
 	incorrectDrops := w.DroppedSamples[types.DropReasonCollection] != 3
-	incorrectValue := w.Aggregated.Samples[0].Value != 7
+	incorrectValue := w.Aggregated.Samples[0].Value[0] != 7
 	if incorrectContainer || incorrectDrops || incorrectValue {
 		t.Fatal(w)
 	}
@@ -542,8 +556,21 @@ func TestPipelineReturnsAggregationFailure(t *testing.T) {
 		name    string
 		samples []aggregation.Sample
 	}{
-		{name: "overflow", samples: []aggregation.Sample{{Value: math.MaxInt64}, {Value: 1}, {Value: -1}}},
-		{name: "invalid labels", samples: []aggregation.Sample{{Labels: []types.ProfileLabel{{Name: "invalid"}}}, {Value: 1}}},
+		{
+			name: "overflow",
+			samples: []aggregation.Sample{
+				{Value: []int64{math.MaxInt64}},
+				{Value: []int64{1}},
+				{Value: []int64{-1}},
+			},
+		},
+		{
+			name: "invalid labels",
+			samples: []aggregation.Sample{
+				{Labels: []types.ProfileLabel{{Name: "invalid"}}, Value: []int64{0}},
+				{Value: []int64{1}},
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &captureOutput{}
@@ -600,7 +627,8 @@ func TestPipelineSnapshotRetainsPhysicalUsage(t *testing.T) {
 		t.Run(string(format), func(t *testing.T) {
 			f := &captureOutput{name: format}
 			cfg := pipelineConfig(f)
-			cfg.ProfileType = "memory:physical_usage:bytes:space:bytes"
+			cfg.ProfileName = "memory"
+			cfg.SampleTypes = []types.SampleType{{Type: "physical_usage", Unit: "bytes"}}
 			p := NewPipeline(cfg)
 			end := time.Unix(100, 0)
 			deltas := []int64{8192, 0, -4096, -4096, -4096, 4096}
@@ -627,12 +655,12 @@ func TestPipelineSnapshotRetainsPhysicalUsage(t *testing.T) {
 					}
 				}
 
-				if got.Samples[0].Value != want {
-					t.Fatalf("window %d value=%d, want %d", i, got.Samples[0].Value, want)
+				if got.Samples[0].Value[0] != want {
+					t.Fatalf("window %d value=%d, want %d", i, got.Samples[0].Value[0], want)
 				}
 			}
 
-			if f.windows[0].Aggregated.Samples[0].Value != 8192 {
+			if f.windows[0].Aggregated.Samples[0].Value[0] != 8192 {
 				t.Fatal("later windows mutated earlier output")
 			}
 
@@ -666,7 +694,8 @@ func TestPipelineSnapshotRetainsPhysicalUsage(t *testing.T) {
 func TestPipelineSnapshotEmitsInitialZeroAndRejectsLoss(t *testing.T) {
 	f := &captureOutput{name: output.Stream}
 	cfg := pipelineConfig(f)
-	cfg.ProfileType = "memory:physical_usage:bytes:space:bytes"
+	cfg.ProfileName = "memory"
+	cfg.SampleTypes = []types.SampleType{{Type: "physical_usage", Unit: "bytes"}}
 	p := NewPipeline(cfg)
 	if err := p.snapshot(t.Context(), time.Now()); err != nil {
 		t.Fatal(err)
@@ -679,5 +708,60 @@ func TestPipelineSnapshotEmitsInitialZeroAndRejectsLoss(t *testing.T) {
 	p.droppedSamples = map[string]uint64{types.DropReasonCollection: 1}
 	if err := p.snapshot(t.Context(), time.Now()); err == nil || len(f.windows) != 1 {
 		t.Fatal("collection loss published a live result")
+	}
+}
+
+func TestPipelineValidatesSampleTypes(t *testing.T) {
+	cfg := pipelineConfig(&captureOutput{name: output.Speedscope})
+	cfg.ProfileName = "heap"
+	space := types.SampleType{
+		Type: "space",
+		Unit: "bytes",
+	}
+	objects := types.SampleType{
+		Type: "objects",
+		Unit: "count",
+	}
+
+	for _, sampleTypes := range [][]types.SampleType{{objects}, {space}, {objects, space}} {
+		cfg.SampleTypes = sampleTypes
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("valid sample types %v: %v", sampleTypes, err)
+		}
+	}
+	for _, sampleTypes := range [][]types.SampleType{
+		nil,
+		{space, space},
+		{{Type: "objects:count", Unit: "count"}},
+		{space, {Type: "objects"}},
+		{space, {Unit: "count"}},
+	} {
+		cfg.SampleTypes = sampleTypes
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("accepted invalid sample types %v for %s", sampleTypes, cfg.ProfileName)
+		}
+	}
+}
+
+func TestPipelinePreservesSampleTypes(t *testing.T) {
+	out := &captureOutput{name: output.JSON}
+	cfg := pipelineConfig(out)
+	cfg.ProfileName = "heap"
+	cfg.SampleTypes = []types.SampleType{{Type: "objects", Unit: "count"}, {Type: "space", Unit: "bytes"}}
+	p := NewPipeline(cfg)
+	batch := &SampleBatch{Samples: []aggregation.Sample{
+		{Value: []int64{1, 10}},
+		{Value: []int64{3, 30}},
+	}}
+	if err := p.Enqueue(t.Context(), batch); err != nil {
+		t.Fatal(err)
+	}
+	p.Close()
+	if err := p.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.windows) != 1 || !slices.Equal(out.windows[0].SampleTypes, cfg.SampleTypes) ||
+		!slices.Equal(out.windows[0].Aggregated.Samples[0].Value, []int64{4, 40}) {
+		t.Fatalf("unexpected multi-metric windows: %v", out.windows)
 	}
 }
