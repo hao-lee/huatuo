@@ -195,6 +195,17 @@ assert_profile_labels LabelValues \
 assert_profile_labels LabelNames \
 	"$(jq -nc --arg s "$profile_label_selector" '{matchers:[$s],start:"2000",end:"2000"}')" \
 	"$(jq -nc --argjson names "$PROFILE_LABEL_DOCUMENT_NAMES" '$names + ["pid","later_window"] | sort')"
+# Without hit timestamps, the upload at 2000 ms belongs to both closed ranges.
+for start in 1001 2000; do
+	assert_profile_query "$PROFILE_LABEL_ADDR" "$PROFILE_LABEL_TOKEN" SelectMergeStacktraces \
+		"$(jq -nc --arg type "$PROFILE_LABEL_TYPE" --arg start "$start" \
+			'{profileTypeID:$type,labelSelector:"{scope=\"host\",tracer_task_id=\"sampletaska000000000\",pid=\"906\"}",start:$start,end:"2000"}')" \
+		"$HUATUO_BAMAI_TEST_TMPDIR/untimed.json"
+	assert_eq "$(jq -r '.flamegraph.total' "$HUATUO_BAMAI_TEST_TMPDIR/untimed.json")" 7 "untimed CPU weight" \
+		|| fatal "missing upload at the end of the range"
+done
+assert_profile_labels LabelValues \
+	"$(jq -nc --arg s "$profile_label_selector" '{name:"pid",matchers:[$s],start:"1999",end:"1999"}')" '[]'
 for profile_label_pair in 'container-a|901' 'container-b|902'; do
 	profile_label_container=${profile_label_pair%%|*}
 	assert_profile_labels LabelValues \

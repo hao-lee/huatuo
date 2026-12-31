@@ -269,8 +269,10 @@ func buildAggregationQuery(filter *Filter) driver.Query {
 		return query
 	}
 	if span := filter.SampleRange; span != nil {
+		// Untimed CPU windows include the upload millisecond at the end.
+		// The query layer checks the exact bounds of timestamped hits.
 		query.Filters = append(query.Filters,
-			driver.Filter{Field: "profile_data.first_ms", Op: driver.OpLt, Value: span.End.UnixMilli()},
+			driver.Filter{Field: "profile_data.first_ms", Op: driver.OpLte, Value: span.End.UnixMilli()},
 			driver.Filter{Field: "profile_data.last_ms", Op: driver.OpGte, Value: span.Start.UnixMilli()})
 	}
 	// Live snapshots are selected by observation time, independent of delivery lag.

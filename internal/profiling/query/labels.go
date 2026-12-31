@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"sort"
 	"strconv"
@@ -283,8 +282,8 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 					}
 				}
 				if timeIndex >= 0 {
-					ms := sample.Label[timeIndex].Num
-					if span := filter.SampleRange; span != nil && (ms < span.Start.UnixMilli() || ms >= span.End.UnixMilli()) {
+					hit := time.UnixMilli(sample.Label[timeIndex].Num)
+					if span := filter.SampleRange; span != nil && (hit.Before(span.Start) || !hit.Before(span.End)) {
 						continue
 					}
 					// Numeric label values are ignored by the merger. Time only selects hits.
@@ -377,11 +376,9 @@ func parseLabelSelector(matchers []string, start, end int64) (*Selector, error) 
 	selector.DocumentFilter.EndTime = time.UnixMilli(end)
 	selectCPUSamples(&selector.DocumentFilter)
 	if span := selector.DocumentFilter.SampleRange; span != nil {
-		// LabelNames and LabelValues include the final millisecond.
-		if span.End.UnixMilli() == math.MaxInt64 {
-			return nil, fmt.Errorf("%w: label end time out of range", ErrInvalidQuery)
-		}
-		span.End = span.End.Add(time.Millisecond)
+		// Include hits at the final millisecond without advancing the
+		// inclusive millisecond bound used for untimed windows in storage.
+		span.End = span.End.Add(time.Nanosecond)
 	}
 	return selector, nil
 }
