@@ -312,7 +312,7 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 		if filter.SampleRange == nil {
 			return ErrProfilesAbsent
 		}
-		return s.checkEmptySelection(ctx, *filter)
+		return s.checkEmptySelection(ctx, filter)
 	}
 
 	if latest != nil {
@@ -323,10 +323,11 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 }
 
 // checkEmptySelection distinguishes an empty time range from a mismatched selector.
-func (s *ProfileQueryService) checkEmptySelection(ctx context.Context, filter profilingstore.Filter) error {
-	filter.SampleRange = nil
-	filter.Limit = 1
-	ids, err := s.profileStorage.Values(ctx, &filter, types.DocumentFieldTracerID)
+func (s *ProfileQueryService) checkEmptySelection(ctx context.Context, filter *profilingstore.Filter) error {
+	allTimes := *filter
+	allTimes.SampleRange = nil
+	allTimes.Limit = 1
+	ids, err := s.profileStorage.Values(ctx, &allTimes, types.DocumentFieldTracerID)
 	if err != nil || len(ids) != 0 {
 		return err
 	}

@@ -58,3 +58,8 @@ jobs:
       - name: Run affected unit tests
         if: matrix.check == 'unit'
         run: go test -count=1 ./cmd/profiler/... ./internal/profiling/... ./pkg/profiling/... ./pkg/types
+      - name: Lint changed Go packages
+        if: matrix.check == 'unit'
+        run: |
+          go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.62.2
+          golangci-lint run --config .golangci.yaml ./internal/profiling/query ./pkg/profiling/store
