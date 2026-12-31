@@ -14,7 +14,7 @@ require_commands python3
 replay_window() {
 	cat << EOF
 {"tracer_id":"$1","started_unix_nano":1700000000000000000,
- "profile_type":"process_cpu:cpu:nanoseconds:cpu:nanoseconds",
+ "profile_type":"${3:-process_cpu:cpu:nanoseconds:cpu:nanoseconds}",
  "aggregated":{"time_nanos":1700000001000000000,"frames":[{"name":"duplicate_window_fixture"}],
  "stacks":[[0]],"samples":[{"user_stack":1,"value":$2}]}}
 EOF
@@ -54,8 +54,8 @@ EOF
 	done
 
 	check_weight() {
-		local body
-		body=$(jq -nc --arg type "$type" --arg s "{scope=\"host\",$1}" --arg start "17000000000$2" --arg end "17000000000$3" \
+		local body scope=${6:-host}
+		body=$(jq -nc --arg type "$type" --arg s "{scope=\"$scope\",$1}" --arg start "17000000000$2" --arg end "17000000000$3" \
 			'{profileTypeID:$type,labelSelector:$s,start:$start,end:$end}')
 		assert_profile_query "$APISERVER_ADDR" "$API_TOKEN" SelectMergeStacktraces "$body" "$result" "${5:-200}"
 		if [[ ${5:-200} == 200 ]]; then
@@ -71,6 +71,13 @@ EOF
 	check_weight 'tracer_task_id="d0000000000000005170"' 40 41 0 404
 	check_weight 'tracer_id="d0000000000000005170"' 40 41 0 404
 	check_weight "$by_task,tracer_id=\"d0000000000000005170\"" 40 41 0 404
+	check_weight "$by_task,hostname=\"wrong-host\"" 40 41 0 404
+	check_weight "$by_task,region=\"wrong-region\"" 10 20 0 404
+	check_weight "$by_task" 40 41 0 404 container
+	replay_window d0000000000000005180 7 process_offcpu:offcpu:nanoseconds:offcpu:nanoseconds | "$PROBE" submit-window d0000000000000005190
+	check_weight 'tracer_task_id="d0000000000000005190"' 40 41 0 404
+	"$PROBE" commit-empty d0000000000000005200
+	check_weight 'tracer_task_id="d0000000000000005200"' 40 41 0
 }
 
 main() {

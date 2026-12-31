@@ -309,37 +309,49 @@ func (s *ProfileQueryService) visitSelectedProfileDocuments(ctx context.Context,
 		return fmt.Errorf("query profiles: %w", err)
 	}
 
-	if records == 0 && filter.SampleRange != nil {
-		// A task publication cannot prove that a particular window belongs to it.
-		if filter.TracerID != "" {
-			window := *filter
-			window.SampleRange = nil
-			window.Limit = 1
-			ids, err := s.profileStorage.Values(ctx, &window, types.DocumentFieldTracerID)
-			if err != nil {
-				return err
-			}
-			if len(ids) != 0 {
-				return nil
-			}
-		} else {
-			published, err := s.profileStorage.IsCommitted(ctx, filter.TracerTaskID)
-			if err != nil {
-				return err
-			}
-			if published {
-				return nil
-			}
-		}
-	}
 	if records == 0 {
-		return ErrProfilesAbsent
+		if filter.SampleRange == nil {
+			return ErrProfilesAbsent
+		}
+		return s.checkEmptySelection(ctx, *filter)
 	}
 
 	if latest != nil {
 		return visit(latest)
 	}
 
+	return nil
+}
+
+// checkEmptySelection distinguishes an empty time range from a mismatched selector.
+func (s *ProfileQueryService) checkEmptySelection(ctx context.Context, filter profilingstore.Filter) error {
+	filter.SampleRange = nil
+	filter.Limit = 1
+	ids, err := s.profileStorage.Values(ctx, &filter, types.DocumentFieldTracerID)
+	if err != nil || len(ids) != 0 {
+		return err
+	}
+	if filter.TracerID != "" {
+		return ErrProfilesAbsent
+	}
+
+	// Publication alone proves completion, not that a window matched the filters.
+	// Only a task with no windows at all can rely on the marker alone.
+	published, err := s.profileStorage.IsCommitted(ctx, filter.TracerTaskID)
+	if err != nil {
+		return err
+	}
+	if !published {
+		return ErrProfilesAbsent
+	}
+	task := profilingstore.Filter{TracerTaskID: filter.TracerTaskID, Limit: 1}
+	ids, err = s.profileStorage.Values(ctx, &task, types.DocumentFieldTracerID)
+	if err != nil {
+		return err
+	}
+	if len(ids) != 0 {
+		return ErrProfilesAbsent
+	}
 	return nil
 }
 
